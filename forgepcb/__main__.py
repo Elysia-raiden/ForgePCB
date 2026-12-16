@@ -111,6 +111,7 @@ def main():
     p = commands.add_parser("timer", help="按频率选择 555 阻容并测量 ngspice 波形")
     p.add_argument("source", type=Path, help="定时器需求 JSON")
     p.add_argument("--model", type=Path, help="定时器行为模型参数")
+    p.add_argument("--tolerance", type=Path, help="对 R1、R2、C1 按指定容差执行八角点仿真")
     p.add_argument("--ngspice", type=Path, help="本地可信的 ngspice 共享库")
     p.add_argument("--scripts", type=Path, help="生成原生工程所需的外部写入脚本目录")
     p.add_argument("--format-dir", type=Path, help="含 validate.js 和 validate-source.js 的目录")

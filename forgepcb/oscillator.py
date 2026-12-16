@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from . import timer
+from . import corners, timer
 from .nets import unique_object
 from .probe import run
 
@@ -95,4 +95,8 @@ def build(args):
     report.update(target_hz=spec.frequency_hz, nominal_hz=circuit["nominal_hz"])
     (args.out / "simulation.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
                                                encoding="utf-8")
+    if args.tolerance and report["status"] == "PASS":
+        summary = corners.run(args,circuit,report,simulate)
+        return dict(status=summary["status"], nominal_status=report["status"],
+                    frequency_hz=report["frequency_hz"], corners=summary)
     return report

@@ -128,6 +128,7 @@ def build(args, simulation, export):
             raise ValueError("交付副本指纹与客户端读回不一致")
     report.update(status="PASS", scope="timer_candidate", manufacturing="UNKNOWN",
                   frequency_hz=simulation["frequency_hz"])
+    report["corners"] = simulation.get("corners", {"status":"NOT_REQUESTED"})
     save(args.out/"board.json", report)
     return {k: report[k] for k in ("status", "scope", "frequency_hz", "netlist", "saved",
-                                   "geometry", "native", "ground_fills", "manufacturing")}
+                                   "geometry", "native", "ground_fills", "manufacturing", "corners")}

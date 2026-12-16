@@ -26,6 +26,21 @@ python -m forgepcb timer examples/timer/2hz.json --model examples/timer/tlc555.j
 
 本项目的[简化模型](examples/timer/tlc555.json)仅适用于 RESET 接高、触发与阈值输入相连的标称定时分析。开关由定时电容电压控制，阈值为电源的 1/3 和 2/3；开关电阻为建模假设。观测输出采用等效上拉，控制电压理想化，不模拟器件传播延迟、输出负载能力、去耦效果或温漂。不是厂家宏模型，也不是实测。
 
+### 用元件容差检验标称结果
+
+~~~sh
+python -m forgepcb timer examples/timer/1hz.json --model examples/timer/tlc555.json --ngspice "路径/ngspice.dll" --tolerance examples/timer/tight.json --out outputs/corners
+~~~
+
+容差是相对比例。按 R1、R2、C1 顺序独立取下限 L 或上限 H，每组都重新执行瞬态仿真。simulation.json 只代表标称结果；corners.json 给出八组测量，corners/LLH 等目录保留各组实际网表和波形。请求容差检查时，任一组超限或证据不全都会阻止后续布板；不传该选项时只验标称。
+
+| 假设（电阻均为 ±1%） | 1 Hz 实跑范围 | 2 Hz 实跑范围 | 满足 ±10% 的组合数 |
+| --- | --- | --- | --- |
+| [C1 ±5%](examples/timer/tight.json) | 0.9346–1.0537 Hz | 1.9037–2.1459 Hz | 各 8/8 |
+| [C1 ±20%](examples/timer/wide.json) | 0.8170–1.2506 Hz | 1.6667–2.5497 Hz | 各 0/8 |
+
+示例仅改变这三项标称参数，未纳入电容偏压、温度、老化或芯片阈值离散。组合数不是良率。
+
 ### 生成并复验可编辑工程
 
 原生模式还需要本机嘉立创 EDA 专业版客户端、Node.js、外部 easyeda-eprj3 的 scripts 目录和 easyeda-format 的校验目录，均不在仓库内。先确认客户端已就绪。下面的命令只在新目录工作，缺少模型或仿真未通过时不会继续生成 PCB。
