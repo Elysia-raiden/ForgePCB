@@ -13,6 +13,7 @@ class Rules:
     edge: int = 16
     diameter: int = 26
     drill: int = 12
+    tight_bounds: bool = False
 
 
 def cells(x, y, half_w, half_h, radius, step):
@@ -28,8 +29,11 @@ def cells(x, y, half_w, half_h, radius, step):
 def obstacles(pads, paths, vias, net, width, rules):
     blocked, no_via = set(), set()
     step, gap = rules.step, rules.clearance
-    # 格点间任意点距离最近端点 ≤ 半个对角步长。两条折线比较时两边都要加。
+    # 点到线段的最近点若在段内，垂足到较近端点 ≤ 半个对角步长；
+    # 距离上界由直角三角形给出，不能把两条边直接相加堵死窄通道。
     half_step = step / sqrt(2)
+    def pad_radius(d):
+        return hypot(d,half_step) if rules.tight_bounds else d+half_step
     r = width/2
     vr = rules.diameter/2
     for name, x, y, w, h in pads:
@@ -40,13 +44,15 @@ def obstacles(pads, paths, vias, net, width, rules):
         if name == net:
             continue
         for i, j, side in points:
-            no_via.update(cells(i*step, j*step, 0, 0, vr+gap+other_width/2+half_step, step))
-            radius = gap+r+other_width/2+2*half_step
+            no_via.update(cells(i*step, j*step, 0, 0, pad_radius(vr+gap+other_width/2), step))
+            # 两段不相交时至少一个最近点在端点；相交时需覆盖两个半步。
+            radius = (max(pad_radius(gap+r+other_width/2), 2*half_step+1e-9)
+                      if rules.tight_bounds else gap+r+other_width/2+2*half_step)
             blocked.update((a, b, side) for a, b in cells(i*step, j*step, 0, 0, radius, step))
     for name, i, j in vias:
         no_via.update(cells(i*step, j*step, 0, 0, 2*vr+gap, step))
         if name != net:
-            for a, b in cells(i*step, j*step, 0, 0, vr+r+gap+half_step, step):
+            for a, b in cells(i*step, j*step, 0, 0, pad_radius(vr+r+gap), step):
                 blocked.update(((a, b, 1), (a, b, 2)))
     return blocked, no_via
 
@@ -72,7 +78,7 @@ def tracks(paths, step):
     return result
 
 
-def route(board, geometry, widths, order, rules=Rules()):
+def route(board, geometry, widths, order, rules=Rules(), *, escape=None, via_cost=280000):
     if board["layers"] != 2 or geometry["units"]["pcb"] != "mil":
         raise ValueError("仅支持以 mil 表示的双层板")
     if set(order) != widths.keys() or len(order) != len(widths):
@@ -81,8 +87,16 @@ def route(board, geometry, widths, order, rules=Rules()):
     margin = ceil((rules.edge+max(rules.diameter, max(widths.values()))/2)/step)
     bounds = margin, margin, floor(board["width"]/step)-margin, floor(board["height"]/step)-margin
     pads, paths, vias, stats = [], [], [], {}
+    reserve, corridors = [], []
     endpoints = defaultdict(set)
     for part in geometry["footprints"]:
+        escape_steps = (escape or {}).get(part["ref"],0)
+        if escape_steps:
+            columns = sorted({pad["boardAt"][0] for pad in part["pads"]})
+            if (len(columns) != 2 or type(escape_steps) is not int or escape_steps < 0
+                    or 2*(escape_steps+6)*step >= columns[1]-columns[0]):
+                raise ValueError("内侧引出只适用于两列焊盘，且两侧引出不能相遇")
+            rows = sorted({pad["boardAt"][1] for pad in part["pads"]})
         for pad in part["pads"]:
             if pad["layer"] != 1 or pad["hole"] or pad["net"] not in widths:
                 raise ValueError(f"{part['ref']} 的焊盘层、孔或网络不受支持")
@@ -92,6 +106,12 @@ def route(board, geometry, widths, order, rules=Rules()):
             if abs(x-i*step)+widths[net]/2 > w/2 or abs(y-j*step)+widths[net]/2 > h/2:
                 raise ValueError(f"{part['ref']}.{pad['num']} 无法接入网格，请减小步长")
             pads.append((net, x, y, w, h))
+            if escape_steps:
+                direction = 1 if x == columns[0] else -1
+                length = escape_steps+6*(rows.index(y)%2)
+                stub = [(i+direction*k,j,1) for k in range(length+1)]
+                corridors.append((net,widths[net],stub))
+                reserve.append((net,stub[-1][0],j))
             endpoints[net].add((i, j, 1))
     for net in order:
         todo = endpoints[net].copy()
@@ -101,14 +121,16 @@ def route(board, geometry, widths, order, rules=Rules()):
         todo -= tree
         expanded = 0
         width = widths[net]
-        blocked, no_via = obstacles(pads, paths, vias, net, width, rules)
+        possible = [p for p in reserve if p[0] not in stats and p[0] != net]
+        channels = [p for p in corridors if p[0] not in stats and p[0] != net]
+        blocked, no_via = obstacles(pads, paths+channels, vias+possible, net, width, rules)
         while todo:
             def distance(p):
                 return min(hypot(p[0]-x, p[1]-y) for x, y, _ in tree), p
 
             start = min(todo, key=distance)
             try:
-                path = search(bounds, blocked, no_via, start, tree)
+                path = search(bounds, blocked, no_via, start, tree, via_cost=via_cost)
             except NoRoute as error:
                 raise ValueError(f"{net} 在 {start} 搜索失败：{error}") from error
             expanded += path.expanded

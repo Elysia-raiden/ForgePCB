@@ -1,4 +1,4 @@
-"""只整理本次生成的单页单板中间件，不接受用户已有工程作为修改目标。"""
+"""只整理本次生成的单板中间件，不接受用户已有工程作为修改目标。"""
 from collections import defaultdict
 from copy import deepcopy
 from hashlib import sha256
@@ -14,9 +14,15 @@ def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def sections(path, domain):
+def sections(path, domain, *, saved=False):
     docs = []
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
+    content = path.read_text(encoding="utf-8-sig")
+    if saved and not content.endswith(("|","\n")):
+        # 客户端另存时允许 EOF 直接跟在完整 JSON 对象后，不能截掉右括号。
+        if not content.endswith("}"):
+            raise ValueError("客户端保存的末条记录不完整")
+        content += "|"
+    for line in content.splitlines():
         if not line.endswith("|"):
             raise ValueError("生成器记录缺少终止符")
         raw, value = line[:-1].split("||", 1)
@@ -43,7 +49,7 @@ def properties(doc):
     return result
 
 
-def bind(docs, domain, parts, shared, frequency):
+def bind(docs, domain, parts, shared, frequency, page=1, identities=None):
     doc = next(d for d in docs if d[0][1]["docType"] == domain)
     symbols = {d[0][1]["uuid"]: d for d in docs if d[0][1]["docType"] == "DEVICE"}
     instances = {h["id"]: b for h, b in doc if h["type"] == "COMPONENT"}
@@ -65,13 +71,19 @@ def bind(docs, domain, parts, shared, frequency):
             meta["attributes"].update(Value=value, Name=value)
             meta["title"] = value
             attrs["Name"]["value"] = value
-            # 单页单板；保留图框占用的首个编号，在两端显式绑定同一通道。
-            channel = f"$1I{len(shared)+2}"
+            # 每页从图框后开始编号，全工程的稳定器件标识则不能逐页重新分配。
+            channel = f"${page}I{len(used)+1}"
+            if identities:
+                attrs["Unique ID"]["value"] = identities[ref]
             attrs["Channel ID"]["value"] = channel
             shared[ref] = device, channel
         else:
             common, channel = shared[ref]
             instances[parent]["attrs"]["Channel ID"] = channel
+            if identities:
+                instances[parent]["attrs"]["Unique ID"] = identities[ref]
+                if ref.startswith("J"):
+                    instances[parent]["locked"] = True
             source = next(b for h, b in common if h["type"] == "META")
             for field in ("Symbol", "Footprint"):
                 if source["attributes"][field] != meta["attributes"][field]:
@@ -119,9 +131,15 @@ def bind(docs, domain, parts, shared, frequency):
                 d[:] = [(h, b) for h, b in d if not (
                     h["type"] == "OBJ" and b.get("content", "").startswith("blob:")
                     and not any(s[0][1]["docType"] == "BLOB" for s in docs))]
-        labels.schematic(doc, properties(doc), frequency)
+        if frequency is None:
+            labels.control_page(doc, properties(doc), page)
+        else:
+            labels.schematic(doc, properties(doc), frequency)
     else:
-        labels.silk(doc, instances, properties(doc))
+        if frequency is None:
+            labels.control_silk(instances, properties(doc))
+        else:
+            labels.silk(doc, instances, properties(doc))
         for h, b in doc:
             if h["type"] == "PRIMITIVE":
                 b.setdefault("display", True)
@@ -138,10 +156,18 @@ def materialize(stage: Path, dest: Path, circuit):
         raise FileExistsError("拒绝覆盖输出工程")
     shared = {}
     outputs = {}
-    for domain, suffix in (("SCH_PAGE", ".esch2"), ("PCB", ".epcb2")):
-        path, = stage.rglob("*" + suffix)
+    parts = circuit["parts"]
+    frequency = circuit.get("requirements",{}).get("frequency_hz")
+    identities = None if frequency is not None else {r:f"gge{i}" for i,r in enumerate(parts,1)}
+    pages = sorted(stage.rglob("*.esch2"))
+    pcb, = stage.rglob("*.epcb2")
+    if len(pages) != (2 if identities else 1):
+        raise ValueError("原理图页数与模板不符")
+    for number, path in enumerate(pages+[pcb],1):
+        domain = "PCB" if path == pcb else "SCH_PAGE"
         docs = sections(path, domain)
-        bind(docs, domain, circuit["parts"], shared, circuit["requirements"]["frequency_hz"])
+        selected = parts if domain=="PCB" else {r:p for r,p in parts.items() if p.get("sheet",1)==number}
+        bind(docs, domain, selected, shared, frequency, number, identities)
         outputs[path.relative_to(stage)] = "".join(
             encode(h) + "||" + (encode(b) if b is not None else "") + "|\n"
             for d in docs for h, b in d)

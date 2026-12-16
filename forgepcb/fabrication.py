@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from . import nets, placement, plots, project, silk, timer_board
+from . import builder, nets, placement, plots, project, silk, timer_board
 from .probe import read, run
 
 
@@ -34,7 +34,7 @@ def collect(args, design):
         if not project.digest(source) == evidence["fingerprint"] == report["fingerprint"]:
             raise ValueError("工程与已验收指纹不符，不能沿用旧证据")
         path, = copy.rglob("*.epcb2")
-        timer_board.verify_board(path, design)
+        builder.verify_board(path, design, timer_board.WIDTHS)
         for part in design["parts"]:
             spec = circuit["parts"][part["id"]]
             if part["pins"] != spec["pins"] or part["value"] != spec["value"]:
@@ -116,5 +116,5 @@ def build(args):
                   assembly_parts=len(design["parts"])-1,release="REVIEW",
                   review=["J1 为手焊焊盘，已从装配副表排除，原始锡膏层仍含 J1",
                           "未核实采购料号、丝印互距、钢网工艺及工厂能力"])
-    timer_board.save(args.out/"verification.json",report | result)
+    builder.save(args.out/"verification.json",report | result)
     return result

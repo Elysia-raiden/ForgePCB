@@ -84,3 +84,40 @@ def schematic(doc, properties, frequency):
                             value=content, color=None, fillColor=None, fontFamily=None,
                             fontSize=size, strikeout=False, underline=False, italic=False,
                             fontWeight=size>=15, align="LEFT_BOTTOM", locked=False))
+
+
+def control_page(doc, properties, page):
+    title = "01    MCU 与电源" if page==1 else "02    调试与扩展接口"
+    add(doc,"TEXT",dict(zIndex=30,x=85,y=727,yAxisDirection="up",rotation=0,
+                        value=f"ForgePCB    /    {title}",color=None,fillColor=None,fontFamily=None,
+                        fontSize=22,strikeout=False,underline=False,italic=False,
+                        fontWeight=True,align="LEFT_BOTTOM",locked=False))
+    instances = {h["id"]:b for h,b in doc if h["type"]=="COMPONENT"}
+    for uid,fields in properties.items():
+        if "Global Net Name" in fields:
+            attr = fields["Global Net Name"]
+            if attr["value"] in ("VCC","GND"):
+                vcc = attr["value"]=="VCC"
+                attr.update(valueVisible=True,fontSize=11,align="CENTER_BOTTOM" if vcc else "CENTER_TOP",
+                            y=attr["y"]+(5 if vcc else -5))
+            else:
+                name = fields["Name"]
+                name["fontSize"] = 11
+                if page==1 and instances[uid]["x"]==470:
+                    instances[uid]["rotation"] = 180
+                    name.update(x=425,align="RIGHT_MIDDLE")
+        if "Designator" in fields:
+            for key in ("Designator","Name"):
+                fields[key].update(fontSize=11)
+
+
+def control_silk(instances,properties):
+    offsets = {"U1":(0,-168),"J1":(0,-79),"J2":(0,79),"J3":(0,-79),
+               "J4":(0,208),"J5":(0,358),"C1":(-87,0),"C2":(-102,0),"C3":(-87,0),
+               "R1":(88,0),"R2":(-88,0)}
+    for uid,fields in properties.items():
+        if "Designator" in fields:
+            attr = fields["Designator"]
+            dx,dy = offsets[attr["value"]]
+            attr.update(x=instances[uid]["x"]+dx,y=instances[uid]["y"]+dy,
+                        fontSize=36,strokeWidth=6,angle=0,origin="CENTER_MIDDLE")

@@ -16,6 +16,20 @@ python -m forgepcb assign examples/control/board.json --library examples/control
 
 按请求顺序回溯，物理连接不因软件模式互斥而自动解除。报告中的 rejected 是被淘汰的候选，非最终方案的错误。检查对端方向与开漏上拉是否存在，尚不核算总线电容和上升时间。可选的 firmware 配置逐模式声明使能外设、GPIO 复用编号、驱动方式与其余脚高阻的前提。这里只对比声明，不验证实际启动、寄存器、切换时序或外设电气特性。
 
+### 生成双页控制板
+
+使用下面定时器案例所述的外部工具和已就绪的客户端，输出到新目录：
+
+~~~sh
+python -m forgepcb control examples/control/board.json --library examples/control/stm32g030f6p6.json --layout examples/control/layout.json --firmware examples/control/firmware.json --scripts "路径/easyeda-eprj3/scripts" --format-dir "路径/easyeda-format" --out outputs/control
+~~~
+
+控制板使用外部 3.3 V 输入，假定内部时钟，不接独立电池或晶体。去耦、复位与 TSSOP20 焊盘分别参考 [ST 图 9、19 和 32](https://www.st.com/resource/en/datasheet/stm32g030f6.pdf)。第一张图为 MCU、旁路、复位和总线上拉，第二张为五组手焊接线区。J1 从 1 脚起为 3.3 V、复位、SWDIO、SWCLK、地；J2 为控制板 TX、RX、地；J3 为 SDA、3.3 V、地、SCL。J4/J5 为其余物理脚引出，IO 后的编号指 MCU 封装脚号，并非 GPIO 编号。
+
+布局约束使用毫米，原点在左下角。按轴对齐器件外接框检查禁放区、板边和相互间距；禁放区不等于禁布铜。五组焊盘位置与方向由 layout.json 锁定。双排封装的内侧引出通道和交错过孔位置只作搜索预留，用完即释放，不强制每脚打孔。示例约束为信号 8 mil、电源 10 mil、铜间距 6 mil。
+
+在客户端 4.1.128 上生成 36 × 28 mm 双层板，11 件、53 脚、20 网。检查原生文件中的引脚引出线和跨页端口，再重开核对双网表、锁定状态、姿态、底面地铜和严格 DRC。首版基线 111 段线、23 个过孔，零飞线。删除第二页 CON_RX 端口，即使导线网名未变，仍会报告 J2.2。版图、端口和客户端证据见输出目录的 board.json、nets.json。尚未验证立体包络、实板启动或控制板制造资料。
+
 ## 从频率要求出发
 
 在仓库根目录，用 Python 3.11+ 和可信的 ngspice 共享库运行。示例输出路径必须是新目录。

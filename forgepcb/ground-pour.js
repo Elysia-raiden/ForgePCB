@@ -1,4 +1,4 @@
-// 仅供新生成的单板草稿。矩形源数组用左上角，Y 轴向上。
+// 仅供新生成的双层单板草稿。矩形源数组用左上角，Y 轴向上。
 const boards = await pcbsOf();
 if (boards.length !== 1) throw Error("要求单板");
 const editor = eda.dmt_EditorControl;

@@ -37,10 +37,14 @@ if (await doc.getCalculatingRatlineStatus() !== "active") {
 const layout = await review(eda.pcb_Drc);
 if (await doc.getCalculatingRatlineStatus() !== "active") throw Error("飞线计算未启用");
 const ratlines = await doc.getRatlines({limit:100});
-if (__args.timer) {
+if (__args.ground) {
   const pours = await eda.pcb_PrimitivePour.getAll("GND", 2);
   const filled = pours.length === 1 && await pours[0].getCopperRegion();
   if (!filled || !filled.getState_PourFills().length) throw Error("重新打开后未读到底面地铜");
-  return {sch, pcb, drc:{schematic, layout, ratlines}, groundFills:filled.getState_PourFills().length};
+  const poses = (await eda.pcb_PrimitiveComponent.getAll()).map(p => ({
+    ref:p.getState_Designator(), layer:p.getState_Layer(), locked:p.getState_PrimitiveLock(),
+    x:p.getState_X(), y:p.getState_Y(), angle:p.getState_Rotation()
+  }));
+  return {sch, pcb, poses, drc:{schematic, layout, ratlines}, groundFills:filled.getState_PourFills().length};
 }
 return {sch, pcb, drc:{schematic, layout, ratlines}};

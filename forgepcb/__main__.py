@@ -30,7 +30,7 @@ def export(args):
         copy = Path(scratch) / "project"
         source = snapshot(root, copy)
         project.validate(copy, source)
-        options = {"drc": getattr(args, "drc", False), "timer": getattr(args, "timer", False)}
+        options = {"drc": getattr(args, "drc", False), "ground": getattr(args, "ground", False)}
         flags = ["--args", json.dumps(options)] if options["drc"] else []
         payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js), "--timeout", "150000", *flags])
         if source != snapshot(root):
@@ -45,7 +45,7 @@ def export(args):
     report = nets.check(sch, pcb, args.limit) | evidence
     if getattr(args, "drc", False):
         report["native"] = nets.review(raw["value"]["drc"])
-        if options["timer"]:
+        if options["ground"]:
             report["ground_fills"] = raw["value"]["groundFills"]
         report["status"] = ("PASS" if report["native"]["status"] == report["connectivity"] == "PASS"
                             else "FAIL")
@@ -53,6 +53,9 @@ def export(args):
 
 
 def execute(args):
+    if args.command == "control":
+        from . import control
+        return control.build(args,export)
     if args.command == "assign":
         from . import resources
         return resources.command(args)
@@ -105,6 +108,13 @@ def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("control", help="分配接口，生成双页 MCU 控制板并进行客户端复验")
+    p.add_argument("source", type=Path)
+    for field in ("library","layout","scripts","format-dir","out"):
+        p.add_argument("--"+field, type=Path, required=True)
+    p.add_argument("--firmware", type=Path)
+    p.add_argument("--node", default="node")
+    p.add_argument("--measure", action="store_true")
     p = commands.add_parser("assign", help="按物理封装和接口需求分配复用功能")
     p.add_argument("source", type=Path)
     p.add_argument("--library", type=Path, required=True)
@@ -175,7 +185,7 @@ def main():
         parser.error("limit 必须为正，offset 不能为负，网络名不能为空")
     started = perf_counter()
     try:
-        inputs = [getattr(args, k, None) for k in ("source", "target", "library", "firmware", "tolerance", "model")]
+        inputs = [getattr(args, k, None) for k in ("source", "target", "library", "firmware", "layout", "tolerance", "model")]
         inputs.extend(getattr(args, "nets", None) or [])
         size = (sum(p.stat().st_size for p in inputs if p)
                 if args.measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
