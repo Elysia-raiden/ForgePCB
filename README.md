@@ -6,6 +6,25 @@ ForgePCB 面向独立硬件开发者和小型研发团队。目标是让工程�
 
 **当前阶段：M1 只读工程核验。** 已提供双网表导出、逐脚核对、版本差异与端点查询，以及 RC 电路的编辑器读回、瞬态仿真和线宽冲突测试。下文的整板工作流与三组验收案例仍是开发目标。
 
+## 保存工作现场，换目录后继续
+
+若还没有工程，先执行下方的 [RC 探针](#运行首批测试)。以下命令在工程外创建本地检查点，不修改输入。
+
+~~~sh
+python -m forgepcb init outputs/rc-01/project --state outputs/rc.forgepcb --task "核对恢复后的引脚"
+python -m forgepcb resume outputs/rc-01/project --state outputs/rc.forgepcb
+python -m forgepcb restore --state outputs/rc.forgepcb --out outputs/rc-copy
+python -m forgepcb resume outputs/rc-copy --state outputs/rc.forgepcb
+~~~
+
+两个目录内容一致时，任务卡均显示 CURRENT。外部修改会返回 STALE、变化文件数量和前五个路径（退出码 1）。确认变更后，才把上一次 resume 的 revision 和 observed 分别传给下条命令；它们约束父版本与当前磁盘内容，任一变化都拒绝追加：
+
+~~~sh
+python -m forgepcb checkpoint outputs/rc-copy --state outputs/rc.forgepcb --parent <revision> --expect <observed> --task "检查修改后的布局"
+~~~
+
+检查点在本地 SQLite 文件中按 SHA-256 去重保存五类原生文件和任务记录，包含完整设计，请勿公开。初始化需要支持硬链接的文件系统。restore 默认取最新版，传 `--revision` 可另存历史版本；校验内容后只发布到新目录。CURRENT 只说明已保存的原生文件与清单一致，不代表编辑器未保存的内容、外部库、仿真资料或电气验收。只在已保存的自包含单板工程上使用。
+
 ## 原理图和 PCB 是否接对了同一批引脚？
 
 先按下一节生成 RC 工程，也可以使用已保存的单板文件夹工程。导出时只在临时副本中启动编辑器；不会读取未保存的画布。适用范围是仅依赖 .eprj3、.esch2、.epcb2、.ecfg、.evar 的自包含项目。完整双网表保存在本地，后续三个命令不调用编辑器或模型。

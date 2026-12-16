@@ -5,6 +5,8 @@
 /work/
 /outputs/
 /artifacts/
+*.forgepcb
+*.forgepcb-*
 *.log
 
 # Local settings and credentials

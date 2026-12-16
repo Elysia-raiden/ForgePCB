@@ -2,34 +2,17 @@
 import argparse
 import csv
 import json
-import hashlib
+from contextlib import closing
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from time import perf_counter
 
-from . import nets, placement
+from . import nets, placement, project
+from .project import snapshot
 from .probe import run
-
-
-def snapshot(root, dest=None):
-    result = {}
-    for f in root.rglob("*"):
-        if f.is_symlink() or getattr(f, "is_junction", lambda: False)():
-            raise ValueError("工程副本不接受链接")
-        if not f.is_file() or f.suffix.lower() not in {".eprj3", ".esch2", ".epcb2", ".ecfg", ".evar"}:
-            continue
-        relative = f.relative_to(root)
-        content = f.read_bytes()
-        result[relative] = hashlib.sha256(content).digest()
-        if dest:
-            target = dest / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
-    if sum(f.suffix == ".eprj3" for f in result) != 1:
-        raise ValueError("工程中存在多个入口")
-    return result
 
 
 def export(args):
@@ -46,16 +29,26 @@ def export(args):
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / "project"
         source = snapshot(root, copy)
+        project.validate(copy, source)
         payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js), "--timeout", "150000"])
         if source != snapshot(root):
             raise ValueError("导出期间原工程已变化，拒绝混用快照")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x", encoding="utf-8") as f:
         f.write(payload)
-    return nets.check(*nets.load(args.out), args.limit)
+    return nets.check(*nets.load(args.out), args.limit) | {"fingerprint": project.digest(source)}
 
 
 def execute(args):
+    if args.command == "init":
+        return project.init(args.project, args.state, args.task)
+    if args.command == "resume":
+        return project.resume(args.project, args.state, args.limit)
+    if args.command == "checkpoint":
+        with closing(project.open_state(args.state, write=True)) as db:
+            return project.save(db, args.project, args.task, args.parent, args.expect)
+    if args.command == "restore":
+        return project.restore(args.state, args.out, args.revision)
     if args.command == "export":
         return export(args)
     if args.command == "positions":
@@ -82,6 +75,22 @@ def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    for name, label in [("init", "保存首个原生工程检查点"), ("resume", "核对现场并恢复任务卡"),
+                        ("checkpoint", "为已复核的工程追加检查点"), ("restore", "恢复到新的工程目录")]:
+        p = commands.add_parser(name, help=label)
+        p.add_argument("--state", required=True, type=Path, help="本地 .forgepcb 文件")
+        if name == "restore":
+            p.add_argument("--out", required=True, type=Path)
+            p.add_argument("--revision", help="默认恢复最后一个检查点")
+        else:
+            p.add_argument("project", type=Path)
+        if name in ("init", "checkpoint"):
+            p.add_argument("--task", required=True, help="下次继续的任务")
+        if name == "checkpoint":
+            p.add_argument("--parent", required=True, help="上次 resume 返回的 revision")
+            p.add_argument("--expect", required=True, help="上次 resume 返回的 observed")
+        p.add_argument("--limit", type=int, default=5, help="变化文件显示上限")
+        p.add_argument("--measure", action="store_true")
     for name, label in [("export", "导出原理图和 PCB 原生网表并核对"),
                         ("check", "核验双网表"), ("diff", "按稳定身份比较两版原理图连接"),
                         ("positions", "对照两版原生贴装坐标表"),
@@ -110,14 +119,18 @@ def main():
     started = perf_counter()
     try:
         inputs = [getattr(args, k, None) for k in ("source", "target")] + (getattr(args, "nets", None) or [])
-        size = sum(p.stat().st_size for p in inputs if p) if args.measure and args.command != "export" else None
+        size = sum(p.stat().st_size for p in inputs if p) if args.measure and any(inputs) else None
+        if hasattr(args, "state") and args.state.suffix != ".forgepcb":
+            raise ValueError("本地检查点文件必须使用 .forgepcb 扩展名")
         data = execute(args)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error,
+            sqlite3.Error, subprocess.TimeoutExpired) as exc:
         data = {"status": "ERROR", "reason": str(exc)}
         size = None
         code = 2
     else:
-        code = int(data.get("connectivity") == "FAIL" or "FAIL" in data.get("cross_checks", []))
+        code = int(data.get("status") == "STALE" or data.get("connectivity") == "FAIL"
+                   or "FAIL" in data.get("cross_checks", []))
     line = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     print(line)
     if args.measure:
