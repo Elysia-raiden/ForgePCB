@@ -53,6 +53,9 @@ def export(args):
 
 
 def execute(args):
+    if args.command == "fabrication":
+        from . import fabrication
+        return fabrication.build(args)
     if args.command == "timer":
         if bool(args.scripts) != bool(args.format_dir):
             raise ValueError("生成工程需同时指定 --scripts 与 --format-dir")
@@ -99,6 +102,12 @@ def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
+    p.add_argument("source", type=Path, help="timer 原生模式输出目录")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--scripts", type=Path, required=True)
+    p.add_argument("--node", default="node")
+    p.add_argument("--measure", action="store_true")
     p = commands.add_parser("timer", help="按频率选择 555 阻容并测量 ngspice 波形")
     p.add_argument("source", type=Path, help="定时器需求 JSON")
     p.add_argument("--model", type=Path, help="定时器行为模型参数")
@@ -157,7 +166,8 @@ def main():
     started = perf_counter()
     try:
         inputs = [getattr(args, k, None) for k in ("source", "target")] + (getattr(args, "nets", None) or [])
-        size = sum(p.stat().st_size for p in inputs if p) if args.measure and any(inputs) else None
+        size = (sum(p.stat().st_size for p in inputs if p)
+                if args.measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
         if hasattr(args, "state") and args.state.suffix != ".forgepcb":
             raise ValueError("本地检查点文件必须使用 .forgepcb 扩展名")
         data = execute(args)
