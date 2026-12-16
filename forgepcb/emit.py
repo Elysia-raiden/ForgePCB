@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 
+from . import labels
 from .nets import unique_object
 
 
@@ -42,7 +43,7 @@ def properties(doc):
     return result
 
 
-def bind(docs, domain, parts, shared):
+def bind(docs, domain, parts, shared, frequency):
     doc = next(d for d in docs if d[0][1]["docType"] == domain)
     symbols = {d[0][1]["uuid"]: d for d in docs if d[0][1]["docType"] == "DEVICE"}
     instances = {h["id"]: b for h, b in doc if h["type"] == "COMPONENT"}
@@ -118,7 +119,9 @@ def bind(docs, domain, parts, shared):
                 d[:] = [(h, b) for h, b in d if not (
                     h["type"] == "OBJ" and b.get("content", "").startswith("blob:")
                     and not any(s[0][1]["docType"] == "BLOB" for s in docs))]
+        labels.schematic(doc, properties(doc), frequency)
     else:
+        labels.silk(doc, instances, properties(doc))
         for h, b in doc:
             if h["type"] == "PRIMITIVE":
                 b.setdefault("display", True)
@@ -130,7 +133,7 @@ def bind(docs, domain, parts, shared):
                 b.setdefault("folder", "")
 
 
-def materialize(stage: Path, dest: Path, parts):
+def materialize(stage: Path, dest: Path, circuit):
     if dest.exists():
         raise FileExistsError("拒绝覆盖输出工程")
     shared = {}
@@ -138,7 +141,7 @@ def materialize(stage: Path, dest: Path, parts):
     for domain, suffix in (("SCH_PAGE", ".esch2"), ("PCB", ".epcb2")):
         path, = stage.rglob("*" + suffix)
         docs = sections(path, domain)
-        bind(docs, domain, parts, shared)
+        bind(docs, domain, circuit["parts"], shared, circuit["requirements"]["frequency_hz"])
         outputs[path.relative_to(stage)] = "".join(
             encode(h) + "||" + (encode(b) if b is not None else "") + "|\n"
             for d in docs for h, b in d)

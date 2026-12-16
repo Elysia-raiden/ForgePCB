@@ -50,7 +50,7 @@ class TimerBoardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             dest = Path(folder)
             with self.assertRaises(FileExistsError):
-                emit.materialize(dest,dest,self.parts)
+                emit.materialize(dest,dest,self.circuit)
             p = dest / "broken.esch2"
             p.write_bytes(b'{"type":"DOCHEAD"}||{}')
             with self.assertRaisesRegex(ValueError,"终止符"):

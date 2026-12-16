@@ -42,6 +42,7 @@ def schematic(parts, geometry=None):
              "R1": [460, 680, 270], "R2": [460, 530, 270],
              "C1": [460, 360, 270], "C2": [960, 530, 0],
              "C3": [700, 810, 0], "C4": [980, 810, 0]}
+    place = {ref:[x-65, y-80, angle] for ref,(x,y,angle) in place.items()}
     wires, flags = [], []
     if geometry is None:
         return dict(place=place, wires=wires, flags=flags)

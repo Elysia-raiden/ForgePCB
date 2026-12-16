@@ -2,7 +2,7 @@
 const fs = require("node:fs");
 const {validateFormat, validateOuter} = require(process.argv[2]);
 const types = new Set(["META", "CANVAS", "COMPONENT", "ATTR", "LINE", "VIA", "POLY",
-                       "WIRE", "PRIMITIVE", "PREFERENCE"]);
+                       "WIRE", "PRIMITIVE", "PREFERENCE", "TEXT", "STRING"]);
 let checked = 0;
 for (const file of process.argv.slice(3)) {
   let domain;

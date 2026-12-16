@@ -82,7 +82,7 @@ def generate(args, tmp, circuit):
             or review["drc"]["errors"] or review["lint"]["errors"] or review["erc"]["errors"]
             or review["pcb"]["rats"] != 0):
         raise ValueError("生成器审查、连接或静态规则检查失败")
-    files = emit.materialize(stage, dest, circuit["parts"])
+    files = emit.materialize(stage, dest, circuit)
     script = Path(__file__).with_name("timer-pour.js")
     result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(dest),
                              "--file", str(script), "--args", json.dumps(design["board"]),

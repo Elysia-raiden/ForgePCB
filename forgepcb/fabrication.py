@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from . import nets, placement, plots, project, timer_board
+from . import nets, placement, plots, project, silk, timer_board
 from .probe import read, run
 
 
@@ -103,14 +103,18 @@ def build(args):
     report = collect(args,design)
     pads = plots.board_pads(design)
     ipc = plots.ipc_check(args.out/"board.ipc", pads, design["pcb"]["vias"])
-    gerber = plots.verify(args.out/"gerber.zip", design, pads)
+    layers = plots.parse_zip(args.out/"gerber.zip")
+    gerber = plots.verify(layers, design, pads)
+    printing = silk.check(layers["GTO"], layers["GTS"])
+    if printing["violations"] or printing["openings"] != len(pads):
+        raise ValueError(f"顶层丝印与开窗核对未通过：{printing}")
     for name, data in assembly(args.out, design).items():
         with (args.out/name).open("xb") as f:
             f.write(data)
         report["files"][name] = sha256(data).hexdigest()
-    result = dict(status="PASS",scope="timer_export_checks",ipc_pads=ipc,gerber=gerber,
+    result = dict(status="PASS",scope="timer_export_checks",ipc_pads=ipc,gerber=gerber,silk=printing,
                   assembly_parts=len(design["parts"])-1,release="REVIEW",
                   review=["J1 为手焊焊盘，已从装配副表排除，原始锡膏层仍含 J1",
-                          "未核实采购料号、丝印间距、钢网工艺及工厂能力"])
+                          "未核实采购料号、丝印互距、钢网工艺及工厂能力"])
     timer_board.save(args.out/"verification.json",report | result)
     return result

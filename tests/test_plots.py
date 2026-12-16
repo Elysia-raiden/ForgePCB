@@ -3,10 +3,23 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 
-from forgepcb import fabrication, plots
+from forgepcb import fabrication, plots, silk
 
 
 class PlotTests(unittest.TestCase):
+    def test_text_to_mask_accounts_for_width(self):
+        mask = ("%AMRoundRect*1,1,$1,$2,$3*20,1,$1,$2,$3,$4,$5,0*%\n"
+                "%ADD10RoundRect,0.1X-0.5X0.25X0.5X0.25*%\n"
+                "G04 Pad Start*\nG54D10*\nG01X1000000Y1000000D03*\nG04 Pad End*")
+        text = ("%ADD11C,0.2*%\nG04 Text Start*\nG54D11*\n"
+                "G01X100000Y1500000D02*\nG01X1800000Y1500000D01*\nG04 Text End*")
+        self.assertEqual(silk.check(text,mask)["min_gap_nm"],100000)
+        self.assertEqual(silk.check(text.replace("1500000","1499999"),mask)["violations"],1)
+        with self.assertRaisesRegex(ValueError,"极性"):
+            silk.check("%LPC*%\n"+text,mask)
+        with self.assertRaisesRegex(ValueError,"开窗范围"):
+            silk.check(text,mask.replace("G54D10","G54D99"))
+
     def test_holes(self):
         text = "M48\n;TYPE=PLATED\nMETRIC,LZ,0000.000000\nT01C0.3048\n%\nG90\nT01\nX2.54Y5.08\nM30"
         vias = [dict(drill=12,at=[100,200])]

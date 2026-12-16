@@ -156,8 +156,7 @@ def parse_zip(path):
     return files
 
 
-def verify(path, design, pads):
-    files = parse_zip(path)
+def verify(files, design, pads):
     required = {"GTL","GBL","GTO","GBO","GTS","GBS","GTP","GKO",
                 "Drill_PTH_Through.DRL","Drill_PTH_Through_Via.DRL"}
     if files.keys() != required:

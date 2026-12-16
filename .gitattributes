@@ -2,6 +2,7 @@
 *.md text eol=lf
 *.py text eol=lf
 *.js text eol=lf
+*.cjs text eol=lf
 *.code-workspace text eol=lf
 # Preserve native EDA records byte-for-byte while allowing text diffs.
 *.eprj3 -text diff
