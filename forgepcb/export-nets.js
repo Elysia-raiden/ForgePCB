@@ -16,10 +16,31 @@ async function exportFile(api, label) {
   if (!file) throw new Error(label + " 未返回网表");
   return JSON.parse(await file.text());
 }
+async function review(api) {
+  const pass = await api.check(true, false, false);
+  const issues = await api.check(true, false, true);
+  if (typeof pass !== "boolean" || !Array.isArray(issues)) throw Error("DRC 结果格式不明");
+  return {pass, issues};
+}
 for (const page of sheets) await activate(page);
 const stable = await eda.sch_Document.waitForAllDocsConsistent({timeoutMs: 60000});
 if (!stable.ok) throw new Error(stable.timeout ? "原理图同步超时" : "原理图同步不可用");
 const sch = await exportFile(eda.sch_ManufactureData, "schematic");
+const schematic = __args.drc ? await review(eda.sch_Drc) : null;
 await activate(boards[0]);
 const pcb = await exportFile(eda.pcb_ManufactureData, "board");
-return {sch, pcb};
+if (!__args.drc) return {sch, pcb};
+const doc = eda.pcb_Document;
+if (await doc.getCalculatingRatlineStatus() !== "active") {
+  if (!await doc.startCalculatingRatline()) throw Error("无法启动飞线计算");
+}
+const layout = await review(eda.pcb_Drc);
+if (await doc.getCalculatingRatlineStatus() !== "active") throw Error("飞线计算未启用");
+const ratlines = await doc.getRatlines({limit:100});
+if (__args.timer) {
+  const pours = await eda.pcb_PrimitivePour.getAll("GND", 2);
+  const filled = pours.length === 1 && await pours[0].getCopperRegion();
+  if (!filled || !filled.getState_PourFills().length) throw Error("重新打开后未读到底面地铜");
+  return {sch, pcb, drc:{schematic, layout, ratlines}, groundFills:filled.getState_PourFills().length};
+}
+return {sch, pcb, drc:{schematic, layout, ratlines}};

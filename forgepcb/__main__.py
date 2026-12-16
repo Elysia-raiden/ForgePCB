@@ -30,7 +30,9 @@ def export(args):
         copy = Path(scratch) / "project"
         source = snapshot(root, copy)
         project.validate(copy, source)
-        payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js), "--timeout", "150000"])
+        options = {"drc": getattr(args, "drc", False), "timer": getattr(args, "timer", False)}
+        flags = ["--args", json.dumps(options)] if options["drc"] else []
+        payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js), "--timeout", "150000", *flags])
         if source != snapshot(root):
             raise ValueError("导出期间原工程已变化，拒绝混用快照")
     raw = json.loads(payload, object_pairs_hook=nets.unique_object)
@@ -40,12 +42,25 @@ def export(args):
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x", encoding="utf-8") as f:
         f.write(payload)
-    return nets.check(sch, pcb, args.limit) | evidence
+    report = nets.check(sch, pcb, args.limit) | evidence
+    if getattr(args, "drc", False):
+        report["native"] = nets.review(raw["value"]["drc"])
+        if options["timer"]:
+            report["ground_fills"] = raw["value"]["groundFills"]
+        report["status"] = ("PASS" if report["native"]["status"] == report["connectivity"] == "PASS"
+                            else "FAIL")
+    return report
 
 
 def execute(args):
     if args.command == "timer":
-        return oscillator.build(args)
+        if bool(args.scripts) != bool(args.format_dir):
+            raise ValueError("生成工程需同时指定 --scripts 与 --format-dir")
+        result = oscillator.build(args)
+        if args.scripts and result["status"] == "PASS":
+            from . import timer_board
+            return timer_board.build(args, result, export)
+        return result
     if args.command == "routes":
         return routing.check(args.source, args.target, args.limit)
     if args.command == "init":
@@ -88,6 +103,9 @@ def main():
     p.add_argument("source", type=Path, help="定时器需求 JSON")
     p.add_argument("--model", type=Path, help="定时器行为模型参数")
     p.add_argument("--ngspice", type=Path, help="本地可信的 ngspice 共享库")
+    p.add_argument("--scripts", type=Path, help="生成原生工程所需的外部写入脚本目录")
+    p.add_argument("--format-dir", type=Path, help="含 validate.js 和 validate-source.js 的目录")
+    p.add_argument("--node", default="node")
     p.add_argument("--out", type=Path, required=True, help="新的输出目录")
     p.add_argument("--measure", action="store_true")
     for name, label in [("init", "保存首个原生工程检查点"), ("resume", "核对现场并恢复任务卡"),
@@ -119,6 +137,7 @@ def main():
             p.add_argument("--out", type=Path, required=True)
             p.add_argument("--scripts", type=Path, required=True)
             p.add_argument("--node", default="node")
+            p.add_argument("--drc", action="store_true", help="同时检查原理图和 PCB 严格 DRC 与飞线")
         else:
             p.add_argument("source", type=Path)
         if name in ("diff", "positions", "routes"):

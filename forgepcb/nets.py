@@ -84,6 +84,18 @@ def stats(parts):
                 nets=len(counts) - int("" in counts))
 
 
+def review(drc):
+    result = {}
+    for side in ("schematic", "layout"):
+        check = drc[side]
+        result[side] = check["pass"] is True and check["issues"] == []
+    lines = drc["ratlines"]
+    result["zero_ratlines"] = (lines["items"] == [] and lines["hasMore"] is False
+                               and lines.get("total", 0) == 0)
+    result["status"] = "PASS" if all(result.values()) else "FAIL"
+    return result
+
+
 def groups(parts):
     nets = defaultdict(set)
     for uid, part in parts.items():
