@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "layers": 2,
+  "rules": [
+    {"id": "global", "source": "RC 演示约束 v1", "nets": "*", "min": "8mil", "max": "0.35mm"},
+    {"id": "sense", "source": "RC 顶层信号约定 v1", "nets": ["SENSE"], "allow": [1], "min": "0.254mm"}
+  ]
+}

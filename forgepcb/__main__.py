@@ -10,7 +10,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-from . import nets, placement, project
+from . import nets, placement, project, routing
 from .project import snapshot
 from .probe import run
 
@@ -40,6 +40,8 @@ def export(args):
 
 
 def execute(args):
+    if args.command == "routes":
+        return routing.check(args.source, args.target, args.limit)
     if args.command == "init":
         return project.init(args.project, args.state, args.task)
     if args.command == "resume":
@@ -93,6 +95,7 @@ def main():
         p.add_argument("--measure", action="store_true")
     for name, label in [("export", "导出原理图和 PCB 原生网表并核对"),
                         ("check", "核验双网表"), ("diff", "按稳定身份比较两版原理图连接"),
+                        ("routes", "按外部规则核对原生 PCB 直线走线"),
                         ("positions", "对照两版原生贴装坐标表"),
                         ("inspect", "分页查询原理图网络端点")]:
         p = commands.add_parser(name, help=label)
@@ -105,7 +108,7 @@ def main():
             p.add_argument("--node", default="node")
         else:
             p.add_argument("source", type=Path)
-        if name in ("diff", "positions"):
+        if name in ("diff", "positions", "routes"):
             p.add_argument("target", type=Path)
         if name == "positions":
             p.add_argument("--nets", type=Path, nargs=2, help="两版对应双网表，按稳定 ID 比较")
@@ -129,7 +132,7 @@ def main():
         size = None
         code = 2
     else:
-        code = int(data.get("status") == "STALE" or data.get("connectivity") == "FAIL"
+        code = int(data.get("status") in {"STALE", "FAIL", "UNKNOWN"} or data.get("connectivity") == "FAIL"
                    or "FAIL" in data.get("cross_checks", []))
     line = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     print(line)

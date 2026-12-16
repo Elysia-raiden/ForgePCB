@@ -1,0 +1,130 @@
+"""读取文件夹工程中单份 .epcb2 的静态 PCB 文档，不解释协同编辑状态。"""
+from dataclasses import dataclass
+from decimal import Decimal
+import json
+from pathlib import Path
+
+from .nets import required, unique_object
+
+
+def decode(data):
+    return json.loads(data, parse_float=Decimal, object_pairs_hook=unique_object)
+
+
+def normalized(key):
+    if not isinstance(key, str) or not key:
+        raise ValueError("非法对象标识")
+    if key.startswith("["):
+        return json.dumps(decode(key), ensure_ascii=False, separators=(",", ":"))
+    return key
+
+
+def records(path: Path):
+    """只在 PCB 文档内合并票据。类型变化、删除也参与同一 ID 的竞争。"""
+    rows = {}
+    board_id = client = None
+    with path.open(encoding="utf-8-sig") as stream:
+        for i, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            header, sep, body = line.rstrip("\n").partition("||")
+            # 有的保存版本省略最后一个终止符。仅在 EOF 且 JSON 完整时接受。
+            if sep and not line.endswith("\n") and not body.endswith("|"):
+                if not isinstance(decode(body), dict):
+                    raise ValueError(f"第 {i} 行末尾缺少完整对象")
+                body += "|"
+            if not sep or not body.endswith("|"):
+                raise ValueError(f"第 {i} 行记录不完整")
+            head = decode(header)
+            kind = required(head, "type")
+            if kind == "DOCHEAD":
+                meta = decode(body[:-1])
+                client = None
+                if required(meta, "docType") == "PCB":
+                    uid = required(meta, "uuid")
+                    if board_id and board_id != uid:
+                        raise ValueError("不支持多个 PCB 文档")
+                    board_id, client = uid, required(meta, "client")
+                continue
+            if client is None:
+                continue
+            if "pend" in head or "revoke" in head or kind == "DELETE_DOC":
+                raise ValueError(f"第 {i} 行涉及不支持的协同或文档删除状态")
+            key = normalized(head["id"])
+            if type(head["ticket"]) is not int or head["ticket"] < 0:
+                raise ValueError(f"第 {i} 行票据无效")
+            version = head["ticket"], client
+            old = rows.get(key)
+            if old and old[0] == version and old[1:3] != (kind, body):
+                raise ValueError(f"第 {i} 行相同版本内容冲突")
+            if not old or version > old[0]:
+                rows[key] = version, kind, body, i
+    if not board_id:
+        raise ValueError("没有 PCB 文档")
+    for key, (_, kind, body, i) in rows.items():
+        if body != "|" and kind in {"LAYER", "LAYER_PHYS", "LINE", "ARC", "POLY", "VIA"}:
+            yield kind, key, decode(body[:-1]), i
+
+
+@dataclass(frozen=True)
+class Trace:
+    key: str
+    line: int
+    net: str
+    layer: int
+    width_nm: Decimal
+
+
+@dataclass
+class Board:
+    copper: list[int]
+    traces: list[Trace]
+    vias: int
+    unsupported: list[int]
+
+
+def load(path):
+    copper = {}
+    layers = {}
+    order = {}
+    geometry = []
+    vias = 0
+    for kind, key, data, line in records(path):
+        if kind in ("LAYER", "LAYER_PHYS"):
+            tag, layer = decode(key)
+            if tag != kind or type(layer) is not int or data.get("layerId", layer) != layer:
+                raise ValueError(f"第 {line} 行层标识不一致")
+            if kind == "LAYER_PHYS":
+                order[layer] = data["zIndex"]
+            else:
+                role = required(data, "layerType")
+                layers[layer] = role
+                if role in ("TOP", "BOTTOM", "SIGNAL", "PLANE") and data["use"] is True:
+                    copper[layer] = role
+        elif kind == "VIA":
+            vias += 1
+        else:
+            geometry.append((kind, key, data, line))
+    if (len(copper) < 2 or any(type(order.get(i)) is not int for i in copper) or
+            len({order[i] for i in copper}) != len(copper)):
+        raise ValueError("物理铜层缺失或层序不唯一")
+    stack = sorted(copper, key=order.get)
+    if copper[stack[0]] != "TOP" or copper[stack[-1]] != "BOTTOM":
+        raise ValueError("叠层上下表面无法确认")
+    traces, unknown = [], []
+    for kind, key, data, line in geometry:
+        layer = data["layerId"]
+        if type(layer) is not int or layer not in layers:
+            raise ValueError(f"第 {line} 行图元层未知")
+        if layer not in copper:
+            if data.get("netName") or layers[layer] in ("TOP", "BOTTOM", "SIGNAL", "PLANE"):
+                unknown.append(line)
+            continue
+        if kind != "LINE" or not data.get("netName"):
+            unknown.append(line)
+            continue
+        width = data["width"]
+        if type(width) not in (int, Decimal) or not 0 < width < 1_000_000:
+            raise ValueError(f"第 {line} 行线宽无效")
+        traces.append(Trace(key, line, required(data, "netName"), layer, Decimal(width) * 25400))
+    return Board(stack, traces, vias, unknown)
