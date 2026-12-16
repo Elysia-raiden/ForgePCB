@@ -44,7 +44,7 @@ def capabilities(lib):
     functions = {}
     for instance, group in lib["functions"].items():
         roles = {}
-        for role,(gpio,af,drive) in group.items():
+        for role,(gpio,af,drive) in sorted(group.items()):
             if gpio not in pins or type(af) is not int or not 0 <= af <= 15:
                 raise ValueError(f"{instance}.{role} 不在当前封装中或缺少复用编号")
             if drive not in ("in","out","od","turnaround"):
@@ -57,7 +57,10 @@ def capabilities(lib):
 
 
 def validate(spec,lib,functions):
-    exact(spec,"device package supply_mv fixed ports modes pullups")
+    fields = "device package supply_mv fixed ports modes pullups"
+    if isinstance(spec, dict) and "port_priority" in spec:
+        fields += " port_priority"
+    exact(spec, fields)
     if (spec["device"],spec["package"]) != (lib["device"],lib["package"]):
         raise ValueError("器件完整型号或封装与资源库不符")
     low,high = lib["supply_mv"]
@@ -73,6 +76,11 @@ def validate(spec,lib,functions):
         active.update(unique(members))
     if not ports or active != ports.keys():
         raise ValueError("接口和模式覆盖不一致")
+    if "port_priority" in spec:
+        priority = spec["port_priority"]
+        if (not isinstance(priority, list) or len(priority) != len(ports)
+                or not all(isinstance(k, str) for k in priority) or set(priority) != ports.keys()):
+            raise ValueError("port_priority 必须是完整、无重复的接口名称数组")
     for label, port in ports.items():
         named(label)
         exact(port,"instances signals peer")
@@ -93,7 +101,9 @@ def validate(spec,lib,functions):
 def solve(spec, lib, budget=10000):
     functions = capabilities(lib)
     validate(spec,lib,functions)
-    ports = list(spec["ports"].items())
+    # JSON 对象键无序；只有显式优先级和每个接口的候选数组决定搜索偏好。
+    priority = list(spec["port_priority"]) if "port_priority" in spec else sorted(spec["ports"])
+    ports = [(name, spec["ports"][name]) for name in priority]
     conflicts = Counter()
     visited = 0
     chosen = {}
@@ -134,14 +144,17 @@ def solve(spec, lib, budget=10000):
         return False
 
     solved = visit(0,dict(spec["fixed"]))
+    execution = dict(requirements=digest(spec), library=digest(lib), port_priority=priority,
+                     ordering_policy="role_id_ascii_v1", budget=budget, solver_version="pin_assignment_v2")
     report = dict(status="PASS" if solved else "FAIL", scope="pin_assignment",
-                  library=digest(lib), requirements=digest(spec), attempts=visited,
+                  library=execution["library"], requirements=execution["requirements"], attempts=visited,
+                  execution=execution, execution_digest=digest(execution),
                   rejected=[dict(code=c,resource=r,first=a,second=b,count=n)
                             for (c,r,a,b),n in conflicts.items()])
     if solved:
         report["assignments"] = chosen
         report["modes"] = {m:{k:(v["instance"] if k in active else "high_z_required")
-                              for k,v in chosen.items()} for m,active in spec["modes"].items()}
+                              for k,v in chosen.items()} for m,active in sorted(spec["modes"].items())}
         report["firmware"] = {"status":"UNKNOWN","other_aliases":"high_z_required",
                               "turnaround":"protocol_required"}
     return report

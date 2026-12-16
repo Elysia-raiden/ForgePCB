@@ -2,9 +2,88 @@ import unittest
 from pathlib import Path
 
 from forgepcb import resources as res
+from forgepcb.project import digest
 
 
 DATA = Path(__file__).resolve().parents[1]/"examples"/"control"
+
+
+class PriorityTests(unittest.TestCase):
+    def setUp(self):
+        self.lib = dict(device="test", package="pkg", supply_mv=[3000,3600],
+                        source=dict(url="https://example.invalid", revision="1",
+                                    pinout="test", sha256="0"*64),
+                        pads={"p1":["x"], "p2":["y"], "p3":["z"]},
+                        functions={k:{"TX":[pin,0,"out"]} for k,pin in
+                                   [("A1","x"), ("A2","y"), ("B1","x"), ("B2","z")]})
+        self.spec = dict(device="test", package="pkg", supply_mv=3300, fixed={},
+                         ports={k:dict(instances=[k.upper()+"1",k.upper()+"2"],
+                                       signals={"TX":k}, peer={"TX":"in"}) for k in "ab"},
+                         modes={"run":["a","b"]}, pullups={})
+
+    def assert_choice(self, report, expected):
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual({k:v["instance"] for k,v in report["assignments"].items()}, expected)
+
+    def test_object_order_does_not_change_choice(self):
+        ab = res.solve(self.spec, self.lib)
+        self.spec["ports"] = dict(reversed(self.spec["ports"].items()))
+        ba = res.solve(self.spec, self.lib)
+        self.assertEqual(ab["requirements"], ba["requirements"])
+        for result in (ab, ba):
+            self.assert_choice(result, {"a":"A1", "b":"B2"})
+            self.assertEqual(result["rejected"], [
+                dict(code="pad", resource="p1", first="a:A1.TX@x", second="b:B1.TX@x", count=1)])
+        self.assertEqual(ab, ba)
+
+    def test_priority_and_candidate_order_are_meaningful(self):
+        default = res.solve(self.spec, self.lib)
+        priority = res.solve(self.spec | {"port_priority":["b","a"]}, self.lib)
+        self.assert_choice(priority, {"a":"A2", "b":"B1"})
+        self.assertEqual(priority["execution"]["port_priority"], ["b","a"])
+        self.assertNotEqual(priority["execution_digest"], default["execution_digest"])
+        self.spec["ports"]["a"]["instances"].reverse()
+        preferred = res.solve(self.spec, self.lib)
+        self.assert_choice(preferred, {"a":"A2", "b":"B1"})
+        self.assertNotEqual(preferred["requirements"], default["requirements"])
+        self.assertNotEqual(preferred["execution_digest"], default["execution_digest"])
+
+    def test_execution_dependencies(self):
+        result = res.solve(self.spec, self.lib, budget=3)
+        self.assert_choice(result, {"a":"A1", "b":"B2"})
+        expected = dict(requirements=digest(self.spec), library=digest(self.lib),
+                        port_priority=["a","b"], ordering_policy="role_id_ascii_v1",
+                        budget=3, solver_version="pin_assignment_v2")
+        self.assertEqual(result["execution"], expected)
+        self.assertEqual(result["execution_digest"], digest(expected))
+        larger = res.solve(self.spec, self.lib, budget=4)
+        self.assertEqual(result["assignments"], larger["assignments"])
+        self.assertNotEqual(result["execution_digest"], larger["execution_digest"])
+        with self.assertRaisesRegex(RuntimeError, "预算"):
+            res.solve(self.spec, self.lib, budget=2)
+
+    def test_invalid_priority_is_not_ignored(self):
+        for value in (["a","a"], ["a"], ["a","x"], "ab", [], None, ["a",{}]):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "port_priority"):
+                res.solve(self.spec | {"port_priority":value}, self.lib)
+        with self.assertRaises(ValueError):
+            res.solve(self.spec | {"port_priority":["a","b"], "extra":0}, self.lib)
+
+    def test_order_independent_rejection_evidence(self):
+        self.spec["ports"]["b"]["instances"] = ["B1"]
+        self.spec["ports"]["a"]["instances"] = ["A1"]
+        # 同一候选同时出现方向错误与共脚冲突，反转角色顺序不应改变拒绝项。
+        self.lib["functions"]["B1"]["RX"] = ["z",1,"in"]
+        self.spec["ports"]["b"]["signals"]["RX"] = "rx"
+        self.spec["ports"]["b"]["peer"]["RX"] = "in"
+        report = res.solve(self.spec, self.lib)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual({e["code"] for e in report["rejected"]}, {"pad","direction"})
+        self.assertNotIn("assignments", report)
+        for obj, key in ((self.lib,"pads"), (self.lib["functions"],"B1"),
+                         (self.lib,"functions"), (self.spec["ports"]["b"],"signals")):
+            obj[key] = dict(reversed(obj[key].items()))
+        self.assertEqual(res.solve(self.spec, self.lib), report)
 
 
 class ResourceTests(unittest.TestCase):
