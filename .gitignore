@@ -1,0 +1,27 @@
+# Local planning, project memory, private fixtures and generated evidence
+/.local/
+/PROJECT_MEMORY.md
+/private/
+/work/
+/outputs/
+/artifacts/
+*.log
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.vscode/
+.idea/
+
+# Runtimes and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+node_modules/
+Thumbs.db
+.DS_Store

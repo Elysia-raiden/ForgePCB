@@ -1,0 +1,11 @@
+* text=auto
+*.md text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.code-workspace text eol=lf
+# Preserve native EDA records byte-for-byte while allowing text diffs.
+*.eprj3 -text diff
+*.esch2 -text diff
+*.epcb2 -text diff
+*.ecfg -text diff
+*.evar -text diff

@@ -1,0 +1,16 @@
+{
+  "folders": [
+    { "name": "ForgePCB", "path": "." }
+  ],
+  "settings": {
+    "files.encoding": "utf8",
+    "git.openRepositoryInParentFolders": "never",
+    "git.autoRepositoryDetection": true,
+    "git.repositoryScanIgnoredFolders": [".local", "private", "work"],
+    "search.exclude": {
+      "**/.local/**": true,
+      "**/artifacts/**": true,
+      "**/outputs/**": true
+    }
+  }
+}
