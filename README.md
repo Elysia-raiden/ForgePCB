@@ -4,7 +4,27 @@
 
 ForgePCB 面向独立硬件开发者和小型研发团队。目标是让工程师从一份需求开始，得到可编辑的原理图、PCB、制造资料和一组能复查的验证结果。即使更换模型或中断会话，下一步也能从工程文件和项目记录中恢复。
 
-**当前阶段：M1 只读工程核验。** 已提供工程检查点、原生走线规则检查、双网表导出、逐脚核对、贴装与电气差异查询，以及 RC 电路的编辑器读回与瞬态仿真。下文的整板工作流与三组验收案例仍是开发目标。
+**当前阶段：M2 定时器设计。** 已有工程检查点、双网表与走线检查及 RC 探针。现在可以从目标频率选择阻容、生成引脚连接并用 ngspice 测频。自动绘图、布板和制造交付仍在开发中。
+
+## 从频率要求出发
+
+在仓库根目录，用 Python 3.11+ 和可信的 ngspice 共享库运行。示例输出路径必须是新目录。
+
+~~~sh
+python -m forgepcb timer examples/timer/1hz.json --model examples/timer/tlc555.json --ngspice "路径/ngspice.dll" --out outputs/one
+python -m forgepcb timer examples/timer/2hz.json --model examples/timer/tlc555.json --ngspice "路径/ngspice.dll" --out outputs/two
+~~~
+
+输入为 5 V、0.5–10 Hz、板框尺寸及左侧接线位置（毫米）。读取 [TI TLC555 数据手册](https://www.ti.com/lit/ds/symlink/tlc555.pdf) 的表 4-1、图 6-5 和式 3，按无稳态连接选择 E24 电阻和标称电容，优先满足误差预算，再取接近 55% 的输出高电平占空比。J1 的 1/2/3 脚为 VCC、OUT、GND。用独立端点表核对每一脚。
+
+| 输入 | 选值 R1 / R2 / C1 | ngspice-46 首次标称测频 |
+| --- | --- | --- |
+| 1 Hz | 62 kΩ / 300 kΩ / 2.2 μF | 0.9901 Hz |
+| 2 Hz | 160 kΩ / 680 kΩ / 470 nF | 2.0202 Hz |
+
+输出为 circuit.json（设计）、nominal.cir（实际仿真输入）、wave.json（时间、输出和定时节点波形）、simulation.json（五个周期和验收结果）。测量输出上升沿间隔，要求最后五周期均频误差 ≤10%、最长与最短周期比 ≤1.02，另查停振和摆幅。去掉 --model 参数应返回 UNKNOWN，不能用选型预测替代实跑。设置环境变量 FORGEPCB_NGSPICE 指向共享库后执行单元测试，额外验证定时电容减半时测频翻倍并被拒绝。
+
+本项目的[简化模型](examples/timer/tlc555.json)仅适用于 RESET 接高、触发与阈值输入相连的标称定时分析。开关由定时电容电压控制，阈值为电源的 1/3 和 2/3；开关电阻为建模假设。观测输出采用等效上拉，控制电压理想化，不模拟器件传播延迟、输出负载能力、去耦效果或温漂。不是厂家宏模型，也不是实测。
 
 ## 保存后的走线满足哪些约束？
 

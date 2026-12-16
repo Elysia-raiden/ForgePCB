@@ -1,0 +1,6 @@
+{
+  "supply_v": 5,
+  "frequency_hz": 1,
+  "board_mm": [35, 25],
+  "connector_y_mm": 12.5
+}

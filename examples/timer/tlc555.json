@@ -1,0 +1,8 @@
+{
+  "type": "tlc555-astable-switch-v1",
+  "source": "https://www.ti.com/lit/ds/symlink/tlc555.pdf",
+  "threshold_low_ratio": 0.3333333333333333,
+  "threshold_high_ratio": 0.6666666666666666,
+  "discharge_on_ohm": 10,
+  "discharge_off_ohm": 1000000000000
+}

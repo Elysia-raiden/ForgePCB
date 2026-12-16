@@ -10,7 +10,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-from . import index, nets, placement, project, routing
+from . import index, nets, oscillator, placement, project, routing
 from .project import snapshot
 from .probe import run
 
@@ -44,6 +44,8 @@ def export(args):
 
 
 def execute(args):
+    if args.command == "timer":
+        return oscillator.build(args)
     if args.command == "routes":
         return routing.check(args.source, args.target, args.limit)
     if args.command == "init":
@@ -82,6 +84,12 @@ def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("timer", help="按频率选择 555 阻容并测量 ngspice 波形")
+    p.add_argument("source", type=Path, help="定时器需求 JSON")
+    p.add_argument("--model", type=Path, help="定时器行为模型参数")
+    p.add_argument("--ngspice", type=Path, help="本地可信的 ngspice 共享库")
+    p.add_argument("--out", type=Path, required=True, help="新的输出目录")
+    p.add_argument("--measure", action="store_true")
     for name, label in [("init", "保存首个原生工程检查点"), ("resume", "核对现场并恢复任务卡"),
                         ("checkpoint", "为已复核的工程追加检查点"), ("restore", "恢复到新的工程目录")]:
         p = commands.add_parser(name, help=label)
@@ -125,7 +133,7 @@ def main():
         if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
     args = parser.parse_args()
-    if args.limit < 1 or getattr(args, "offset", 0) < 0 or getattr(args, "net", "x").strip() == "":
+    if getattr(args, "limit", 1) < 1 or getattr(args, "offset", 0) < 0 or getattr(args, "net", "x").strip() == "":
         parser.error("limit 必须为正，offset 不能为负，网络名不能为空")
     started = perf_counter()
     try:
