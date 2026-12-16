@@ -7,6 +7,8 @@
 /artifacts/
 *.forgepcb
 *.forgepcb-*
+*.forgeidx
+*.forgeidx-*
 *.log
 
 # Local settings and credentials

@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
+from hashlib import sha256
 from pathlib import Path
 
 
@@ -51,14 +52,30 @@ def parse(raw):
     return parts
 
 
-def load(path: Path):
-    raw = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+def seal(raw, fingerprint, editor):
+    """将本次导出绑定到输入快照。摘要用于发现误混版，不是数字签名。"""
+    evidence = dict(fingerprint=fingerprint, editor=editor, schema=1)
+    payload = json.dumps([evidence, raw["value"]], ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False)
+    return evidence | {"sha256": sha256(payload.encode()).hexdigest()}
+
+
+def decode(content):
+    raw = json.loads(content, object_pairs_hook=unique_object)
     if raw.get("ok") is not True:
         raise ValueError("原生网表导出未成功")
     sch, pcb = (raw["value"][k] for k in ("sch", "pcb"))
     if required(sch, "projectId") != required(pcb, "projectId"):
         raise ValueError("原理图与 PCB 不属于同一工程")
-    return parse(sch), parse(pcb)
+    evidence = raw.get("forgepcb")
+    if "forgepcb" in raw and evidence != seal(raw, required(evidence, "fingerprint"),
+                                              required(evidence, "editor")):
+        raise ValueError("导出摘要校验失败，请重新导出")
+    return parse(sch), parse(pcb), evidence
+
+
+def load(path: Path):
+    return decode(path.read_bytes())[:2]
 
 
 def stats(parts):

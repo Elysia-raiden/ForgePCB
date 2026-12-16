@@ -50,6 +50,15 @@ python -m forgepcb inspect outputs/nets.json --net GND --offset 0 --limit 5
 python -m forgepcb diff outputs/nets.json outputs/nets.json
 ~~~
 
+**确认网表仍对应当前工程**：新导出的 JSON 带有工程文件指纹、编辑器版本和内容摘要。比较已保存的文件时加 `--project`，不需要打开客户端。重复查询可加 `--index`：
+
+~~~sh
+python -m forgepcb check outputs/nets.json --project outputs/rc-01/project
+python -m forgepcb inspect outputs/nets.json --net GND --project outputs/rc-01/project --index outputs/rc.forgeidx
+~~~
+
+首次建立索引显示 BUILT，后续命中显示 HIT；每次仍核对网表文件散列。索引只用于加速查询，不作为验收证据。换网表后另取新索引路径；损坏的本地索引可从原网表重建。检查现场需要额外读取工程文件。CURRENT 表示文件指纹匹配；不匹配时返回 STALE、退出 1 且不返回旧端点。未指定现场时为 OFFLINE，缺少绑定的历史网表为 UNBOUND，仅支持离线分析。摘要不是数字签名。
+
 - `export` 和 `check` 分开报告引脚连接与库属性。RC 示例的 GND 应含 C1.2、R1.2。首次实跑双侧连接一致，但 Device 标识有两处差异（REVIEW），不能据此放行物料。缺失的引脚与存在但未命名的引脚分开处理。
 - `diff` 最后一行是同一快照自检，预期 counts 为空。将第二个文件换成下一版，可区分器件增删、位号变化、端点集合不变的改名、引脚改网与属性变化。依赖跨版稳定的 Unique ID；不靠相似位号猜测身份。不比较 PCB 几何或实际铜层。
 - 支持 JLCEDA 2.0.0 双网表，要求同一快照两侧 projectId 相同。拒绝重复位号或身份，不自动合并分单元记录。每类默认展示 5 条，omitted 给出未展示总数。退出码 0 表示所查连接无差异或查询完成，1 表示某版两侧不一致，2 表示输入或执行错误。属性复核独立于连接退出码。
@@ -65,7 +74,7 @@ python -m forgepcb positions old.tsv new.tsv --nets old.json new.json
 
 默认按位号匹配；重编号时提供每版配套的完整双网表，检查两侧连接和位号覆盖后按 Unique ID 比较。仍需自行确保输入属于相应版本，位号一致本身不能证明同版。输入为 UTF-8 或带 BOM 的 UTF-16，列名为 Designator、Mid X、Mid Y、Layer、Rotation。坐标须带 mm、mil、um 或 nm，面别用 T/B，角度以度表示。结果为整数纳米和毫度，不对底面二次镜像。缺单位、精度损失和重复位号会报错。
 
-查询可加 `--measure`：标准输出仍只有结果，标准错误另给出命令、退出码、输入文件总字节、结果 JSON 的 UTF-8 字节数（不含换行）及进程内耗时。无法统计时字节数为 null。两项字节数分别描述文件体积和返回量，不等于模型 token 或费用。
+查询可加 `--measure`：标准输出仍只有结果，标准错误另给出命令、退出码、直接输入文件总字节（不含工程目录扫描和索引读写）、结果 JSON 的 UTF-8 字节数（不含换行）及进程内耗时。无法统计时字节数为 null。两项字节数分别描述文件体积和返回量，不等于模型 token 或费用。
 
 ## 运行首批测试
 

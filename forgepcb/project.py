@@ -1,5 +1,5 @@
 """本地检查点：保存工程原始字节和任务，不用目录时间推测基线。"""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -129,17 +129,25 @@ def save(db, root, task, parent=None, expected=None):
         return card(revision(db))
 
 
-def init(root, state, task):
-    if state.resolve().is_relative_to(root.resolve()):
-        raise ValueError("检查点必须位于原工程外")
+@contextmanager
+def new_database(state):
+    if state.exists() or state.is_symlink():
+        raise FileExistsError("目标数据库已存在")
     state.parent.mkdir(parents=True, exist_ok=True)
     # 同卷发布，目标存在时硬链接失败，不覆盖任何同名文件。
     with tempfile.TemporaryDirectory(dir=state.parent) as tmp:
         draft = Path(tmp) / "state.db"
         with closing(sqlite3.connect(draft)) as db:
-            db.executescript(SCHEMA)
-            result = save(db, root, task)
+            yield db
         os.link(draft, state)
+
+
+def init(root, state, task):
+    if state.resolve().is_relative_to(root.resolve()):
+        raise ValueError("检查点必须位于原工程外")
+    with new_database(state) as db:
+        db.executescript(SCHEMA)
+        result = save(db, root, task)
     return result
 
 

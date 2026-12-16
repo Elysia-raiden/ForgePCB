@@ -10,7 +10,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-from . import nets, placement, project, routing
+from . import index, nets, placement, project, routing
 from .project import snapshot
 from .probe import run
 
@@ -33,10 +33,14 @@ def export(args):
         payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js), "--timeout", "150000"])
         if source != snapshot(root):
             raise ValueError("导出期间原工程已变化，拒绝混用快照")
+    raw = json.loads(payload, object_pairs_hook=nets.unique_object)
+    raw["forgepcb"] = nets.seal(raw, project.digest(source), doctor["value"]["version"])
+    payload = project.canonical(raw)
+    sch, pcb, evidence = nets.decode(payload)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x", encoding="utf-8") as f:
         f.write(payload)
-    return nets.check(*nets.load(args.out), args.limit) | {"fingerprint": project.digest(source)}
+    return nets.check(sch, pcb, args.limit) | evidence
 
 
 def execute(args):
@@ -57,21 +61,22 @@ def execute(args):
         left, right = args.nets or (None, None)
         return placement.compare(placement.read(args.source, left), placement.read(args.target, right),
                                  limit=args.limit, offset=args.offset, by_uid=bool(args.nets))
-    sch, pcb = nets.load(args.source)
+    if args.command == "inspect":
+        return index.inspect(args.source.read_bytes(), args.net, args.offset, args.limit,
+                             args.project, args.index)
+    sch, pcb, evidence = nets.decode(args.source.read_bytes())
     if args.command == "check":
-        return nets.check(sch, pcb, args.limit)
+        binding = index.guard(evidence, args.project)
+        if binding.get("status") == "STALE":
+            return binding
+        return nets.check(sch, pcb, args.limit) | binding
     if args.command == "diff":
         after, after_pcb = nets.load(args.target)
         report = nets.compare(sch, after, args.limit)
         report["cross_checks"] = [nets.check(a, b, 0)["connectivity"]
                                   for a, b in ((sch, pcb), (after, after_pcb))]
         return report
-    items = sorted((part.ref, pin) for part in sch.values()
-                   for pin, net in part.pins.items() if net == args.net)
-    if not items:
-        raise ValueError("未找到指定网络")
-    return {"net": args.net, "count": len(items), "offset": args.offset,
-            "endpoints": items[args.offset:args.offset + args.limit]}
+    raise ValueError("未知命令")
 
 
 def main():
@@ -112,8 +117,11 @@ def main():
             p.add_argument("target", type=Path)
         if name == "positions":
             p.add_argument("--nets", type=Path, nargs=2, help="两版对应双网表，按稳定 ID 比较")
+        if name in ("check", "inspect"):
+            p.add_argument("--project", type=Path, help="比对导出时和现场的工程指纹")
         if name == "inspect":
             p.add_argument("--net", required=True)
+            p.add_argument("--index", type=Path, help="可复用的本地 .forgeidx 文件")
         if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
     args = parser.parse_args()
