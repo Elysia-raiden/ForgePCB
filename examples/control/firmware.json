@@ -1,0 +1,12 @@
+{
+  "reset": {
+    "enabled":["SWD"],
+    "pins":{"PA13":[0,"turnaround"],"PA14":[0,"in"]},
+    "inactive":"high_z"
+  },
+  "run": {
+    "enabled":["SWD","USART2","I2C1"],
+    "pins":{"PA13":[0,"turnaround"],"PA14":[0,"in"],"PA2":[1,"out"],"PA3":[1,"in"],"PB6":[6,"od"],"PB7":[6,"od"]},
+    "inactive":"high_z"
+  }
+}

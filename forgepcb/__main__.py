@@ -53,6 +53,9 @@ def export(args):
 
 
 def execute(args):
+    if args.command == "assign":
+        from . import resources
+        return resources.command(args)
     if args.command == "fabrication":
         from . import fabrication
         return fabrication.build(args)
@@ -102,6 +105,12 @@ def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("assign", help="按物理封装和接口需求分配复用功能")
+    p.add_argument("source", type=Path)
+    p.add_argument("--library", type=Path, required=True)
+    p.add_argument("--firmware", type=Path, help="逐模式核对声明的 GPIO 复用和外围模块使能")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--measure", action="store_true")
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
     p.add_argument("--out", type=Path, required=True)
@@ -166,7 +175,8 @@ def main():
         parser.error("limit 必须为正，offset 不能为负，网络名不能为空")
     started = perf_counter()
     try:
-        inputs = [getattr(args, k, None) for k in ("source", "target")] + (getattr(args, "nets", None) or [])
+        inputs = [getattr(args, k, None) for k in ("source", "target", "library", "firmware", "tolerance", "model")]
+        inputs.extend(getattr(args, "nets", None) or [])
         size = (sum(p.stat().st_size for p in inputs if p)
                 if args.measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
         if hasattr(args, "state") and args.state.suffix != ".forgepcb":

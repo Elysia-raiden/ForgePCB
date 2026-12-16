@@ -1,0 +1,29 @@
+{
+  "device": "STM32G030F6P6",
+  "package": "TSSOP20",
+  "source": {
+    "url": "https://www.st.com/resource/en/datasheet/stm32g030f6.pdf",
+    "revision": "DS12991 Rev 6",
+    "sha256": "b86b1fa79171e8ed521745305bff03d43d75f07729c077e0c4e7badc896711d3",
+    "pinout": "图 4，表 12–14，页 29、31–36",
+    "land_pattern": "图 32，页 87",
+    "supply_reset": "图 9、19，页 39、67"
+  },
+  "supply_mv": [2000, 3600],
+  "pads": {
+    "1": ["PB7", "PB8"], "2": ["PB9", "PC14"], "3": ["PC15"],
+    "4": ["VDD"], "5": ["VSS"], "6": ["NRST"], "7": ["PA0"], "8": ["PA1"],
+    "9": ["PA2"], "10": ["PA3"], "11": ["PA4"], "12": ["PA5"], "13": ["PA6"],
+    "14": ["PA7"], "15": ["PB0", "PB1", "PB2", "PA8"],
+    "16": ["PA11", "PA9"], "17": ["PA12", "PA10"], "18": ["PA13"],
+    "19": ["PA14", "PA15"], "20": ["PB3", "PB4", "PB5", "PB6"]
+  },
+  "functions": {
+    "SWD": {"SWDIO":["PA13",0,"turnaround"],"SWCLK":["PA14",0,"in"]},
+    "USART1": {"TX":["PB6",0,"out"],"RX":["PB7",0,"in"]},
+    "USART2": {"TX":["PA2",1,"out"],"RX":["PA3",1,"in"]},
+    "I2C1": {"SCL":["PB6",6,"od"],"SDA":["PB7",6,"od"]},
+    "I2C2": {"SCL":["PA11",6,"od"],"SDA":["PA12",6,"od"]},
+    "SPI1": {"SCK":["PB3",0,"out"],"MISO":["PA6",0,"in"],"MOSI":["PA7",0,"out"]}
+  }
+}

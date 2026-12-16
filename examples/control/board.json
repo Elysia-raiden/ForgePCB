@@ -1,0 +1,25 @@
+{
+  "device": "STM32G030F6P6",
+  "package": "TSSOP20",
+  "supply_mv": 3300,
+  "fixed": {"4":"VCC","5":"GND","6":"NRST"},
+  "ports": {
+    "debug": {
+      "instances":["SWD"],
+      "signals":{"SWDIO":"SWDIO","SWCLK":"SWCLK"},
+      "peer":{"SWDIO":"turnaround","SWCLK":"out"}
+    },
+    "console": {
+      "instances":["USART1","USART2"],
+      "signals":{"TX":"CON_TX","RX":"CON_RX"},
+      "peer":{"TX":"in","RX":"out"}
+    },
+    "sensor": {
+      "instances":["I2C1"],
+      "signals":{"SCL":"SCL","SDA":"SDA"},
+      "peer":{"SCL":"od","SDA":"od"}
+    }
+  },
+  "modes":{"reset":["debug"], "run":["debug","console","sensor"]},
+  "pullups":{"SCL":4700,"SDA":4700}
+}

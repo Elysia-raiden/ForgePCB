@@ -4,7 +4,17 @@
 
 ForgePCB 面向独立硬件开发者和小型研发团队。目标是让工程师从一份需求开始，得到可编辑的原理图、PCB、制造资料和一组能复查的验证结果。即使更换模型或中断会话，下一步也能从工程文件和项目记录中恢复。
 
-**当前阶段：M2 定时器设计。** 从频率、板框和接线位置生成单页原理图与双层板，完成标称测频、铺地、客户端复验和本地制造文件核对。
+**当前阶段：M3 多页控制板。** 已打通定时器案例从需求到本地制造文件核对的主流程。控制板从 MCU 资源分配和模式核验开始。
+
+## 控制板：先验证引脚资源
+
+~~~sh
+python -m forgepcb assign examples/control/board.json --library examples/control/stm32g030f6p6.json --firmware examples/control/firmware.json --out outputs/assignment.json
+~~~
+
+[封装与功能表](examples/control/stm32g030f6p6.json)依据 [ST 数据手册 DS12991 Rev 6，图 4、表 12–14](https://www.st.com/resource/en/datasheet/stm32g030f6.pdf)。只列入本例使用的复用组合，未列出的映射不自动推断。示例保留 SWD，串口优先 USART1，但它与 I²C1 同占第 20、1 脚。搜索整组退回 USART2（9、10 脚）；把 console.instances 锁为仅 USART1 就会拒绝。PB3 与 PB6 名称不同，也共用第 20 脚。
+
+按请求顺序回溯，物理连接不因软件模式互斥而自动解除。报告中的 rejected 是被淘汰的候选，非最终方案的错误。检查对端方向与开漏上拉是否存在，尚不核算总线电容和上升时间。可选的 firmware 配置逐模式声明使能外设、GPIO 复用编号、驱动方式与其余脚高阻的前提。这里只对比声明，不验证实际启动、寄存器、切换时序或外设电气特性。
 
 ## 从频率要求出发
 
