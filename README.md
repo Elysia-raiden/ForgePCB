@@ -4,7 +4,31 @@
 
 ForgePCB 面向独立硬件开发者和小型研发团队。目标是让工程师从一份需求开始，得到可编辑的原理图、PCB、制造资料和一组能复查的验证结果。即使更换模型或中断会话，下一步也能从工程文件和项目记录中恢复。
 
-**当前阶段：立项与开发环境准备。** 本仓库尚未发布可运行工具。以下是开发目标，不是已有功能或硬件测试结论。
+**当前阶段：M0 可行性验证。** 已提供 RC 电路的编辑器读回、瞬态仿真和线宽冲突测试。下文的整板工作流与三组验收案例仍是开发目标。
+
+## 运行首批测试
+
+在仓库根目录使用 Python 3.11+ 执行，无需安装 Python 第三方包：
+
+~~~sh
+python -m unittest discover -s tests -v
+~~~
+
+完整探针另需 Node.js、可连接的嘉立创 EDA 专业版、已安装的 easyeda-eprj3 工具脚本（含 build.js 和 eda.js）及与 Python 同架构的 ngspice 共享库。以下路径替换为本机可信工具的实际位置。输出目录必须不存在。
+
+~~~sh
+python -m forgepcb.probe --scripts "路径/easyeda-eprj3/scripts" --ngspice "路径/ngspice.dll" --out outputs/rc-01
+~~~
+
+若 Node.js 不在 PATH，可加 `--node` 指定可执行文件。程序在新目录写入工程、生成器报告、客户端原理图网表、波形及 summary.json，不编辑已有工程。未指定工具为 UNKNOWN，调用异常为 ERROR，检查不合格为 FAIL；只有三项探针全部通过才返回 0。连接失败时先确认客户端正在运行且 CLI 已连接，再换新目录重试。
+
+| 探针 | 判据 | 首次本机验证 |
+| --- | --- | --- |
+| 编辑器往返 | 根据 [RC 示例](examples/rc/design.json) 的显式图纸和走线生成工程；本地核对原理图与 PCB，客户端重新打开并导出原理图，检查每个引脚 | 专业版 4.1.128，2 个器件、4 脚、2 网；保留 W001（未画地符号）、D006（无铺铜） |
+| RC 放电 | 10 kΩ、100 nF、初值 1 V；以 5 个时间常数内的解析解为基准，最大绝对误差不超过 100 μV | ngspice-46，511 点，最大误差约 2.94 μV；缺少 spinit 的警告保留在结果中 |
+| 约束冲突 | 下限 0.12 mm 高于上限 4 mil，必须拒绝并指出来源 | 内层规则 FAIL、外层反例测试 PASS |
+
+测试环境为 Windows、Python 3.12、Node.js 24。RC 网表由探针单独构造，尚非自动提取；使用 [ngspice 共享库接口](https://github.com/ngspice/ngspice/blob/master/src/include/ngspice/sharedspice.h)。示例用于验证工具连接，不含供电接口，也不代表原生 PCB DRC 或实板验收。外部工具和器件库不随项目分发。
 
 ## 一次设计如何推进
 
@@ -28,6 +52,6 @@ ForgePCB 面向独立硬件开发者和小型研发团队。目标是让工程�
 
 ## 开发入口
 
-使用 VS Code 打开 [ForgePCB.code-workspace](ForgePCB.code-workspace)，或直接打开仓库根目录。首个里程碑是验证编辑器读写、最小电路仿真与约束冲突检测。安装步骤、运行命令和实测结果将随可运行版本提供。
+使用 VS Code 打开 [ForgePCB.code-workspace](ForgePCB.code-workspace)，或直接打开仓库根目录。
 
 参赛话题：#嘉立创EDA AI生态热身赛
