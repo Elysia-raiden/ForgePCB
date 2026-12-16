@@ -1,0 +1,120 @@
+"""读取嘉立创双网表，身份、引脚和属性分别比对。"""
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"JSON 键重复：{key}")
+        result[key] = value
+    return result
+
+
+@dataclass(frozen=True)
+class Part:
+    ref: str
+    pins: dict[str, str]
+    attrs: dict[str, str]
+
+
+def required(obj, key):
+    value = obj[key]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} 缺少有效字符串")
+    return value
+
+
+def parse(raw):
+    if raw["version"] != "2.0.0":
+        raise ValueError("仅支持 JLCEDA 网表 2.0.0")
+    parts, refs = {}, set()
+    for obj in raw["components"].values():
+        props = obj["props"]
+        uid, ref = required(props, "Unique ID"), required(props, "Designator")
+        if ref in refs or uid in parts:
+            raise ValueError(f"器件身份重复：{ref}；不自动合并")
+        refs.add(ref)
+        pins = {}
+        for key, pin in obj["pinInfoMap"].items():
+            if not key or pin["number"] != key or not isinstance(pin["net"], str):
+                raise ValueError(f"{ref}.{key} 的引脚标识或网络格式不符")
+            pins[key] = pin["net"]
+        attrs = {name: props.get(name) for name in
+                 ("Device", "Footprint", "Manufacturer Part", "Value", "Add into BOM")}
+        parts[uid] = Part(ref, pins, attrs)
+    if not parts or not any(p.pins for p in parts.values()):
+        raise ValueError("不能用空网表验证连接")
+    return parts
+
+
+def load(path: Path):
+    raw = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    if raw.get("ok") is not True:
+        raise ValueError("原生网表导出未成功")
+    sch, pcb = (raw["value"][k] for k in ("sch", "pcb"))
+    if required(sch, "projectId") != required(pcb, "projectId"):
+        raise ValueError("原理图与 PCB 不属于同一工程")
+    return parse(sch), parse(pcb)
+
+
+def stats(parts):
+    counts = Counter(n for part in parts.values() for n in part.pins.values())
+    return dict(parts=len(parts), pins=sum(counts.values()), unnamed=counts[""],
+                nets=len(counts) - int("" in counts))
+
+
+def groups(parts):
+    nets = defaultdict(set)
+    for uid, part in parts.items():
+        for key, net in part.pins.items():
+            if net:
+                nets[net].add((uid, key))
+    return {frozenset(ends): name for name, ends in nets.items()}
+
+
+def changes(a, b):
+    """按稳定 ID 对应器件；只有完整端点集相同才认定纯改名。"""
+    for uid in sorted(a.keys() - b.keys()):
+        yield "removed", a[uid].ref
+    for uid in sorted(b.keys() - a.keys()):
+        yield "added", b[uid].ref
+    old, new = groups(a), groups(b)
+    renames = {name: new[key] for key, name in old.items() if key in new and new[key] != name}
+    for before, after in sorted(renames.items()):
+        yield "net_rename", [before, after]
+    for uid in sorted(a.keys() & b.keys(), key=lambda i: b[i].ref):
+        x, y = a[uid], b[uid]
+        if x.ref != y.ref:
+            yield "ref_rename", [x.ref, y.ref]
+        for field in x.attrs:
+            if x.attrs[field] != y.attrs[field]:
+                yield "property", [y.ref, field, x.attrs[field], y.attrs[field]]
+        for pin in sorted(x.pins.keys() | y.pins.keys()):
+            left, right = x.pins.get(pin), y.pins.get(pin)
+            if left != right and not (left in renames and renames[left] == right):
+                yield "pin", [y.ref, pin, left, right]
+
+
+def compare(a, b, limit=5):
+    totals = Counter()
+    sample = defaultdict(list)
+    for kind, detail in changes(a, b):
+        totals[kind] += 1
+        if len(sample[kind]) < limit:
+            sample[kind].append(detail)
+    return {"before": stats(a), "after": stats(b), "counts": dict(totals),
+            "sample": dict(sample), "omitted": sum(max(0, n-limit) for n in totals.values())}
+
+
+def check(sch, pcb, limit=5):
+    report = compare(sch, pcb, limit)
+    counts = report["counts"]
+    # 显示、库属性与引脚连接分开；同版双侧要求位号和网络名严格一致。
+    bad = counts.keys() - {"property"}
+    report["connectivity"] = "FAIL" if bad else "PASS"
+    report["properties"] = "REVIEW" if counts.get("property") else "MATCH"
+    return report

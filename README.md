@@ -4,7 +4,22 @@
 
 ForgePCB 面向独立硬件开发者和小型研发团队。目标是让工程师从一份需求开始，得到可编辑的原理图、PCB、制造资料和一组能复查的验证结果。即使更换模型或中断会话，下一步也能从工程文件和项目记录中恢复。
 
-**当前阶段：M0 可行性验证。** 已提供 RC 电路的编辑器读回、瞬态仿真和线宽冲突测试。下文的整板工作流与三组验收案例仍是开发目标。
+**当前阶段：M1 只读工程核验。** 已提供双网表导出、逐脚核对、版本差异与端点查询，以及 RC 电路的编辑器读回、瞬态仿真和线宽冲突测试。下文的整板工作流与三组验收案例仍是开发目标。
+
+## 原理图和 PCB 是否接对了同一批引脚？
+
+先按下一节生成 RC 工程，也可以使用已保存的单板文件夹工程。导出时只在临时副本中启动编辑器；不会读取未保存的画布。适用范围是仅依赖 .eprj3、.esch2、.epcb2、.ecfg、.evar 的自包含项目。完整双网表保存在本地，后续三个命令不调用编辑器或模型。
+
+~~~sh
+python -m forgepcb export outputs/rc-01/project --scripts "路径/easyeda-eprj3/scripts" --out outputs/nets.json
+python -m forgepcb check outputs/nets.json
+python -m forgepcb inspect outputs/nets.json --net GND --offset 0 --limit 5
+python -m forgepcb diff outputs/nets.json outputs/nets.json
+~~~
+
+- `export` 和 `check` 分开报告引脚连接与库属性。RC 示例的 GND 应含 C1.2、R1.2。首次实跑双侧连接一致，但 Device 标识有两处差异（REVIEW），不能据此放行物料。缺失的引脚与存在但未命名的引脚分开处理。
+- `diff` 最后一行是同一快照自检，预期 counts 为空。将第二个文件换成下一版，可区分器件增删、位号变化、端点集合不变的改名、引脚改网与属性变化。依赖跨版稳定的 Unique ID；不靠相似位号猜测身份。不比较 PCB 几何或实际铜层。
+- 支持 JLCEDA 2.0.0 双网表，要求同一快照两侧 projectId 相同。拒绝重复位号或身份，不自动合并分单元记录。每类默认展示 5 条，omitted 给出未展示总数。退出码 0 表示所查连接无差异或查询完成，1 表示某版两侧不一致，2 表示输入或执行错误。属性复核独立于连接退出码。
 
 ## 运行首批测试
 
