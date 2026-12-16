@@ -1,6 +1,22 @@
 """把各来源的闭区间硬约束编译为整数纳米可行域。"""
 from dataclasses import dataclass
 from decimal import Decimal
+import re
+
+
+def scaled_integer(value: str, unit: str) -> int:
+    """有符号长度或角度。拒绝无法精确表示的精度，不偷偷取整。"""
+    scale = {"mm": 1_000_000, "mil": 25_400, "um": 1000, "nm": 1, "deg": 1000}
+    if unit not in scale:
+        raise ValueError(f"未知单位 {unit}")
+    if not isinstance(value, str) or len(value) > 40 or not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", value.strip()):
+        raise ValueError("数值应为十进制数")
+    num, den = Decimal(value).as_integer_ratio()
+    result, rem = divmod(num * scale[unit], den)
+    if rem or not -(2**63) <= result < 2**63:
+        raise ValueError("超出整数纳米或毫度的精度或范围")
+    return result
 
 
 @dataclass(frozen=True)
@@ -10,17 +26,12 @@ class Bound:
     unit: str
 
     def nm(self) -> int:
-        scale = {"mm": 1_000_000, "mil": 25_400, "um": 1000, "nm": 1}
-        if self.unit not in scale:
-            raise ValueError(f"{self.source}: 未知长度单位 {self.unit}")
-        value = Decimal(self.value)
-        if not value.is_finite() or not 0 < value <= 1000000000:
+        if self.unit == "deg":
+            raise ValueError(f"{self.source}: 角度不是长度")
+        nm = scaled_integer(self.value, self.unit)
+        if nm <= 0 or Decimal(self.value) > 1000000000:
             raise ValueError(f"{self.source}: 无效尺寸")
-        num, den = value.as_integer_ratio()
-        full, rem = divmod(num * scale[self.unit], den)
-        if rem:
-            raise ValueError(f"{self.source}: 超出纳米精度")
-        return full
+        return nm
 
 
 def intersect(lower: list[Bound], upper: list[Bound]) -> dict:

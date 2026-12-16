@@ -1,13 +1,15 @@
 """工程核验入口。详细文件留在本地，默认只返回分组摘要。"""
 import argparse
+import csv
 import json
 import hashlib
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 
-from . import nets
+from . import nets, placement
 from .probe import run
 
 
@@ -56,6 +58,10 @@ def export(args):
 def execute(args):
     if args.command == "export":
         return export(args)
+    if args.command == "positions":
+        left, right = args.nets or (None, None)
+        return placement.compare(placement.read(args.source, left), placement.read(args.target, right),
+                                 limit=args.limit, offset=args.offset, by_uid=bool(args.nets))
     sch, pcb = nets.load(args.source)
     if args.command == "check":
         return nets.check(sch, pcb, args.limit)
@@ -78,8 +84,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, label in [("export", "导出原理图和 PCB 原生网表并核对"),
                         ("check", "核验双网表"), ("diff", "按稳定身份比较两版原理图连接"),
+                        ("positions", "对照两版原生贴装坐标表"),
                         ("inspect", "分页查询原理图网络端点")]:
         p = commands.add_parser(name, help=label)
+        p.add_argument("--measure", action="store_true", help="在标准错误单独输出耗时和字节数")
         p.add_argument("--limit", type=int, default=5, help="每类最多展示的条数")
         if name == "export":
             p.add_argument("project", type=Path)
@@ -88,21 +96,35 @@ def main():
             p.add_argument("--node", default="node")
         else:
             p.add_argument("source", type=Path)
-        if name == "diff":
+        if name in ("diff", "positions"):
             p.add_argument("target", type=Path)
+        if name == "positions":
+            p.add_argument("--nets", type=Path, nargs=2, help="两版对应双网表，按稳定 ID 比较")
         if name == "inspect":
             p.add_argument("--net", required=True)
+        if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
     args = parser.parse_args()
     if args.limit < 1 or getattr(args, "offset", 0) < 0 or getattr(args, "net", "x").strip() == "":
         parser.error("limit 必须为正，offset 不能为负，网络名不能为空")
+    started = perf_counter()
     try:
+        inputs = [getattr(args, k, None) for k in ("source", "target")] + (getattr(args, "nets", None) or [])
+        size = sum(p.stat().st_size for p in inputs if p) if args.measure and args.command != "export" else None
         data = execute(args)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        print(json.dumps({"status": "ERROR", "reason": str(exc)}, ensure_ascii=False))
-        return 2
-    print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-    return int(data.get("connectivity") == "FAIL" or "FAIL" in data.get("cross_checks", []))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error, subprocess.TimeoutExpired) as exc:
+        data = {"status": "ERROR", "reason": str(exc)}
+        size = None
+        code = 2
+    else:
+        code = int(data.get("connectivity") == "FAIL" or "FAIL" in data.get("cross_checks", []))
+    line = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    print(line)
+    if args.measure:
+        print(json.dumps({"command": args.command, "exit": code, "input_file_bytes": size,
+                          "json_utf8_bytes": len(line.encode("utf-8")),
+                          "elapsed_ms": round((perf_counter() - started) * 1000, 3)}), file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
