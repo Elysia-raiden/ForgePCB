@@ -1,0 +1,172 @@
+"""事务重放。只有 record_commit 能改变工程头；计划、未确认副本及任务更替均不产事件。"""
+from dataclasses import replace
+
+from .event_inputs import LogicalDesign, NativeReadback, record_commit
+from .events import EventLog, impact
+from .project import canonical, digest
+from .transaction_inputs import Approval, TaskPackage, decode, encode, input_digest, parse, review_text
+
+
+def image(origin, copy_id, value):
+    return canonical(dict(format="forgepcb.isolated/1", origin=origin, copy_id=copy_id,
+                          native=encode(value)))
+
+
+class Replay:
+    def __init__(self, origin, root):
+        if root["format"] != "forgepcb.workspace/2" or root["origin"] != origin:
+            raise ValueError("工程身份或格式错误")
+        self.origin = origin
+        self.inputs = {}
+        self.files = {}
+        if root["logical"] is not None:
+            self.inputs["logical"] = decode(LogicalDesign, root["logical"])
+        if root["native"] is not None:
+            value = decode(NativeReadback, root["native"])
+            if value.expected.generation != 1:
+                raise ValueError("不可跳过前版历史认领原生工程")
+            self.inputs["native"] = value
+            self.files["base"] = image(origin, "base", value)
+        self.log = EventLog(*(v.snapshot() for v in self.inputs.values()))
+        self.active = None
+        self.ready = False
+        self.operations = {}
+        self.logic_results = {}
+        self.outcomes = {}
+        self.versions = []
+        self.pin = None
+        task = decode(TaskPackage, root["task"])
+        if task.generation != 1:
+            raise ValueError("缺少任务前版历史")
+        self._version(task, None)
+
+    def _version(self, task, event):
+        task.check(self.inputs)
+        if self.versions and task.generation != self.task.generation + 1:
+            raise ValueError("任务代次必须连续推进")
+        self.task = task
+        self.versions.append(dict(task=task, inputs=self.inputs.copy(), parent_pin=self.pin,
+                                  event=event, checkpoint=self.log.checkpoint))
+
+    def _prepare(self, payload, domain):
+        approval = decode(Approval, payload["approval"])
+        if (self.active or self.task.blockers or approval.pin != self.pin
+                or approval.operation_id in self.operations):
+            raise ValueError("单写占用、任务阻塞、父版过期或操作重复")
+        if (domain not in self.inputs or approval.requirement_id not in dict(self.task.requirements)
+                or approval.evidence not in dict(self.task.sources)):
+            raise ValueError("缺少域、需求或决策依据")
+        before = self.inputs[domain]
+        after = decode(type(before), payload["target"])
+        if input_digest(after) != approval.target:
+            raise ValueError("改版与批准内容不一致")
+        self.task.check(self.inputs | {domain: after})
+        allowed = approval.whitelist
+        if any((domain, key) not in self.task.rules for key in allowed):
+            raise ValueError("白名单超出改版规则")
+        decision = review_text(self.task, before, after, operation_id=approval.operation_id,
+                               requirement_id=approval.requirement_id, rationale=approval.rationale,
+                               whitelist=allowed)
+        if dict(self.task.sources)[approval.evidence] != decision:
+            raise ValueError("决策原件不覆盖本代任务、范围和完整前后版")
+        if domain == "native":
+            allowed += ("identity-head", "physical-readback")
+        delta = impact(self.log.head(domain), after.snapshot(), whitelist=allowed)
+        if delta.outside_whitelist or any(d == domain and k in delta.observe_ids
+                                          for d, k, _ in self.task.locks):
+            raise ValueError("超白名单或涉及锁定对象")
+        self.operations[approval.operation_id] = approval
+        return after, approval, allowed
+
+    def _record(self, log, after, approval, allowed):
+        domain = after.snapshot().snapshot_kind
+        return record_commit(log, self.inputs[domain], after,
+                             kind="native_readback" if domain == "native" else "logic_committed",
+                             operation_id=approval.operation_id, cause_id=digest(encode(approval)),
+                             sequence=len(log.events) + 1,
+                             parent_event_id=log.events[-1].event_id if log.events else None,
+                             whitelist=allowed)
+
+    def _commit(self, after, approval, allowed):
+        event, delta = self._record(self.log, after, approval, allowed)
+        self.inputs[event.after.snapshot_kind] = after
+        self._version(replace(self.task, generation=self.task.generation + 1), event)
+        self.outcomes[approval.operation_id] = "COMMITTED"
+        return dict(state="COMMITTED", event=event.record(), impact=encode(delta))
+
+    def _observe(self, payload):
+        op = payload["operation_id"]
+        if self.active is None or self.active["approval"].operation_id != op:
+            raise ValueError("无对应在途操作")
+        active = self.active
+        key = active["copy_id"]
+        text = payload["copy"]
+        # 对完整规范字节（含工程、隔离身份和全量版本）进行独立比较；不能只比版号。
+        parent = image(self.origin, key, self.inputs["native"])
+        target = image(self.origin, key, active["target"])
+        # 未持久登记写者已就绪前，调用方绝不能写目标；未生成副本可由磁盘证实。
+        missing_before_arm = not active["armed"] and payload["absent"] is True and text is None
+        if not missing_before_arm and text not in ((parent, target) if active["armed"] else (parent,)):
+            return dict(state="READBACK_REQUIRED")
+        if payload["parents"] != self.files or active["generation"] != self.task.generation:
+            state = "STALE"
+        elif missing_before_arm or text == parent:
+            state = "NOT_APPLIED"
+        else:
+            observed = decode(NativeReadback, parse(text)["native"])
+            result = self._commit(observed, active["approval"], active["allowed"])
+            self.files[key] = text
+            self.active = None
+            return result
+        self.active = None
+        self.outcomes[op] = state
+        return dict(state=state)
+
+    def duplicate_logical(self, payload):
+        op = decode(Approval, payload["approval"]).operation_id
+        if op in self.logic_results:
+            request, result = self.logic_results[op]
+            if canonical(payload) != request:
+                raise ValueError("同操作 ID 的逻辑请求载荷不一致")
+            return result
+        if op in self.operations:
+            raise ValueError("操作 ID 已用于原生事务")
+        return None
+
+    def apply(self, action, payload):
+        if action == "initialize":
+            if self.ready or payload["files"] != self.files:
+                raise ValueError("初始化文件未通过独立核对，或已初始化")
+            self.ready = True
+            return dict(state="READY")
+        if not self.ready:
+            raise ValueError("初始化尚未完成，须重试原始创建请求")
+        if action == "task":
+            if payload["pin"] != self.pin:
+                raise ValueError("任务包父版已经过期")
+            self._version(decode(TaskPackage, payload["task"]), None)
+            return dict(state="REBOUND")
+        if action == "logical":
+            result = self._commit(*self._prepare(payload, action))
+            self.logic_results[payload["approval"]["operation_id"]] = canonical(payload), result
+            return result
+        if action == "native":
+            value, approval, allowed = self._prepare(payload, action)
+            # 在一次性副本上核验身份链、物理父版和真正工程变化，不能污染已提交事件流。
+            preview = EventLog.loads(self.log.dumps(), expected=self.log.checkpoint)
+            self._record(preview, value, approval, allowed)
+            key = digest([self.origin, approval.operation_id, payload["nonce"]])
+            self.active = dict(copy_id=key, target=value, approval=approval,
+                               generation=self.task.generation, allowed=allowed, armed=False)
+            return dict(state="READBACK_REQUIRED", copy_id=key)
+        if action == "arm_native":
+            active = self.active
+            if (not active or active["armed"] or active["copy_id"] != payload["copy_id"]
+                    or active["generation"] != self.task.generation or payload["parents"] != self.files
+                    or payload["copy"] != image(self.origin, active["copy_id"], self.inputs["native"])):
+                raise ValueError("隔离父版未核实或写者失效")
+            active["armed"] = True
+            return dict(state="ARMED")
+        if action == "observe":
+            return self._observe(payload)
+        raise ValueError("未知事务动作")

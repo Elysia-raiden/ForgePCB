@@ -1,14 +1,19 @@
-"""单项目、单原生域的隔离事务日志。此处绝不执行 EDA 命令或恢复写入。
+"""Workspace：合成片段的双域持久事务。Journal 为兼容旧的单域引用日志保留。
 
-调用方提供专用 SQLite 连接、真实现场指纹与独立预检/读回证据。标识
-和证据引用均为不透明字符串，不解析为路径。重连可重建记录，不重发写许可。
+两种数据库不可混用。均需本地、独占用途的 SQLite 连接；不执行 EDA 命令。
 """
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import json
+import os
+from pathlib import Path
+import secrets
+import stat
 
 from .events import EngineeringEvent, EventLog, Fact, Snapshot, impact
 from .project import canonical, digest
+from .transaction_inputs import Approval, TaskPackage, encode, input_digest, parse
+from .transaction_replay import Replay, image
 
 
 _SCHEMA = "CREATE TABLE forge_transactions(seq INTEGER PRIMARY KEY, body TEXT NOT NULL, hash TEXT NOT NULL)"
@@ -197,14 +202,7 @@ class _State:
         return outcome | {"state": state}
 
 
-class Journal:
-    """专用本地 SQLite 连接。每次读取/写入从完整日志重建，小型工具级实现。
-
-    上游负责选择受控的数据库路径，提供可信记录、现场观测和独立检查。
-    要求磁盘日志及 SQLite FULL（或更严）同步；不接受内存/禁用日志。
-    这里不接受路径、不创建附属项目、不跨数据库。现有对象只追加不覆盖。
-    """
-
+class _Disk:
     def __init__(self, connection):
         self._db = connection
 
@@ -232,6 +230,15 @@ class Journal:
         body = canonical(entry)
         self._db.execute("INSERT INTO main.forge_transactions VALUES (?, ?, ?)",
                          (seq, body, digest([seq, previous, body])))
+
+
+class Journal(_Disk):
+    """专用本地 SQLite 连接。每次读取/写入从完整日志重建，小型工具级实现。
+
+    上游负责选择受控的数据库路径，提供可信记录、现场观测和独立检查。
+    要求磁盘日志及 SQLite FULL（或更严）同步；不接受内存/禁用日志。
+    这里不接受路径、不创建附属项目、不跨数据库。现有对象只追加不覆盖。
+    """
 
     @classmethod
     def create(cls, connection, base: Snapshot, scene_ref: str, task: Task | None = None):
@@ -299,3 +306,256 @@ class Journal:
                 "history_before_initial": "NOT_PROVIDED",
                 "next_action": ("reopen_isolated_copy_for_readback" if state.active else
                                 "compare_fresh_live_and_preflight" if task else "recover_task_history")}
+
+
+_SEAL = ("CREATE TABLE forge_seal(id INTEGER PRIMARY KEY CHECK(id=1), tail TEXT NOT NULL,"
+         " log TEXT NOT NULL, checkpoint TEXT NOT NULL)")
+
+
+class Workspace(_Disk):
+    """T01/X04，每工程一个专用库，受控目录中只允许本适配器操作隔离文件。
+
+    create 返回的 origin 由使用方独立保存，在空进程中用 Workspace(db, origin)
+    重新打开。recover(expected=pin) 可另行核对可信最新尾针，防整个库被旧备份替换。
+    未指定 pin 时信任本地库的原子提交边界，不能仅靠同库摘要抵抗恶意整库重写。
+
+    上游先用 transaction_inputs.review_text 格式独立固定具体改版依据并装入
+    任务包，再提交与原件、最新尾针相符的 Approval；包本身不是写入请求。
+    commit_logical 一步提交。write_native 只执行一次本地隔离写，不签收；中断
+    后只能 reconcile，绝不恢复写许可。创建仅允许原请求重试，经核对完成已登记
+    的初始化，不重置工程。文件锁域是同库 SQLite IMMEDIATE 事务，
+    不是跨库、外部编辑器或分布式互斥。文件只是合成规范输入，不是 EDA 文件。
+    """
+
+    def __init__(self, connection, origin):
+        super().__init__(connection)
+        _names(origin)
+        self.origin = origin
+        path = next(p for _, name, p in connection.execute("PRAGMA database_list") if name == "main")
+        if not path:
+            raise ValueError("需要专用磁盘数据库")
+        self._folder = Path(path).parent
+
+    def copy_path(self, copy_id):
+        """只用于定位审计、核对隔离文件。ID 和工程名均不直接作为路径。"""
+        return self._folder / ("isolated-" + digest([self.origin, copy_id]) + ".json")
+
+    def _read(self, key):
+        path = self.copy_path(key)
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            with path.open("rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return None
+                return stream.read().decode()
+        except (FileNotFoundError, UnicodeError):
+            return None
+
+    @staticmethod
+    def _windows():
+        return os.name == "nt"
+
+    def _sync_directory(self):
+        # Windows 的普通 CRT os.open 不支持目录句柄；不以 PermissionError 作为平台探测。
+        # 两端都先 fsync 文件内容；Windows 此处不承诺重命名元数据抗断电。
+        if self._windows():
+            return
+        directory = os.open(self._folder, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def _temp_path(self, key):
+        return self.copy_path(key).with_suffix(".pending")
+
+    def _publish(self, key, text, *, new):
+        # 调用者持有本库排他事务，且每个工程/副本拥有独立路径。不接触其他暂存文件。
+        path, temp = self.copy_path(key), self._temp_path(key)
+        stream = temp.open("xb")
+        try:
+            with stream:
+                stream.write(text.encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            if new:
+                if self._windows():
+                    os.rename(temp, path)  # Windows：目标已存在则失败，不覆盖
+                else:
+                    os.link(temp, path)  # POSIX：不覆盖已有副本
+            else:
+                os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+        self._sync_directory()
+
+    def _absent(self, key):
+        try:
+            self.copy_path(key).lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
+    @classmethod
+    def create(cls, connection, task: TaskPackage, *, logical=None, native=None):
+        request = dict(format="forgepcb.workspace/2", task=encode(task),
+                       logical=None if logical is None else encode(logical),
+                       native=None if native is None else encode(native))
+        store = cls(connection, secrets.token_hex(32))
+        # 先落盘登记所属工程、完整输入及检查点，才允许创建任何隔离文件。
+        with store._transaction():
+            if not store._schema():
+                root = parse(canonical(request | dict(origin=store.origin)))
+                state = Replay(store.origin, root)
+                store._db.execute(_SCHEMA)
+                store._db.execute(_SEAL)
+                store._save(state, 1, root)
+        with store._transaction():
+            if sorted(store._schema()) != sorted([(_SCHEMA,), (_SEAL,)]):
+                raise ValueError("禁止覆盖现有历史")
+            row = store._db.execute("SELECT body FROM main.forge_transactions WHERE seq=1").fetchone()
+            if row is None:
+                raise ValueError("缺少完整初始化记录")
+            root = parse(row[0])
+            store.origin = root["origin"]
+            _names(store.origin)
+            if canonical(root) != canonical(request | dict(origin=store.origin)):
+                raise ValueError("只允许精确重试原始初始化，禁止覆盖现有历史")
+            state, entries = store._load()
+            if state.ready:
+                # 仅创建 ACK 丢失可重取现有实例，不将 create 当作打开或重设老工程。
+                if len(entries) != 2 or store._parents(state) != state.files:
+                    raise ValueError("工程已推进或现场与记录不符")
+                return store
+            if state.files:
+                store._temp_path("base").unlink(missing_ok=True)
+                if store._absent("base"):
+                    store._publish("base", state.files["base"], new=True)
+                else:
+                    store._sync_directory()
+            store._apply(state, entries, "initialize", dict(files=store._parents(state)))
+        return store
+
+    def _apply(self, state, entries, action, payload):
+        payload = parse(canonical(payload))
+        result = state.apply(action, payload)
+        self._save(state, len(entries) + 1, dict(action=action, payload=payload, result=result))
+        return result
+
+    def _save(self, state, seq, entry):
+        self._append(seq, state.pin, entry)
+        tail = self._db.execute("SELECT hash FROM main.forge_transactions WHERE seq=?", (seq,)).fetchone()[0]
+        self._db.execute("INSERT OR REPLACE INTO main.forge_seal VALUES (1,?,?,?)",
+                         (tail, state.log.dumps(), state.log.checkpoint))
+
+    def _load(self, expected=None):
+        if sorted(self._schema()) != sorted([(_SCHEMA,), (_SEAL,)]):
+            raise ValueError("缺少完整版本事务库，不能从旧引用日志恢复写权")
+        state, entries, last = None, [], None
+        rows = self._db.execute("SELECT seq, body, hash FROM main.forge_transactions ORDER BY seq")
+        for n, (seq, body, signature) in enumerate(rows, 1):
+            if seq != n or digest([n, last, body]) != signature:
+                raise ValueError("事务缺号或内容损坏")
+            entry = parse(body)
+            if n == 1:
+                state = Replay(self.origin, entry)
+            else:
+                result = state.apply(entry["action"], entry["payload"])
+                if canonical(result) != canonical(entry["result"]):
+                    raise ValueError("事件事实与事务结果冲突")
+            state.pin = last = signature
+            entries.append(entry)
+        seal = self._db.execute("SELECT tail, log, checkpoint FROM main.forge_seal").fetchone()
+        if state is None or not seal or seal[0] != last or (expected is not None and expected != last):
+            raise ValueError("事务检查点缺失或过期")
+        log = EventLog.loads(seal[1], expected=seal[2])
+        if log.dumps() != state.log.dumps():
+            raise ValueError("事务与已提交事件历史不符")
+        state.log = log
+        return state, entries
+
+    def _parents(self, state):
+        return {key: self._read(key) for key in state.files}
+
+    def _change(self, action, payload):
+        with self._transaction():
+            state, entries = self._load()
+            if action == "logical":
+                result = state.duplicate_logical(parse(canonical(payload)))
+                if result is not None:
+                    return result  # 历史 ACK，不推进日志、代次或工程头
+            if action == "observe":
+                op = payload["operation_id"]
+                if op in state.outcomes:
+                    return dict(state="LATE_ARCHIVED", outcome=state.outcomes[op])
+                if not state.active or state.active["approval"].operation_id != op:
+                    raise ValueError("未登记的操作")
+                key = state.active["copy_id"]
+                # 当前无写者持有排他事务；丢弃仅属本次操作的中断暂存文件，不重发写。
+                self._temp_path(key).unlink(missing_ok=True)
+                observed = self._read(key)
+                self._sync_directory()
+                payload.update(copy=observed, parents=self._parents(state), absent=self._absent(key))
+            elif self._parents(state) != state.files:
+                raise ValueError("原生现场父版漂移或缺失")
+            return self._apply(state, entries, action, payload)
+
+    def replace_task(self, task: TaskPackage, *, expected):
+        """更替任务不解除未决写者。旧版回执即使匹配文件也不得晋升。"""
+        return self._change("task", dict(task=encode(task), pin=expected))
+
+    def commit_logical(self, target, approval: Approval):
+        return self._change("logical", dict(target=encode(target), approval=encode(approval)))
+
+    def write_native(self, target, approval: Approval):
+        """仅本次调用持有执行机会；先持久占位，再在同库排他事务下写一次。"""
+        result = self._change("native", dict(target=encode(target), approval=encode(approval),
+                                             nonce=secrets.token_hex(32)))
+        key = result["copy_id"]
+        with self._transaction():
+            state, entries = self._load()
+            active = state.active
+            if (not active or active["copy_id"] != key or active["armed"]
+                    or active["generation"] != state.task.generation or self._parents(state) != state.files):
+                raise ValueError("写者已失效或现场不符；只可核对，不可重发")
+            self._publish(key, image(self.origin, key, state.inputs["native"]), new=True)
+            self._apply(state, entries, "arm_native",
+                        dict(copy_id=key, copy=self._read(key), parents=self._parents(state)))
+        with self._transaction():
+            state, _ = self._load()
+            active = state.active
+            if (not active or active["copy_id"] != key or not active["armed"]
+                    or active["generation"] != state.task.generation or self._parents(state) != state.files
+                    or self._read(key) != image(self.origin, key, state.inputs["native"])):
+                raise ValueError("写者已失效或现场不符；只可核对，不可重发")
+            self._publish(key, image(self.origin, key, active["target"]), new=False)
+        return result
+
+    def reconcile(self, operation_id):
+        _names(operation_id)
+        return self._change("observe", dict(operation_id=operation_id))
+
+    def recover(self, *, expected=None):
+        """返回只读语义的重建结果，不自动归结或执行。events 可从头幂等重放；
+        双域须保留统一序号，不能筛出某域再交给假定单域连续的旧队列。
+        """
+        with self._transaction():
+            state, entries = self._load(expected)
+            blockers = list(state.task.blockers)
+            if not state.ready:
+                blockers.append("initialization_pending")
+            elif self._parents(state) != state.files:
+                blockers.append("parent_drift")
+            if state.active:
+                blockers.append("readback_required")
+            return dict(origin=self.origin, pin=state.pin, task=state.task, inputs=state.inputs,
+                        versions=tuple(state.versions), decisions=state.operations, evidence=entries,
+                        event_log=state.log.dumps(), checkpoint=state.log.checkpoint, events=state.log.events,
+                        active_operation=state.active["approval"].operation_id if state.active else None,
+                        active_copy=state.active["copy_id"] if state.active else None,
+                        outcomes=state.outcomes, blockers=tuple(blockers),
+                        next_action=("retry_exact_create" if not state.ready else
+                                     "reconcile_isolated_copy" if state.active else
+                                     "resolve_blockers" if blockers else "fresh_approval_and_preflight"))
