@@ -1,0 +1,295 @@
+"""合成文件夹工程与独立导出，不启动 EDA 或使用整板。"""
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from forgepcb import mechanical, native_poses, nets, project
+
+
+TOP = dict(ref="X9", object_id="uid-01", x=125, y=-40.5, angle=270, layer=1, locked=False)
+BOTTOM = dict(ref="K3", object_id="uid-1", x=125, y=-40.5, angle=270, layer=2, locked=True)
+KEEP_ENTRY = object()
+
+
+def record(kind, key, body, ticket=1, **head):
+    head = dict(type=kind, **head)
+    if key is not None:
+        head.update(id=json.dumps(key) if type(key) is list else key, ticket=ticket)
+    value = "" if body is None else json.dumps(body)
+    return f"{json.dumps(head)}||{value}|\r\n"
+
+
+def doc(kind, key):
+    return record("DOCHEAD", None, dict(docType=kind, uuid=key, client="fixture"))
+
+
+def attribute(parent, key, value, *, ticket=1, locator=None):
+    return record("ATTR", locator or (parent+":"+key), dict(parentId=parent, key=key, value=value), ticket)
+
+
+def rows(*, top=None, bottom=None):
+    # 保存原生字段不是导出脚本 JSON；测试分别模拟两种来源。
+    a = dict(x=125, y=-40.5, angle=270, layerId=1, locked=False, attrs={"Unique ID": "uid-01"})
+    b = dict(x=125, y=-40.5, angle=270, layerId=2, locked=True, attrs={"Unique ID": "uid-1"})
+    if top is not None:
+        a.update(top)
+    if bottom is not None:
+        b.update(bottom)
+    return [
+        record("CANVAS", "CANVAS", dict(originX=500, originY=200, unit="mm")),
+        record("LAYER", ["LAYER", 2], dict(layerId=2, layerType="BOTTOM", use=True)),
+        record("LAYER", ["LAYER", 1], dict(layerId=1, layerType="TOP", use=True)),
+        record("LAYER_PHYS", ["LAYER_PHYS", 2], dict(zIndex=2)),
+        record("LAYER_PHYS", ["LAYER_PHYS", 1], dict(zIndex=0)),
+        record("LAYER", ["LAYER", 16], dict(layerId=16, layerType="SIGNAL", use=False)),
+        attribute("board-a", "Designator", "X9"),
+        record("COMPONENT", "board-b", b),
+        attribute("board-b", "Designator", "K3"),
+        record("COMPONENT", "board-a", a),
+    ]
+
+
+class NativePoseTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.board = self.root/"placed.epcb2"
+        self.entry = self.root/"folder.eprj3"
+        self.entry.write_text(json.dumps(dict(name="fixture", format="folder",
+                                              profile=dict(pcbs={"p-b": {}}, sheets={"s": {}}))))
+        (self.root/"s.esch2").write_bytes(doc("SCH_PAGE", "s").encode())
+        # 非原生设计文件故意坏掉：接口不应依赖或读取它。
+        (self.root/"design.json").write_bytes(b"not valid json")
+        self.observed = [deepcopy(TOP), deepcopy(BOTTOM)]
+        self.keep = {"X9": "uid-01", "K3": "uid-1"}
+        self.write_board()
+
+    def write_board(self, body=None, *, header="p-b", last=""):
+        body = rows() if body is None else body
+        self.board.write_bytes((doc("PCB", header)+"".join(body)+last).encode("utf-8-sig"))
+        return self.fingerprint()
+
+    def fingerprint(self):
+        return project.digest(project.snapshot(self.root))
+
+    def export(self, fingerprint, *, poses=None, uids=None, sealed=True):
+        parts = {ref: dict(props={"Designator": ref, "Unique ID": uid},
+                           pinInfoMap={"1": {"number": "1", "net": "synthetic-net"}})
+                 for ref, uid in (self.keep if uids is None else uids).items()}
+        side = dict(projectId="fixture", version="2.0.0", components=parts)
+        result = dict(ok=True, value=dict(sch=side, pcb=side, poses=self.observed if poses is None else poses))
+        if sealed:
+            result["forgepcb"] = nets.seal(result, fingerprint, "synthetic")
+        return json.dumps(result).encode()
+
+    def read(self, *, expected=KEEP_ENTRY, observations=KEEP_ENTRY):
+        fp = self.fingerprint() if expected is KEEP_ENTRY else expected
+        return native_poses.read_poses(self.root, fingerprint=fp, observations=(
+            self.export(fp) if observations is KEEP_ENTRY else observations))
+
+    def test_same_xy_opposite_faces_no_display_conversion_and_reordering(self):
+        expected = [BOTTOM, TOP]
+        before = project.snapshot(self.root)
+        p = self.read()
+        self.assertEqual(p, expected)
+        self.assertEqual(project.snapshot(self.root), before)
+        self.write_board(rows()[::-1])
+        self.observed.reverse()
+        self.assertEqual(self.read(), expected)
+
+    def test_saved_values_are_returned_and_consume_existing_readback(self):
+        self.observed[0].update(x=125.0007, angle=-90)
+        self.observed[1].update(y=-40.5004, angle=630)
+        p = self.read()
+        self.assertEqual(p, [BOTTOM, TOP])
+        report = mechanical.readback(p, {"K3": [125, -40.5, 270], "X9": [125, -40.5, 270]},
+                                     {"K3": [3.175, -1.0287, 270]}, sides=dict(
+                                         coordinates={"frame": "native_top", "length_unit": "mil", "angle_unit": "deg"},
+                                         native_layers={"T": 1, "B": 2},
+                                         items=[dict(ref="X9", object_id="uid-01", layer="T", locked=False),
+                                                dict(ref="K3", object_id="uid-1", layer="B", locked=True)]))
+        self.assertEqual(report, dict(status="PASS", parts=2, locked=1))
+
+    def test_legacy_no_observed_uid_needs_saved_and_netlist_identity(self):
+        p = [{k: v for k, v in r.items() if k != "object_id"} for r in self.observed]
+        fp = self.write_board(rows(bottom={"attrs": {}}) + [attribute("board-b", "Unique ID", "uid-1")])
+        self.assertEqual(self.read(expected=fp, observations=self.export(fp, poses=p)), [BOTTOM, TOP])
+        with self.assertRaises(ValueError):
+            self.read(expected=fp, observations=self.export(fp, poses=p, uids={"K3": "uid-1", "X9": "wrong"}))
+        fp = self.write_board(rows(bottom={"attrs": {}}))
+        with self.assertRaisesRegex(ValueError, "Unique ID"):
+            self.read(expected=fp, observations=self.export(fp, poses=p))
+
+    def test_explicit_uid_may_not_be_guessed_or_replaced(self):
+        fp = self.fingerprint()
+        for uid in ("K3", "uid-01", "UID-1", "uid-1 ", None):
+            candidate = [TOP, BOTTOM | dict(object_id=uid)]
+            with self.subTest(uid=uid), self.assertRaises(ValueError):
+                self.read(observations=self.export(fp, poses=candidate))
+        self.write_board(rows(top={"attrs": {"Unique ID": "uid-1"}},
+                              bottom={"attrs": {"Unique ID": "uid-01"}}))
+        with self.assertRaisesRegex(ValueError, "网表"):
+            self.read()
+
+    def test_reject_wrong_surface_mirror_rotation_or_lock(self):
+        fp = self.fingerprint()
+        for change in (dict(layer=1), dict(layer=3), dict(layer=2.0), dict(layer="2"),
+                       dict(angle=90), dict(angle=270.001), dict(angle=True), dict(angle="270"),
+                       dict(x=375), dict(y=40.5), dict(x=125.0011), dict(locked=False), dict(locked=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.read(observations=self.export(fp, poses=[TOP, BOTTOM | change]))
+        for change in (dict(mirror=True), dict(isMirror=True), dict(x=375), dict(angle=90),
+                       dict(locked=False), dict(layerId=1), dict(layerId=True)):
+            fp = self.write_board(rows(bottom=change))
+            with self.subTest(saved=change), self.assertRaises(ValueError):
+                self.read(expected=fp)
+
+    def test_lexical_coordinate_still_must_respect_exact_tolerance(self):
+        fp = self.fingerprint()
+        data = self.export(fp, poses=[TOP | dict(x=125.001), BOTTOM])
+        self.assertIn(b'"x": 125.001,', data)
+        self.assertEqual(self.read(observations=data), [BOTTOM, TOP])
+        # float 解码与原有封套的值相同，但坐标原字面值超过了容差。
+        outside = data.replace(b'"x": 125.001,', b'"x": 125.0010000000000001,')
+        self.assertEqual(nets.decode(outside), nets.decode(data))
+        with self.assertRaisesRegex(ValueError, "位姿"):
+            self.read(observations=outside)
+
+    def test_copper_layer_roles_and_stack_order_must_be_proven(self):
+        for bad in (
+            rows()[2:], rows()[:4]+rows()[5:],
+            rows()+[record("LAYER_PHYS", ["LAYER_PHYS", 2], dict(zIndex=-1), 2)],
+            rows()+[record("LAYER", ["LAYER", 1], dict(layerType="BOTTOM", use=True), 2)],
+            rows()+[record("LAYER", ["LAYER", 16], dict(layerType="PLANE", use=True), 2)],
+            rows()+[record("LAYER", ["LAYER", 2], dict(layerId=True, layerType="BOTTOM", use=True), 2)],
+        ):
+            self.write_board(bad)
+            with self.subTest(board=bad), self.assertRaises(ValueError):
+                self.read()
+
+    def test_conflicts_between_persisted_uid_ref_and_attributes(self):
+        for bad in (
+            rows()+[attribute("board-b", "Unique ID", "UID-1")],
+            rows()+[attribute("board-b", "Designator", "K3", locator="other")],
+            rows()+[attribute("ghost", "Designator", "Y1")],
+            rows(bottom={"attrs": {"Unique ID": "uid-1", "Designator": "Y9"}}),
+            rows(bottom={"attrs": {"Unique ID": "uid-01"}}),
+            rows()+[attribute("board-b", "Designator", "X9", ticket=2)],
+        ):
+            self.write_board(bad)
+            with self.subTest(board=bad), self.assertRaises(ValueError):
+                self.read()
+        self.write_board(rows()+[attribute("board-b", "Unique ID", "uid-1")])
+        self.assertEqual(self.read(), [BOTTOM, TOP])
+
+    def test_native_tickets_and_library_documents_do_not_drive_binding(self):
+        base = rows()
+        old = record("COMPONENT", "board-b", dict(x=400, attrs={"Unique ID": "obsolete"}), ticket=0)
+        library = doc("DEVICE", "library")+"".join(rows(bottom={"x": 424}))
+        self.write_board(base+[old], last=library)
+        self.assertEqual(self.read(), [BOTTOM, TOP])
+        for bad in (base+[base[7]], base+[record("COMPONENT", "board-b", None, 2)], base+[library+doc("PCB", "else")],
+                    base+[record("COMPONENT", "board-b", {}, 2, pend=True)]):
+            self.write_board(bad)
+            with self.subTest(board=bad), self.assertRaises(ValueError):
+                self.read()
+
+    def test_missing_or_duplicate_coverage_rejected_in_both_sources(self):
+        fp = self.fingerprint()
+        for poses in ([], [TOP], [TOP, TOP], [TOP, BOTTOM, BOTTOM | dict(ref="extra")]):
+            with self.subTest(poses=poses), self.assertRaises(ValueError):
+                self.read(observations=self.export(fp, poses=poses))
+        self.write_board(rows()+[record("COMPONENT", "extra", dict(x=0, y=0, angle=0, locked=False,
+                                                                  layerId=1, attrs={"Unique ID": "extra"})),
+                                 attribute("extra", "Designator", "extra")])
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_valid_renumber_and_reused_ref_across_revisions(self):
+        original = self.fingerprint()
+        stale = self.export(original)
+        self.keep = {"NEW": "uid-01", "K3": "replacement"}
+        self.observed[:] = [TOP | dict(ref="NEW"), BOTTOM | dict(object_id="replacement")]
+        updated = self.write_board(rows(bottom={"attrs": {"Unique ID": "replacement"}})
+                                   + [attribute("board-a", "Designator", "NEW", ticket=2)])
+        self.assertEqual({r["ref"]: r["object_id"] for r in self.read()}, self.keep)
+        with self.assertRaisesRegex(ValueError, "非同版"):
+            self.read(expected=updated, observations=stale)
+        # 回放旧版指纹，即使其导出和位姿完整，也不能验证新版工程。
+        with self.assertRaisesRegex(ValueError, "独立预期"):
+            self.read(expected=original, observations=stale)
+
+    def test_stale_same_pose_or_unsealed_and_tampered_export(self):
+        old = self.fingerprint()
+        stale = self.export(old)
+        new = self.write_board(rows()+[record("CANVAS", "CANVAS", dict(unit="mil"), 2)])
+        self.assertEqual(self.read(), [BOTTOM, TOP])
+        with self.assertRaisesRegex(ValueError, "非同版"):
+            self.read(expected=new, observations=stale)
+        for payload in (self.export(new, sealed=False), self.observed):
+            with self.assertRaises(ValueError):
+                self.read(expected=new, observations=payload)
+        tampered = json.loads(self.export(new))
+        tampered["value"]["poses"][0]["x"] += 1
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            self.read(expected=new, observations=json.dumps(tampered).encode())
+
+    def test_wrong_old_pose_cannot_pass_even_with_resealed_fingerprint(self):
+        old = self.fingerprint()
+        data = json.loads(self.export(old))
+        new = self.write_board(rows(bottom={"x": 125.5}))
+        data["forgepcb"] = nets.seal(data, new, "synthetic")
+        with self.assertRaisesRegex(ValueError, "位姿"):
+            self.read(expected=new, observations=json.dumps(data).encode())
+
+    def test_before_after_fingerprints_and_bytes_used_are_checked(self):
+        fp = self.fingerprint()
+        exported, raw = self.export(fp), self.board.read_bytes()
+        actual_decode = native_poses.nets.decode
+
+        def changed(content):
+            result = actual_decode(content)
+            (self.root/"s.esch2").write_bytes(b"changed while reading")
+            return result
+
+        with patch.object(native_poses.nets, "decode", side_effect=changed):
+            with self.assertRaisesRegex(ValueError, "期间"):
+                self.read(expected=fp, observations=exported)
+        (self.root/"s.esch2").write_bytes(doc("SCH_PAGE", "s").encode())
+        real_read = Path.read_bytes
+        reads = []
+
+        def transient(path):
+            if path == self.board:
+                reads.append(path)
+                if len(reads) == 2:
+                    return raw+b"\n"
+            return real_read(path)
+
+        with patch.object(Path, "read_bytes", transient):
+            with self.assertRaisesRegex(ValueError, "读取位姿时"):
+                self.read(expected=fp, observations=exported)
+        self.assertEqual(self.fingerprint(), fp)
+
+    def test_matching_uuid_cannot_merge_facts_from_two_pcb_documents(self):
+        # 每段自己不齐套；拼接后会假装是具有全覆盖的 PCB。
+        saved = rows()
+        self.write_board(saved[:6], last=doc("PCB", "p-b")+"".join(saved[6:]))
+        with self.assertRaisesRegex(ValueError, "重复 PCB 文档头"):
+            self.read()
+        self.write_board(saved, last=doc("PCB", "p-b"))
+        with self.assertRaisesRegex(ValueError, "重复 PCB 文档头"):
+            self.read()
+
+    def test_sole_pcb_and_native_header_binding(self):
+        self.write_board(header="wrong-board")
+        with self.assertRaisesRegex(ValueError, "文档身份"):
+            self.read()
+        self.write_board()
+        (self.root/"second.epcb2").write_bytes(self.board.read_bytes())
+        with self.assertRaises(ValueError):
+            self.read()
