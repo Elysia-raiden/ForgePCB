@@ -45,7 +45,7 @@ def verify_board(path, design, widths):
     return {"lines": len(traces), "vias": len(vias), "outline_mil": [w,h]}
 
 
-def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options):
+def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options, *, emit_plan):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
@@ -63,7 +63,7 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
             or review["drc"]["errors"] or review["lint"]["errors"] or review["erc"]["errors"]
             or review["pcb"]["rats"] != 0):
         raise ValueError("生成器审查、连接或静态规则检查失败")
-    files = emit.materialize(stage, dest, circuit)
+    files = emit.materialize(stage, dest, circuit, plan=emit_plan)
     script = Path(__file__).with_name("ground-pour.js")
     result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(dest),
                              "--file", str(script), "--args", json.dumps(design["board"]),
@@ -76,7 +76,7 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     summaries = {}
     for file in files:
         result = json.loads(run([args.node, str(fmt/"validate-source.js"), str(file), "--json"]))
-        summaries[file.name] = result["summary"]
+        summaries[file.relative_to(dest).as_posix()] = result["summary"]
         if result["summary"]["error"] or result["summary"]["warning"]:
             raise ValueError(f"{file.suffix} 严格格式校验失败")
     saved = verify_board(files[-1], design, widths)
@@ -89,10 +89,15 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
 
 
 def build(args, export, circuit, design, widths, rules, wire, verify_parts,
-          validate_files=None, **route_options):
+          validate_files=None, *, emit_plan, **route_options):
+    target = args.out/"project"
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("拒绝覆盖输出工程")
+    indexed = emit_plan.index(circuit)
     with tempfile.TemporaryDirectory(dir=args.out) as work:
         tmp = Path(work)
-        report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options)
+        report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
+                          emit_plan=emit_plan)
         path = args.out/"nets.json"
         native = export(Namespace(project=tmp/"project", out=path, scripts=args.scripts,
                                   node=args.node, limit=3, drc=True, ground=True))
@@ -100,13 +105,17 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         report["ground_fills"] = native["ground_fills"]
         if native["status"] != "PASS":
             raise ValueError("严格 DRC、飞线或网表未通过，请查阅 nets.json")
-        report["netlist"] = verify_parts(*nets.load(path), circuit["parts"])
-        locks = circuit.get("layout",{}).get("locked_mm",{})
-        report["poses"] = mechanical.readback(read(path)["value"]["poses"],design["pcb"]["place"],locks)
+        sides = nets.load(path)
+        expected = {ref: item.uid for ref, item in indexed.items()}
+        for side in sides:
+            if {part.ref: uid for uid, part in side.items()} != expected:
+                raise ValueError("原生网表稳定身份与生成清单不一致")
+        report["netlist"] = verify_parts(*sides, circuit["parts"])
+        report["poses"] = mechanical.readback(read(path)["value"]["poses"], design["pcb"]["place"],
+                                              emit_plan.locked_mm)
         report["fingerprint"] = native["fingerprint"]
         report["editor"] = native["editor"]
         # Windows 客户端可能暂持目录句柄。只复制已验证的原生文件，再核对目标指纹。
-        target = args.out/"project"
         target.mkdir()
         project.snapshot(tmp/"project", target)
         if project.digest(project.snapshot(target)) != report["fingerprint"]:

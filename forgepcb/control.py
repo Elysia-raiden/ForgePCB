@@ -1,5 +1,5 @@
 """3.3 V 双页控制板样例；复用求解和封装选择分开。"""
-from . import mechanical, resources
+from . import emit, labels, mechanical, resources
 from .layout import footprint, mil
 
 
@@ -173,6 +173,22 @@ def validate_files(files,circuit,geometry):
     return {"ports":terminals.saved(files[:-1],pins)}
 
 
+def emission(circuit):
+    """沿用样例的全局身份和页内通道，锁定对象以机械约束为准。"""
+    core = emit.Page(1, (
+        emit.Binding("U1", "gge1", "$1I2"), emit.Binding("C1", "gge7", "$1I3"),
+        emit.Binding("C2", "gge8", "$1I4"), emit.Binding("C3", "gge9", "$1I5"),
+        emit.Binding("R1", "gge10", "$1I6"), emit.Binding("R2", "gge11", "$1I7"),
+    ))
+    ports = emit.Page(2, (
+        emit.Binding("J1", "gge2", "$2I2"), emit.Binding("J2", "gge3", "$2I3"),
+        emit.Binding("J3", "gge4", "$2I4"), emit.Binding("J4", "gge5", "$2I5"),
+        emit.Binding("J5", "gge6", "$2I6"),
+    ))
+    return emit.Plan((core, ports), circuit["layout"]["locked_mm"], labels.control_page,
+                     lambda doc, instances, props: labels.control_silk(instances, props))
+
+
 def build(args, export):
     from . import builder, grid
     read = resources.read
@@ -190,7 +206,7 @@ def build(args, export):
     rules = grid.Rules(step=5, clearance=6, diameter=24, drill=12, tight_bounds=True)
     spec["pcb"]["rules"] = dict(minTrack=8,edge=rules.edge,clearance=rules.clearance)
     report = builder.build(args,export,circuit,spec,widths,rules,wire,verify_parts,
-                           validate_files,escape={"U1":11},via_cost=520000)
+                           validate_files,emit_plan=emission(circuit),escape={"U1":11},via_cost=520000)
     report.update(status="PASS",scope="controller_candidate",manufacturing="UNKNOWN",
                   firmware=circuit["assignment"]["firmware"],mechanical=circuit["mechanical"])
     builder.save(args.out/"board.json",report)

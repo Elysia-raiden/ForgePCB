@@ -1,13 +1,71 @@
 """只整理本次生成的单板中间件，不接受用户已有工程作为修改目标。"""
 from collections import defaultdict
+from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
 
-from . import labels
+from .mechanical import finite
 from .nets import unique_object
+from .project import native_files
+
+
+@dataclass(frozen=True)
+class Binding:
+    """位号只定位本版源记录。重编号时随器件保留 uid 和 channel。"""
+    ref: str
+    uid: str
+    channel: str
+
+
+@dataclass(frozen=True)
+class Page:
+    """sheet 是逻辑页标识，不是列表下标。path 是可选的工程内 POSIX 相对路径。"""
+    sheet: int | str
+    bindings: tuple[Binding, ...]
+    path: str | None = None
+
+
+@dataclass(frozen=True)
+class Plan:
+    """页面按清单顺序交付。标注回调可为空，不根据电路参数选择版式。"""
+    pages: tuple[Page, ...]
+    locked_mm: dict[str, list[float]]
+    render_page: Callable[[list, dict, int | str], None] | None
+    render_silk: Callable[[list, dict, dict], None] | None
+
+    def index(self, circuit):
+        parts = circuit["parts"]
+        sheets, ids, channels, indexed = set(), set(), set(), {}
+        for page in self.pages:
+            sheet = page.sheet
+            if not ((type(sheet) is int and sheet > 0) or (isinstance(sheet, str) and sheet.strip())):
+                raise ValueError("无效页标识")
+            if sheet in sheets or (not page.bindings and not page.path):
+                raise ValueError("页标识重复或空页未指定路径")
+            sheets.add(sheet)
+            for item in page.bindings:
+                ref = item.ref
+                if not all(isinstance(v, str) and v.strip() for v in (ref, item.uid, item.channel)):
+                    raise ValueError("位号、稳定身份和通道必须是非空字符串")
+                if ref in indexed or item.uid in ids or item.channel in channels:
+                    raise ValueError(f"清单位号、稳定身份或通道重复：{ref}")
+                if ref not in parts or parts[ref].get("sheet", sheet) != sheet:
+                    raise ValueError(f"清单含未知器件或页归属不符：{ref}")
+                indexed[ref] = item
+                ids.add(item.uid)
+                channels.add(item.channel)
+        if not indexed or indexed.keys() != parts.keys():
+            raise ValueError(f"清单缺件：{sorted(parts.keys()-indexed.keys())}")
+        for ref, pose in self.locked_mm.items():
+            if ref not in indexed or not isinstance(pose, (tuple, list)) or len(pose) != 3 or not finite(pose):
+                raise ValueError(f"锁定清单含未知器件或无效位姿：{ref}")
+        if circuit.get("layout", {}).get("locked_mm", self.locked_mm) != self.locked_mm:
+            raise ValueError("生成锁定清单与布局约束不一致")
+        return indexed
 
 
 def encode(obj):
@@ -49,21 +107,30 @@ def properties(doc):
     return result
 
 
-def bind(docs, domain, parts, shared, frequency, page=1, identities=None):
+def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
     doc = next(d for d in docs if d[0][1]["docType"] == domain)
     symbols = {d[0][1]["uuid"]: d for d in docs if d[0][1]["docType"] == "DEVICE"}
     instances = {h["id"]: b for h, b in doc if h["type"] == "COMPONENT"}
+    if (len(instances) != sum(h["type"] == "COMPONENT" for h, _ in doc)
+            or len(symbols) != sum(d[0][1]["docType"] == "DEVICE" for d in docs)):
+        raise ValueError("生成器重复器件实例或设备记录")
     ticket = max(h["ticket"] for h, _ in doc)
     used = set()
     for parent, attrs in properties(doc).items():
-        ref = attrs.get("Designator", {}).get("value")
-        if ref not in parts:
+        # 图框和网络标志不作为器件。带位号的记录必须完整落入当前清单。
+        if "Designator" not in attrs:
             continue
+        ref = attrs["Designator"].get("value")
+        if not isinstance(ref, str) or ref not in bindings or parent not in instances:
+            raise ValueError(f"生成器未知位号、页归属或实例不符：{ref}")
+        binding = bindings[ref]
         if ref in used:
             raise ValueError(f"生成器位号冲突：{ref}")
         used.add(ref)
         value = parts[ref]["value"]
-        device = symbols.pop(attrs["Device"]["value"])
+        device = symbols.pop(attrs.get("Device", {}).get("value"), None)
+        if device is None:
+            raise ValueError(f"生成器设备引用缺失或重复：{ref}")
         meta = next(b for h, b in device if h["type"] == "META")
         if meta["attributes"]["Footprint"] != attrs["Footprint"]["value"]:
             raise ValueError(f"封装引用不一致：{ref}")
@@ -71,24 +138,24 @@ def bind(docs, domain, parts, shared, frequency, page=1, identities=None):
             meta["attributes"].update(Value=value, Name=value)
             meta["title"] = value
             attrs["Name"]["value"] = value
-            # 每页从图框后开始编号，全工程的稳定器件标识则不能逐页重新分配。
-            channel = f"${page}I{len(used)+1}"
-            if identities:
-                attrs["Unique ID"]["value"] = identities[ref]
-            attrs["Channel ID"]["value"] = channel
-            shared[ref] = device, channel
+            shared[ref] = device
         else:
-            common, channel = shared[ref]
-            instances[parent]["attrs"]["Channel ID"] = channel
-            if identities:
-                instances[parent]["attrs"]["Unique ID"] = identities[ref]
-                if ref.startswith("J"):
-                    instances[parent]["locked"] = True
+            common = shared[ref]
+            instances[parent]["locked"] = ref in plan.locked_mm
             source = next(b for h, b in common if h["type"] == "META")
             for field in ("Symbol", "Footprint"):
                 if source["attributes"][field] != meta["attributes"][field]:
                     raise ValueError(f"两侧 {field} 不一致：{ref}")
             device[:] = deepcopy(common)
+        # 原理图用独立 ATTR，PCB 用实例属性；若两种形式并存则同步更新。
+        native = instances[parent]["attrs"]
+        for key, ident in (("Channel ID", binding.channel), ("Unique ID", binding.uid)):
+            if domain == "SCH_PAGE" and key not in attrs:
+                raise ValueError(f"生成器缺少 {key} 属性：{ref}")
+            if key in attrs:
+                attrs[key]["value"] = ident
+            if domain == "PCB" or key in native:
+                native[key] = ident
         uid = device[0][1]["uuid"]
         attrs["Device"]["value"] = uid
         instances[parent]["attrs"]["DeviceName"] = encode(dict(uuid=uid, name=value, source=""))
@@ -101,8 +168,8 @@ def bind(docs, domain, parts, shared, frequency, page=1, identities=None):
                 key = parent + key
             body = dict(attrs["Device"], key="Value", value=value, valueVisible=False, keyVisible=False)
             doc.append((dict(type="ATTR", id=key, ticket=ticket), body))
-    if used != parts.keys():
-        raise ValueError(f"生成器缺件：{sorted(parts.keys()-used)}")
+    if used != bindings.keys():
+        raise ValueError(f"生成器缺件：{sorted(bindings.keys()-used)}")
     for h, b in doc:
         if not b:
             continue
@@ -131,15 +198,13 @@ def bind(docs, domain, parts, shared, frequency, page=1, identities=None):
                 d[:] = [(h, b) for h, b in d if not (
                     h["type"] == "OBJ" and b.get("content", "").startswith("blob:")
                     and not any(s[0][1]["docType"] == "BLOB" for s in docs))]
-        if frequency is None:
-            labels.control_page(doc, properties(doc), page)
-        else:
-            labels.schematic(doc, properties(doc), frequency)
+        if plan.render_page is not None:
+            plan.render_page(doc, properties(doc), sheet)
+            _check_render(doc, domain, bindings, plan.locked_mm)
     else:
-        if frequency is None:
-            labels.control_silk(instances, properties(doc))
-        else:
-            labels.silk(doc, instances, properties(doc))
+        if plan.render_silk is not None:
+            plan.render_silk(doc, instances, properties(doc))
+            _check_render(doc, domain, bindings, plan.locked_mm)
         for h, b in doc:
             if h["type"] == "PRIMITIVE":
                 b.setdefault("display", True)
@@ -151,24 +216,72 @@ def bind(docs, domain, parts, shared, frequency, page=1, identities=None):
                 b.setdefault("folder", "")
 
 
-def materialize(stage: Path, dest: Path, circuit):
-    if dest.exists():
+
+def _check_render(doc, domain, bindings, locks):
+    """标注函数可增删文字和网络标记，不能替换器件身份、漏件或改变锁定。"""
+    props = properties(doc)
+    remaining = dict(bindings)
+    for h, b in doc:
+        if h["type"] != "COMPONENT" or "Designator" not in props[h["id"]]:
+            continue
+        attrs = props[h["id"]]
+        ref = attrs["Designator"]["value"]
+        item = remaining.pop(ref, None)
+        if item is None:
+            raise ValueError(f"标注后位号重复或未知：{ref}")
+        if domain == "PCB" and b.get("locked") is not (ref in locks):
+            raise ValueError(f"标注后锁定状态不符：{ref}")
+        for key, value in (("Unique ID", item.uid), ("Channel ID", item.channel)):
+            if (domain == "SCH_PAGE" or key in attrs) and attrs.get(key, {}).get("value") != value:
+                raise ValueError(f"标注后属性 {key} 不符：{ref}")
+            if (domain == "PCB" or key in b["attrs"]) and b["attrs"].get(key) != value:
+                raise ValueError(f"标注后实例 {key} 不符：{ref}")
+    if remaining:
+        raise ValueError(f"标注后缺件：{sorted(remaining)}")
+
+
+def _documents(stage, pages, indexed):
+    """文件名由生成器决定时，按完整成员集合一一匹配，不能靠文件名排序分配页码。"""
+    paths = list(native_files(stage))
+    boards = [p for p in paths if p.suffix.lower() == ".epcb2"]
+    sheets = [p for p in paths if p.suffix.lower() == ".esch2"]
+    if len(boards) != 1 or len(sheets) != len(pages):
+        raise ValueError("需要一份 PCB，且原理图页数须与清单一致")
+    sources = {}
+    for path in sheets:
+        docs = sections(path, "SCH_PAGE")
+        doc = next(d for d in docs if d[0][1]["docType"] == "SCH_PAGE")
+        refs = [a["Designator"].get("value") for a in properties(doc).values() if "Designator" in a]
+        if not all(isinstance(ref, str) and ref.strip() for ref in refs):
+            raise ValueError("生成器缺少有效位号")
+        if len(refs) != len(set(refs)):
+            raise ValueError("生成器页内位号重复")
+        sources[path.relative_to(stage).as_posix()] = (set(refs), docs)
+    for page in pages:
+        bindings = {item.ref: item for item in page.bindings}
+        matches = [name for name, (refs, _) in sources.items()
+                   if (page.path is None or name == page.path) and refs == bindings.keys()]
+        if len(matches) != 1:
+            raise ValueError(f"第 {page.sheet} 页路径或器件清单不匹配，检查缺件、额外件和重复页")
+        name, = matches
+        _, docs = sources.pop(name)
+        yield Path(name), "SCH_PAGE", docs, bindings, page.sheet
+    pcb, = boards
+    yield pcb.relative_to(stage), "PCB", sections(pcb, "PCB"), indexed, None
+
+
+def materialize(stage: Path, dest: Path, circuit, *, plan=None):
+    if dest.exists() or dest.is_symlink():
         raise FileExistsError("拒绝覆盖输出工程")
-    shared = {}
-    outputs = {}
-    parts = circuit["parts"]
-    frequency = circuit.get("requirements",{}).get("frequency_hz")
-    identities = None if frequency is not None else {r:f"gge{i}" for i,r in enumerate(parts,1)}
-    pages = sorted(stage.rglob("*.esch2"))
-    pcb, = stage.rglob("*.epcb2")
-    if len(pages) != (2 if identities else 1):
-        raise ValueError("原理图页数与模板不符")
-    for number, path in enumerate(pages+[pcb],1):
-        domain = "PCB" if path == pcb else "SCH_PAGE"
-        docs = sections(path, domain)
-        selected = parts if domain=="PCB" else {r:p for r,p in parts.items() if p.get("sheet",1)==number}
-        bind(docs, domain, selected, shared, frequency, number, identities)
-        outputs[path.relative_to(stage)] = "".join(
+    if stage.is_symlink() or dest.resolve().is_relative_to(stage.resolve()):
+        raise ValueError("生成源不能是链接或包含输出工程")
+    if not isinstance(plan, Plan):
+        raise ValueError("缺少显式生成清单")
+    indexed = plan.index(circuit)
+    shared, outputs = {}, {}
+    for relative, domain, docs, bindings, sheet in _documents(stage, plan.pages, indexed):
+        bind(docs, domain, circuit["parts"], shared, plan, bindings, sheet=sheet)
+        outputs[relative] = "".join(
             encode(h) + "||" + (encode(b) if b is not None else "") + "|\n"
             for d in docs for h, b in d)
     shutil.copytree(stage, dest)
