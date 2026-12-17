@@ -10,7 +10,7 @@ from . import identity
 from .interface_locks import Pose
 
 
-_LENGTHS = {"nm": 1, "um": 1000, "mm": 1_000_000, "mil": 25400, "in": 25_400_000}
+_LENGTHS = {"nm": 1, "um": 1000, "mm": 1_000_000, "0.1mm": 100_000, "mil": 25400, "10mil": 254000, "in": 25_400_000}
 _ANGLES = {"mdeg": 1, "deg": 1000}
 _ACTIONS = frozenset(("read", "check", "generate", "modify", "readback"))
 _AXES = ((1, 0), (0, 1), (-1, 0), (0, -1))
@@ -216,6 +216,46 @@ class NativePlacement:
     locator: str
 
 
+@dataclass(frozen=True, order=True)
+class Gap:
+    reason: str
+    locator: str
+    native_id: str = ""
+
+
+@dataclass(frozen=True)
+class Thickness:
+    layer: str
+    source: Quantity
+    locator: str
+
+    @property
+    def nm(self):
+        return _integer(self.source.exact("length"))
+
+
+@dataclass(frozen=True)
+class RecordSource:
+    """复合原件中生效的记录；定位符指向未改写的原文件行。"""
+    kind: str
+    native_id: str
+    locator: str
+    ticket: int
+    client: str
+
+
+@dataclass(frozen=True)
+class CanvasSource:
+    """原生画布展示元数据，不是图元位置变换或观察面声明。"""
+    document_kind: str
+    document_id: str
+    record: RecordSource
+    origin: Point
+    y_direction: str
+    display_unit: str | None
+    sizes: tuple[tuple[str, Quantity], ...] = ()
+
+
 @dataclass(frozen=True)
 class NativeView:
     """格式适配器抽取结果。complete 由适配器显式声明，不能靠数据条数猜测。"""
@@ -232,6 +272,12 @@ class NativeView:
     placements: tuple[NativePlacement, ...] | None = None
     logical: identity.Snapshot | None = None
     opaque: tuple[Opaque, ...] = ()
+    gaps: tuple[Gap, ...] = ()
+    related: tuple[Artifact, ...] = ()
+    records: tuple[RecordSource, ...] = ()
+    thicknesses: tuple[Thickness, ...] = ()
+    canvases: tuple[CanvasSource, ...] = ()
+    stale: bool = False
 
 
 class Adapter(Protocol):
@@ -264,13 +310,6 @@ class Placement:
     physical_layer: int
 
 
-@dataclass(frozen=True, order=True)
-class Gap:
-    reason: str
-    locator: str
-    native_id: str = ""
-
-
 @dataclass(frozen=True)
 class Observation:
     """READ 表示可消费的只读投影，不代表设计、物理验证或写入许可通过。"""
@@ -292,6 +331,10 @@ class Observation:
     gaps: tuple[Gap, ...] = ()
     rounding_error_nm: int | None = None
     rounding_error_mdeg: int | None = None
+    related: tuple[Artifact, ...] = ()
+    records: tuple[RecordSource, ...] = ()
+    thicknesses: tuple[Thickness, ...] = ()
+    canvases: tuple[CanvasSource, ...] = ()
 
 
 def _layers(values):
@@ -369,11 +412,22 @@ def read(adapter: Adapter, artifact: Artifact, scope: Scope, *, project_id: str,
         return Observation("ERROR", ("extraction_error", type(exc).__name__), **report)
     if type(native) is not NativeView:
         return Observation("ERROR", ("invalid_native_view",), **report)
-    if (native.project_id, native.revision, native.tool, native.tool_version, native.source_hash,
+    for field, cls in (("related", Artifact), ("records", RecordSource),
+                       ("gaps", Gap), ("thicknesses", Thickness), ("canvases", CanvasSource)):
+        items = getattr(native, field)
+        if type(items) is not tuple or any(type(item) is not cls for item in items):
+            return Observation("ERROR", ("invalid_native_evidence", field), **report)
+    report["related"] = native.related
+    if native.stale is not False or (native.project_id, native.revision, native.tool, native.tool_version, native.source_hash,
         native.scope) != (project_id, revision, profile.tool, profile.tool_version, artifact.sha256, scope):
-        return Observation("STALE", ("source_identity_or_scope",), **report)
+        return Observation("STALE", ("source_identity_or_scope",), gaps=native.gaps or (
+            Gap("source_identity_or_scope", artifact.location),), **report)
 
-    problems, gaps = [], []
+    report["records"] = native.records
+    report["canvases"] = native.canvases
+    problems, gaps = [], list(native.gaps)
+    if gaps:
+        problems.append("native_evidence_gaps")
     if native.complete is not True:
         problems.append("incomplete_view")
     if type(native.opaque) is not tuple or any(type(o) is not Opaque for o in native.opaque):
@@ -402,6 +456,12 @@ def read(adapter: Adapter, artifact: Artifact, scope: Scope, *, project_id: str,
             report["frame"] = native.frame
             try:
                 report["layers"] = _layers(native.layers)
+                if native.thicknesses:
+                    ids = [t.layer for t in native.thicknesses]
+                    if (len(set(ids)) != len(ids) or not set(ids) <= dict(report["layers"]).keys()
+                            or any(t.nm <= 0 for t in native.thicknesses)):
+                        raise ValueError("未知层厚或物理层")
+                    report["thicknesses"] = native.thicknesses
             except ValueError:
                 problems.append("unknown_layer_map")
             if scope.object_kind in ("outline", "geometry"):

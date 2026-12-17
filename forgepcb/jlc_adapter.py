@@ -1,0 +1,666 @@
+"""嘉立创专业版静态文件夹工程，R05b-read-02 窄只读投影。
+
+示例：entry = artifact(Path("项目.eprj3"))
+reader = StaticJLC(binding, (artifact(pcb_path), artifact(page_bytes, location="页.esch2")))
+obs = adapters.read(reader, entry, GEOMETRY, project_id="...", revision="...")
+仅 obs.status == "READ" 的 logical 可交 identity_history.Revision；父版、代次及
+Binding（编辑器版本、工程、修订、原件摘要、观测基、可信引脚清单摘要）
+由调用方独立核实，文件头
+client 是票据来源，不是版本。不要用待验数据给自己签发来源证明。
+
+限单 PCB、扁平页、每个具名网一个稳定 WIRE，按显式 Unique ID 对齐，脚来自
+PCB PAD_NET 并逐脚比对独立预期清单；并非独立重建原理图电气连接。
+不解释库文档、协同编辑和多板。几何仅单矩形板框、铜层与装配姿态；其余图元保留并阻断。
+逻辑入口：向 StaticJLC 提供原始独立清单 Artifact（read_paths 用
+pin_inventory_path），并在 Binding.pin_inventory_sha256 提供事先可信的摘要。
+JSON 根字段为 format="forgepcb-jlc-pin-inventory-v1"、project_id、revision、
+components（条目含 native_id、package、原始字符串 pins 列表）。清单必须完整
+覆盖该版组件，不接受引用回本次 native 的证据。将待验文件的自报摘要事后填入
+Binding 不能建立信任；本模块校验绑定与一致性，不签发或认证可信来源。
+格式：https://prodocs.lceda.cn/cn/api/guide/cli.html
+层厚：https://prodocs.lceda.cn/en/format/primitives/pcb/layer_phys/
+画布：https://prodocs.lceda.cn/cn/format/primitives/pcb/canvas/
+原理图画布：https://prodocs.lceda.cn/en/format/primitives/sch_page/canvas/
+"""
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from decimal import Decimal, localcontext
+import json
+from pathlib import Path
+import re
+
+from . import adapters, board, identity
+from .adapters import (Artifact, CanvasSource, Capability, Frame, Gap, NativeOutline, NativePlacement,
+                       NativeView, Opaque, Profile, Quantity, RecordSource, Scope, Thickness)
+from .nets import required, unique_object
+
+
+LOGICAL = Scope("logical", "project", "static-folder")
+GEOMETRY = Scope("geometry", "board", "static-folder")
+_PROFILE = Profile("JLCEDA Pro", "4.1.128", "R05b-read-02", (
+    Capability("read", LOGICAL, "SCH_PAGE/ATTR/WIRE + PCB/NET/PAD_NET + trusted pin inventory"),
+    Capability("read", GEOMETRY, "PCB/LAYER/LAYER_PHYS/POLY/COMPONENT; rectangle"),
+))
+_KINDS = {
+    "PCB": {"CANVAS", "LAYER", "LAYER_PHYS", "POLY", "COMPONENT", "ATTR", "NET", "PAD_NET", "META"},
+    "SCH_PAGE": {"CANVAS", "COMPONENT", "ATTR", "WIRE", "META"},
+}
+_INVALID = (KeyError, TypeError, ValueError, ArithmeticError, RecursionError)
+
+
+def artifact(source: Path | str | bytes, *, location: str | None = None) -> Artifact:
+    """显式选定一个原件；不按文件名识别类型，不跟随工程内路径读取。"""
+    if type(source) is bytes:
+        if location is None:
+            raise ValueError("字节需要原始位置")
+        raw = source
+    else:
+        if location is not None:
+            raise ValueError("路径本身就是原始位置")
+        location, raw = str(source), Path(source).read_bytes()
+    encoding = ("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+                else "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
+    return Artifact(location, raw, encoding)
+
+
+@dataclass(frozen=True)
+class Binding:
+    project_id: str
+    revision: str
+    editor: str
+    hashes: tuple[tuple[str, str], ...]  # (原始位置, SHA-256)，包括入口
+    frame: Frame
+    pin_inventory_sha256: str | None = None   # 独立获信的原始引脚清单文件摘要，不从待验记录生成
+
+    def __post_init__(self):
+        adapters._text(self.project_id, self.revision, self.editor)
+        if type(self.frame) is not Frame or type(self.hashes) is not tuple or not self.hashes:
+            raise ValueError("缺少来源或坐标系")
+        for pair in self.hashes:
+            adapters._pair(pair, str)
+            adapters._text(*pair)
+            if not re.fullmatch("[0-9a-f]{64}", pair[1]):
+                raise ValueError("摘要格式错误")
+        if self.pin_inventory_sha256 is not None:
+            if type(self.pin_inventory_sha256) is not str or not re.fullmatch(
+                    "[0-9a-f]{64}", self.pin_inventory_sha256):
+                raise ValueError("引脚清单需要独立原始文件摘要")
+        if len(dict(self.hashes)) != len(self.hashes):
+            raise ValueError("同一原件有多份声明")
+
+
+def _reject(token):
+    raise ValueError(token)
+
+
+def _json(text):
+    return json.loads(text, parse_float=Decimal, parse_constant=_reject,
+                      object_pairs_hook=unique_object)
+
+
+def _object(text):
+    value = _json(text)
+    if type(value) is not dict:
+        raise ValueError("需要 JSON 对象")
+    return value
+
+
+@dataclass(frozen=True)
+class _Row:
+    source: RecordSource
+    body: dict | None
+    raw: str
+
+
+class _Evidence:
+    def __init__(self):
+        self.gaps = []
+        self.opaque = []
+        self.records = []
+        self.canvases = []
+
+    def gap(self, reason, locator, uid=""):
+        self.gaps.append(Gap(reason, locator, uid))
+
+    def block(self, row, reason):
+        s = row.source
+        self.gap(reason, s.locator, s.native_id)
+        self.opaque.append(Opaque(s.native_id, s.kind, s.locator, reason))
+
+
+def _records(file, evidence):
+    """同一 DOCHEAD 身份内，所有种类、墓碑共用键。先查所有等票冲突再取最新。"""
+    try:
+        text = file.text().replace("\r\n", "\n").replace("\r", "\n")
+    except ValueError as error:
+        evidence.gap("invalid_encoding", f"{file.location}:byte:{getattr(error, 'start', 0)}")
+        return None
+    doc = client = None
+    versions = defaultdict(dict)
+    conflicts = set()
+    lines = text.split("\n")
+    for line, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        where = f"{file.location}:{line}"
+        try:
+            head, sep, value = raw.partition("||")
+            if not sep or (not value.endswith("|") and (line != len(lines) or not value.endswith("}"))):
+                raise ValueError
+            head = _object(head)
+            kind = required(head, "type")
+            payload = value.removesuffix("|")
+            data = _object(payload) if payload else None
+            if "pend" in head or "revoke" in head or kind == "DELETE_DOC":
+                evidence.gap("unsupported_edit_state", where)
+                return None
+            if kind == "DOCHEAD":
+                key = required(data, "docType"), required(data, "uuid")
+                if key[0] not in _KINDS or (doc is not None and key != doc):
+                    evidence.gap("unsupported_document", where, key[1])
+                    return None
+                doc, client = key, required(data, "client")
+                continue
+            if doc is None:
+                raise ValueError
+            uid = board.normalized(required(head, "id"))
+            ticket = head["ticket"]
+            if type(ticket) is not int or ticket < 0:
+                raise ValueError
+        except _INVALID:
+            evidence.gap("invalid_record", where)
+            return None
+        row = _Row(RecordSource(kind, uid, where, ticket, client), data, value)
+        version = ticket, client
+        old = versions[uid].get(version)
+        if old and (old.source.kind, old.raw) != (kind, value):
+            evidence.block(old, "conflicting_ticket")
+            evidence.block(row, "conflicting_ticket")
+            conflicts.add(uid)
+        else:
+            versions[uid][version] = row
+    if doc is None:
+        evidence.gap("missing_dochead", file.location)
+        return None
+    selected = defaultdict(list)
+    for uid, rows in sorted(versions.items()):
+        if uid in conflicts:
+            continue
+        row = rows[max(rows)]
+        evidence.records.append(row.source)
+        if row.body is not None:
+            if row.source.kind not in _KINDS[doc[0]]:
+                evidence.block(row, "unsupported_primitive")
+            else:
+                selected[row.source.kind].append(row)
+    return doc, selected
+
+
+_SIZE_KEYS = ("gridXSize", "gridYSize", "snapXSize", "snapYSize")
+_ALT_KEYS = ("altSnapXSize", "altSnapYSize")
+_PCB_CANVAS_FIELDS = {*_SIZE_KEYS, *_ALT_KEYS, "unit", "gridType", "multiGridType",
+                      "multiGridRatio", "highlightValue", "layerBrightness"}
+_GRID = ("NONE", "GRID", "OUTLETS")
+
+
+def _canvas(doc, rows, evidence):
+    origins = {"originX", "originY"}
+    for row in rows:
+        try:
+            if row.source.native_id != "CANVAS" or len(rows) != 1:
+                raise ValueError
+            body = row.body
+            kind, document_id = doc
+            display, sizes = None, ()
+            if kind == "PCB":
+                if body.keys() - origins - _PCB_CANVAS_FIELDS or body["unit"] not in ("mm", "mil"):
+                    raise ValueError
+                display = body["unit"]
+                quantities = []
+                for key in (*_SIZE_KEYS, *_ALT_KEYS):
+                    if key in body:
+                        q = _quantity(body[key], display if key in _ALT_KEYS else "mil")
+                        if q.exact("length") < 0:
+                            raise ValueError
+                        quantities.append((key, q))
+                sizes = tuple(quantities)
+                for key in ("gridType", "multiGridType"):
+                    if key in body:
+                        v = body[key]
+                        if not (v in _GRID or (type(v) is int and v in (0, 1, 2))):
+                            raise ValueError
+                for key, lower, upper in (("multiGridRatio", 1, None), ("highlightValue", 0, Decimal("0.99"))):
+                    if key in body:
+                        v = body[key]
+                        if type(v) not in (int, Decimal) or v < lower or (upper is not None and v > upper):
+                            raise ValueError
+                if body.get("layerBrightness", "NORMAL") not in (
+                        "NORMAL", "INACTIVE_GRAY", "INACTIVE_HIDDEN"):
+                    raise ValueError
+                y_direction, unit = "up", "mil"
+            else:
+                y_direction = body.get("yAxisDirection", "down")
+                if body.keys() - origins - {"yAxisDirection"} or y_direction not in ("up", "down"):
+                    raise ValueError
+                unit = "10mil"
+            origin = (_quantity(body["originX"], unit), _quantity(body["originY"], unit))
+            evidence.canvases.append(CanvasSource(kind, document_id, row.source, origin,
+                                                 y_direction, display, sizes))
+        except _INVALID:
+            evidence.block(row, "invalid_or_unsupported_canvas")
+
+
+def _index(entry, documents, evidence):
+    try:
+        root = _object(entry.text())
+        profile = root["profile"]
+        boards, sheets = profile["pcbs"], profile["sheets"]
+        if (root["format"] != "folder" or profile.get("panels")
+                or type(boards) is not dict or len(boards) != 1
+                or type(sheets) is not dict or not sheets):
+            raise ValueError
+        adapters._text(*boards, *sheets)
+    except _INVALID:
+        evidence.gap("invalid_folder_profile", entry.location)
+        return None
+    expected = {("PCB", next(iter(boards))), *(("SCH_PAGE", uid) for uid in sheets)}
+    found = {}
+    for file in documents:
+        result = _records(file, evidence)
+        if result is None:
+            continue
+        key, rows = result
+        _canvas(key, rows["CANVAS"], evidence)
+        if key not in expected or key in found:
+            evidence.gap("unexpected_or_duplicate_document", file.location, key[1])
+        else:
+            found[key] = rows
+    for kind, uid in sorted(expected - found.keys()):
+        section = "pcbs" if kind == "PCB" else "sheets"
+        evidence.gap("missing_document", f"{entry.location}#/profile/{section}", uid)
+    if expected - found.keys():
+        return None
+    return found["PCB", next(iter(boards))], {uid: found["SCH_PAGE", uid] for uid in sheets}
+
+
+def _attrs(rows, evidence):
+    parents = {r.source.native_id for kind in ("COMPONENT", "WIRE") for r in rows[kind]}
+    attrs = defaultdict(dict)
+    for row in rows["ATTR"]:
+        try:
+            parent, key = required(row.body, "parentId"), required(row.body, "key")
+            if parent not in parents or key in attrs[parent]:
+                raise ValueError
+            attrs[parent][key] = row.body["value"]
+        except _INVALID:
+            evidence.block(row, "orphan_or_duplicate_attribute")
+    return attrs
+
+
+def _uid(row, attrs):
+    embedded = row.body.get("attrs", {})
+    if type(embedded) is not dict or embedded.get("Reuse Block") or row.body.get("partitionId"):
+        raise ValueError
+    shared = embedded.keys() & attrs.keys() & {"Unique ID", "Footprint", "Designator"}
+    if any(embedded[k] != attrs[k] for k in shared):
+        raise ValueError
+    return required(embedded, "Unique ID")
+
+
+def _tuple_id(row, count):
+    key = _json(row.source.native_id)
+    if type(key) is not list or len(key) != count + 1 or key[0] != row.source.kind:
+        raise ValueError
+    return key[1:]
+
+
+def _pin_inventory(source, native, binding, evidence, location):
+    """读取独立可信的脚表；封装及脚号均按字面匹配，不以数量结论替代。"""
+    if source is None or binding.pin_inventory_sha256 is None:
+        evidence.gap("missing_pin_inventory_evidence", source.location if source else location)
+        return None
+    digest = source.sha256
+    if any(source.location == f.location or digest == f.sha256 for f in native):
+        evidence.gap("pin_inventory_not_independent", source.location)
+        return None
+    if digest != binding.pin_inventory_sha256:
+        evidence.gap("untrusted_pin_inventory_bytes", source.location)
+        return None
+    try:
+        data = _object(source.text())
+        if (data.keys() != {"format", "project_id", "revision", "components"}
+                or data["format"] != "forgepcb-jlc-pin-inventory-v1"
+                or type(data["components"]) is not list or not data["components"]):
+            raise ValueError
+        for key in ("project_id", "revision"):
+            adapters._text(data[key])
+            if data[key] != getattr(binding, key):
+                evidence.gap("pin_inventory_binding_mismatch", f"{source.location}#/{key}")
+        inventory = {}
+        for i, row in enumerate(data["components"]):
+            locator = f"{source.location}#/components/{i}"
+            try:
+                if type(row) is not dict or row.keys() != {"native_id", "package", "pins"}:
+                    raise ValueError
+                uid, package, pins = row["native_id"], row["package"], row["pins"]
+                adapters._text(uid, package)
+                if type(pins) is not list or not pins:
+                    raise ValueError
+                adapters._text(*pins)
+                if len(set(pins)) != len(pins) or uid in inventory:
+                    raise ValueError
+                inventory[uid] = package, frozenset(pins), locator
+            except _INVALID:
+                evidence.gap("invalid_pin_inventory_entry", locator)
+        return inventory if not evidence.gaps else None
+    except _INVALID:
+        evidence.gap("invalid_pin_inventory", source.location)
+        return None
+
+
+def _compare_pin_inventory(inventory, components, positions, pad_rows, evidence):
+    if inventory is None:
+        return
+    missing_components = set(inventory)
+    for component in components:
+        uid = component.native_id
+        row = positions[uid]
+        if uid not in inventory:
+            evidence.gap("missing_component_pin_inventory", row.source.locator, uid)
+            continue
+        missing_components.remove(uid)
+        package, expected, locator = inventory[uid]
+        if package != component.package:
+            evidence.gap("pin_inventory_package_mismatch", row.source.locator, uid)
+            evidence.gap("pin_inventory_package_mismatch", f"{locator}/package", uid)
+            continue
+        actual = component.pins.keys()
+        for number in sorted(expected - actual):
+            # 缺失行无法定位到行号，指向预期清单和应拥有它的原生元件。
+            evidence.gap("missing_native_pin", row.source.locator, number)
+            evidence.gap("missing_native_pin", f"{locator}/pins", number)
+        for number in sorted(actual - expected):
+            pad = pad_rows[row.source.native_id][number]
+            evidence.gap("unexpected_native_pin", pad.source.locator, number)
+    for uid in sorted(missing_components):
+        evidence.gap("missing_native_component", inventory[uid][2], uid)
+
+
+def _logical(project, pcb, pages, evidence, inventory):
+    labels, parts, wires = {}, {}, {}
+    for page, rows in pages.items():
+        attrs = _attrs(rows, evidence)
+        labels[page] = ""
+        for meta in rows["META"]:
+            if len(rows["META"]) != 1 or type(meta.body.get("title")) is not str:
+                evidence.block(meta, "ambiguous_page_title")
+            else:
+                labels[page] = meta.body["title"]
+        for row in rows["COMPONENT"]:
+            try:
+                fields = attrs[row.source.native_id]
+                uid = required(fields, "Unique ID")
+                embedded = row.body.get("attrs", {})
+                if (type(embedded) is not dict or uid in parts or embedded.get("Reuse Block")
+                        or embedded.get("Unique ID", uid) != uid):
+                    raise ValueError
+                parts[uid] = (page, required(fields, "Designator"), required(fields, "Footprint"), row)
+            except _INVALID:
+                evidence.block(row, "invalid_schematic_identity")
+        for row in rows["WIRE"]:
+            # 网名只用于本版内交叉核对；不把它或端点签名作为跨版 ID。
+            try:
+                key = row.source.native_id
+                name = required(attrs[key], "NET")
+                if name in wires:
+                    raise ValueError
+                # 对象 ID 只在所属文档内唯一。
+                wires[name] = json.dumps([page, key], separators=(",", ":"))
+            except _INVALID:
+                evidence.block(row, "ambiguous_wire")
+
+    names, pins = {}, defaultdict(dict)
+    pad_rows = defaultdict(dict)
+    for row in pcb["NET"]:
+        try:
+            name, = _tuple_id(row, 1)
+            adapters._text(name)
+            names[wires[name]] = name
+        except _INVALID:
+            evidence.block(row, "unbound_net")
+    for row in pcb["PAD_NET"]:
+        try:
+            parent, number, local = _tuple_id(row, 3)
+            adapters._text(parent, number, local)
+            net = wires[required(row.body, "padNet")]
+            if net not in names or number in pins[parent]:
+                raise ValueError
+            pins[parent][number] = identity.Pin(net)
+            pad_rows[parent][number] = row
+        except _INVALID:
+            evidence.block(row, "unresolved_pad_net")
+
+    attrs = _attrs(pcb, evidence)
+    components, positions = [], {}
+    for row in pcb["COMPONENT"]:
+        key = row.source.native_id
+        try:
+            fields = attrs[key]
+            uid = _uid(row, fields)
+            page, ref, package, _ = parts[uid]
+            if (not pins.get(key) or required(fields, "Footprint") != package
+                    or required(fields, "Designator") != ref or row.body.get("pinSwap")):
+                raise ValueError
+            components.append(identity.Component((), uid, page, ref, package, pins.pop(key)))
+            positions[uid] = row
+            del parts[uid]
+        except _INVALID:
+            evidence.block(row, "unverified_component_or_pins")
+    for *_, row in parts.values():
+        evidence.block(row, "missing_pcb_component")
+    for parent in pins:
+        for row in pad_rows[parent].values():
+            evidence.block(row, "orphan_pad")
+    if not components or len(names) != len(wires):
+        evidence.gap("incomplete_logical_inventory", pcb["COMPONENT"][0].source.locator
+                     if pcb["COMPONENT"] else "profile/pcbs")
+    _compare_pin_inventory(inventory, components, positions, pad_rows, evidence)
+    if inventory is not None and not evidence.gaps:
+        return identity.Snapshot(project, labels, names, tuple(components))
+
+
+def _quantity(value, unit="mil"):
+    if type(value) not in (int, Decimal):
+        raise ValueError
+    return Quantity(str(value), unit)
+
+
+def _stack(pcb, evidence):
+    roles, order, thicknesses = {}, {}, []
+    for kind in ("LAYER", "LAYER_PHYS"):
+        for row in pcb[kind]:
+            try:
+                layer, = _tuple_id(row, 1)
+                body = row.body
+                if (type(layer) is not int or type(body.get("layerId", layer)) is not int
+                        or layer != body.get("layerId", layer)):
+                    raise ValueError
+                if kind == "LAYER":
+                    if body["use"] is not True:
+                        raise ValueError
+                    role = required(body, "layerType")
+                    if role not in {"TOP", "BOTTOM", "SIGNAL", "PLANE", "OUTLINE", "BOARD_OUTLINE"}:
+                        raise ValueError
+                    roles[layer] = role
+                else:
+                    z = body["zIndex"]
+                    if type(z) is not int or z in order.values() or layer not in roles:
+                        raise ValueError
+                    order[layer] = z
+                    if "thickness" in body:
+                        thickness = Thickness(str(layer), _quantity(body["thickness"], "0.1mm"),
+                                              row.source.locator)
+                        if thickness.nm <= 0:
+                            raise ValueError
+                        thicknesses.append(thickness)
+            except _INVALID:
+                evidence.block(row, "invalid_layer")
+    copper = {layer for layer, role in roles.items() if role in ("TOP", "BOTTOM", "SIGNAL", "PLANE")}
+    if copper != order.keys() or len(copper) < 2:
+        raise ValueError
+    layers = sorted(copper, key=order.get)
+    if (roles[layers[0]] != "TOP" or roles[layers[-1]] != "BOTTOM"
+            or any(roles[i] not in ("SIGNAL", "PLANE") for i in layers[1:-1])):
+        raise ValueError
+    return roles, tuple((str(layer), i) for i, layer in enumerate(layers)), tuple(thicknesses)
+
+
+def _outline(row, roles, frame, evidence):
+    body = row.body
+    layer, path = body["layerId"], body["path"]
+    if (type(layer) is not int or roles.get(layer) not in ("OUTLINE", "BOARD_OUTLINE")
+            or body["polyType"] not in ("NORMAL", "BOARD_OUTLINE") or body.get("netName")
+            or type(path) is not list):
+        raise ValueError
+    if len(path) == 7 and path[0] == "R":
+        x, y, w, h, rotation, radius = path[1:]
+        if (any(type(v) not in (int, Decimal) for v in path[1:])
+                or rotation or radius or w <= 0 or h <= 0):
+            raise ValueError
+        for value in (x, y, w, h):
+            adapters._integer(_quantity(value).exact("length"))
+        # 已限于整数 nm，保留 mil 及原数值，不受调用者的 Decimal 精度影响。
+        with localcontext() as ctx:
+            ctx.prec = 48
+            points = tuple((_quantity(a), _quantity(b)) for a, b in
+                           ((x, y), (x+w, y), (x+w, y-h), (x, y-h)))
+    elif len(path) >= 9 and path[2] == "L" and len(path) % 2:
+        points = tuple((_quantity(x), _quantity(y)) for x, y in
+                       [(path[0], path[1]), *zip(path[3::2], path[4::2])])
+        if frame.point(points[0]) != frame.point(points[-1]):
+            raise ValueError
+    else:
+        raise ValueError
+    source = NativeOutline(points, (), row.source.locator)
+    if not adapters._outline(frame, source).rectangular:
+        evidence.block(row, "non_rectangular_outline")
+    return source
+
+
+def _geometry(pcb, frame, evidence, location):
+    try:
+        roles, layers, thicknesses = _stack(pcb, evidence)
+    except _INVALID:
+        evidence.gap("incomplete_stack", location)
+        roles, layers, thicknesses = {}, (), ()
+    outline = None
+    if not pcb["POLY"]:
+        evidence.gap("missing_outline", location)
+    for row in pcb["POLY"]:
+        try:
+            if len(pcb["POLY"]) != 1:
+                raise ValueError
+            outline = _outline(row, roles, frame, evidence)
+        except _INVALID:
+            evidence.block(row, "unsupported_outline")
+    attrs, placements = _attrs(pcb, evidence), []
+    if not pcb["COMPONENT"]:
+        evidence.gap("missing_placements", location)
+    for row in pcb["COMPONENT"]:
+        try:
+            body = row.body
+            uid = _uid(row, attrs[row.source.native_id])
+            layer = body["layerId"]
+            if (type(layer) is not int or body.get("isMirror", False) is not False
+                    or body.get("mirror", False) is not False):
+                raise ValueError
+            face = {"TOP": "front", "BOTTOM": "back"}[roles[layer]]
+            placements.append(NativePlacement((), uid, (_quantity(body["x"]), _quantity(body["y"])),
+                                              _quantity(body["angle"], "deg"), face,
+                                              str(layer), row.source.locator))
+        except _INVALID:
+            evidence.block(row, "unsupported_placement")
+    return dict(frame=frame, layers=layers, thicknesses=thicknesses,
+                outline=outline, placements=tuple(placements))
+
+
+@dataclass(frozen=True)
+class StaticJLC:
+    binding: Binding
+    documents: tuple[Artifact, ...]
+    # 独立 JSON；其可信摘要只来自 Binding。绝不可从待验 PAD_NET 建立。
+    pin_inventory: Artifact | None = None
+    profile = _PROFILE
+
+    def __post_init__(self):
+        if (type(self.binding) is not Binding or type(self.documents) is not tuple
+                or any(type(d) is not Artifact for d in self.documents)
+                or (self.pin_inventory is not None and type(self.pin_inventory) is not Artifact)):
+            raise ValueError("需要独立来源及原生文件")
+
+    def extract(self, artifact, scope, *, action):
+        if self.profile.evidence_for(action, scope) is None:
+            raise ValueError("只读静态子集，不支持该动作或作用域")
+        source = self.binding
+        evidence = _Evidence()
+        expected = dict(source.hashes)
+        stale = source.editor != self.profile.tool_version
+        if stale:
+            evidence.gap("editor_version", artifact.location)
+        for item in (artifact, *self.documents):
+            if expected.pop(item.location, None) != item.sha256:
+                evidence.gap("unbound_or_changed_bytes", item.location)
+                stale = True
+        for missing in sorted(expected):
+            evidence.gap("missing_artifact", missing)
+        data = {}
+        related = self.documents
+        inventory = None
+        if scope == LOGICAL:
+            if self.pin_inventory is not None:
+                related = (*related, self.pin_inventory)
+            if not stale:
+                inventory = _pin_inventory(self.pin_inventory, (artifact, *self.documents),
+                                           source, evidence, artifact.location)
+        if not stale:
+            index = _index(artifact, self.documents, evidence)
+            if index:
+                pcb, pages = index
+                if scope == LOGICAL:
+                    data["logical"] = _logical(source.project_id, pcb, pages, evidence, inventory)
+                else:
+                    data = _geometry(pcb, source.frame, evidence, artifact.location)
+        return NativeView(self.profile.tool, source.editor, source.project_id, source.revision,
+                          artifact.sha256, scope, not evidence.gaps, related=related,
+                          opaque=tuple(evidence.opaque), gaps=tuple(evidence.gaps),
+                          records=tuple(evidence.records), canvases=tuple(evidence.canvases), stale=stale, **data)
+
+
+def read_paths(entry: Path, documents: tuple[Path, ...], scope: Scope, *, binding: Binding,
+               project_id: str, revision: str, action: str = "read",
+               pin_inventory_path: Path | None = None) -> adapters.Observation:
+    """只读调用方显式枚举的文件。缺页交清单定位，不扫描目录。
+
+    独立脚清单只用于 LOGICAL，未知作用域和读回不打开相关文件。
+    """
+    primary = artifact(entry)
+    related = []
+    if action == "read" and _PROFILE.evidence_for(action, scope):
+        for path in documents:
+            try:
+                related.append(artifact(path))
+            except FileNotFoundError:
+                if str(path) not in dict(binding.hashes):
+                    raise
+                # 已绑定但找不到的原件由 extract 输出 missing_artifact 和位置。
+    inventory = None
+    if pin_inventory_path is not None and action == "read" and scope == LOGICAL:
+        try:
+            inventory = artifact(pin_inventory_path)
+        except FileNotFoundError:
+            result = adapters.read(StaticJLC(binding, tuple(related)), primary, scope,
+                                   project_id=project_id, revision=revision, action=action)
+            return replace(result, gaps=tuple(sorted((*result.gaps,
+                                  Gap("missing_pin_inventory_artifact", str(pin_inventory_path))))))
+    return adapters.read(StaticJLC(binding, tuple(related), inventory), primary, scope,
+                         project_id=project_id, revision=revision, action=action)
