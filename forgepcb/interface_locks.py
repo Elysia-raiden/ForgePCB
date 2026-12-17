@@ -1,7 +1,9 @@
 """单工况、已规范化快照的只读改版预检。不生成补丁，不证明实铜或实机行为。"""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+import json
 
-from . import boundary, identity
+from . import boundary, identity, identity_history
+from .project import canonical, digest
 
 
 PartKey = tuple[tuple[str, ...], str]  # 层次实例、原生 ID
@@ -72,12 +74,19 @@ class View:
 
 
 @dataclass(frozen=True)
+class Binding:
+    """仅供 preflight 的 binding 变更；具备迁移证据不等于批准修改。"""
+    native_id: str
+    aliases: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Edit:
     """许可精确绑定前后值。器件类对象须同时指定层次；不提供通配符。"""
     kind: str
     object_id: str
-    before: Pose | Device | Net | Copper | str
-    after: Pose | Device | Net | Copper | str
+    before: Pose | Device | Net | Copper | Binding | str
+    after: Pose | Device | Net | Copper | Binding | str
     instance: tuple[str, ...] = ()
 
 
@@ -188,6 +197,10 @@ def check(before: View, after: View, intent: Intent, limits: boundary.Boundary):
     且父版与候选分别满足外部契约；写入许可不能覆盖外部针义。工况前提只记录，
     不用作已满足的证据。未提供测量输入，实机结论始终为 UNKNOWN。
     """
+    return _check(before, after, intent, limits)
+
+
+def _check(before, after, intent, limits, *, bindings=None, operation=None):
     _text(intent.project_id, intent.parent_revision, intent.mode, intent.source, intent.interface_source,
           before.revision, before.source, before.mode, after.revision, after.source, after.mode)
     if type(intent.conditions) is not tuple or type(intent.allowed) is not tuple:
@@ -195,7 +208,7 @@ def check(before: View, after: View, intent: Intent, limits: boundary.Boundary):
     _text(*intent.conditions)
     if len({intent.project_id, before.logical.project_id, after.logical.project_id, limits.project_id}) != 1:
         raise ValueError("不允许跨工程使用接口契约")
-    permission = boundary.evaluate(limits, intent.mode, [("permissions", "write")])
+    permission = operation or boundary.evaluate(limits, intent.mode, [("permissions", "write")])
     diff = identity.compare(before.logical, after.logical)
     report = dict(status="UNKNOWN", project_id=intent.project_id, mode=intent.mode,
                   parent_revision=before.revision, revision=after.revision,
@@ -225,6 +238,11 @@ def check(before: View, after: View, intent: Intent, limits: boundary.Boundary):
         return hold("incomplete_snapshot")
     a, left = old
     b, right = new
+    if bindings is not None:
+        a.update(bindings[0])
+        b.update(bindings[1])
+        if before.external.keys() != intent.pinout.keys() or after.external.keys() != intent.pinout.keys():
+            return hold("external_coverage")
     if a.keys() != b.keys() or left.keys() != right.keys():
         return hold("object_scope")
     if any(left[p].state != right[p].state and p not in intent.pinout for p in left):
@@ -243,8 +261,15 @@ def check(before: View, after: View, intent: Intent, limits: boundary.Boundary):
         if type(edit) is not Edit or type(edit.instance) is not tuple:
             raise ValueError("许可的层次必须为元组")
         _text(edit.kind, *edit.instance, edit.object_id)
-        _validate(edit.kind, edit.before)
-        _validate(edit.kind, edit.after)
+        for value in (edit.before, edit.after):
+            if bindings is not None and edit.kind == "binding":
+                if type(value) is not Binding or type(value.aliases) is not tuple:
+                    raise ValueError("原生身份变更必须给出完整的别名表")
+                _text(value.native_id, *value.aliases)
+                if tuple(sorted(set(value.aliases))) != value.aliases or value.native_id in value.aliases:
+                    raise ValueError("别名必须唯一、有序且不得重复原生 ID")
+            else:
+                _validate(edit.kind, value)
         key = edit.kind, edit.instance, edit.object_id
         if key in allowed or key not in a or a[key] != edit.before:
             return hold("ambiguous_or_stale_permission")
@@ -253,6 +278,11 @@ def check(before: View, after: View, intent: Intent, limits: boundary.Boundary):
     for point, lock in sorted(intent.pinout.items()):
         expected = asdict(lock)
         x, y = _pin_value(before, left[point]), _pin_value(after, right[point])
+        if bindings is not None:
+            # 同一张网上可有不同角色，不以网络的默认解释冒充逐针读回。
+            for observed, view in ((x, before), (y, after)):
+                if observed["net_id"] is not None:
+                    observed["signal"] = asdict(view.external[point])
         status = "PASS" if x == y == expected else "FAIL"
         report["pins"].append(dict(instance=list(point[0]), native_id=point[1], pin=point[2],
                                    expected=expected, before=x, after=y, status=status))
@@ -263,6 +293,13 @@ def check(before: View, after: View, intent: Intent, limits: boundary.Boundary):
             report["changes"].append(change | dict(whitelisted=allowed.get(key) == b[key]))
     changes = report["changes"]
     report["electrical_change"] = any(c["kind"] in ("device", "net", "copper") for c in changes)
+    if bindings is not None:
+        # 网级电气解释也不能借逐针声明原样保留而被放宽。
+        if any(before.signals.get(p.net_id) != after.signals.get(p.net_id)
+               for p in intent.pinout.values()):
+            report["blockers"].append("external_net_signal")
+        if before.external != after.external:
+            report["electrical_change"] = True
     if any(row["status"] == "FAIL" for row in report["pins"]):
         report["blockers"].append("pinout")
     if any(not c["whitelisted"] for c in changes):
@@ -275,4 +312,184 @@ def check(before: View, after: View, intent: Intent, limits: boundary.Boundary):
         return hold("write_unconfirmed")
     else:
         report["status"] = "PASS"
+    return report
+
+
+@dataclass(frozen=True)
+class InterfaceView(View):
+    """完整外部针观察，以层次、原生 ID、物理针号索引。
+
+    external 逐针记录角色、方向、电平、默认态、电源域及兼容性；signals 保留
+    独立的网级解释。空铜表只表示已明确无铜，不可用来替代缺失的读回。
+    """
+    external: dict[Endpoint, Signal]
+
+    def fingerprint(self):
+        return digest(["interface-view-v1", self.revision, self.mode, self.source,
+                       _logical(self.logical), _rows(self.poses), _rows(self.devices),
+                       _rows(self.signals), _rows(self.copper), _rows(self.external)])
+
+
+@dataclass(frozen=True)
+class LockSet:
+    """可信设计侧独立指定，baseline_hash 是完整父版 InterfaceView 的摘要。
+
+    intent 中器件、逐针和 Net 端点的 ID 一律使用 History.bindings 给出的
+    persistent_id，保留实例路径。页、网和铜沿用工程内稳定 ID，不依靠名称。
+    binding 类 Edit 明确允许原生 ID / 别名表的精确变换，不蕴含其他写许可。
+    """
+    parent: identity_history.Head
+    baseline_hash: str
+    intent: Intent
+
+    def scope_hash(self, after: InterfaceView, *, trusted_migrations=()):
+        """供独立审批方绑定所审范围；本方法不签发许可。"""
+        i = self.intent
+        edits = sorted((asdict(e) for e in i.allowed), key=canonical)
+        proofs = sorted((asdict(m) for m in trusted_migrations), key=canonical)
+        return digest(["interface-scope-v1", asdict(self.parent), self.baseline_hash,
+                       i.project_id, i.parent_revision, i.mode, i.source, i.interface_source,
+                       sorted(i.conditions), _rows(i.pinout), edits, after.fingerprint(), proofs])
+
+
+@dataclass(frozen=True)
+class WritePermit:
+    """独立核实的操作许可，source、decider 必须对应当前边界的 write 事实。
+
+    时间为同一时基的非负整数，左闭右开。撤销状态和 now 由可信调用方刷新；
+    不能从候选自报、缓存的比较结果或工艺许可构造。
+    """
+    parent: identity_history.Head
+    mode: str
+    operation: boundary.Operation
+    scope_hash: str
+    source: str
+    decider: str
+    granted_at: int
+    expires_at: int
+    revoked: bool
+
+
+def _rows(table):
+    return [(key, asdict(value)) for key, value in sorted(table.items())]
+
+
+def _logical(snapshot):
+    parts = sorted(snapshot.components, key=lambda p: (p.instance, p.native_id))
+    return asdict(replace(snapshot, components=tuple(
+        replace(part, aliases=tuple(sorted(part.aliases))) for part in parts)))
+
+
+def _persistent(view, history, head):
+    """全部原生清单先核对再投影，不可因按持久对象反查而丢掉多余的铜或器件。"""
+    ids = {(tuple(r["instance"]), r["native_id"]): r["persistent_id"]
+           for r in history.bindings(head)}
+    parts, bindings = [], {}
+    for p in view.logical.components:
+        uid = ids[p.instance, p.native_id]
+        bindings["binding", p.instance, uid] = Binding(p.native_id, tuple(sorted(p.aliases)))
+        parts.append(replace(p, native_id=uid, aliases=()))
+    external = {}
+    for point, signal in view.external.items():
+        _endpoint(point)
+        _signal(signal)
+        if point[:2] not in ids:
+            return None, None
+        external[point[0], ids[point[:2]], point[2]] = signal
+    return replace(view, logical=replace(view.logical, components=tuple(parts)),
+                   poses={(k[0], ids[k]): v for k, v in view.poses.items()},
+                   devices={(k[0], ids[k]): v for k, v in view.devices.items()},
+                   external=external), bindings
+
+
+def _permit_blocker(permit, locks, scope_hash, fact, now):
+    if permit is None:
+        return "missing_permit"
+    if type(permit) is not WritePermit or type(permit.revoked) is not bool:
+        raise ValueError("需提供明确许可和撤销状态")
+    _text(permit.mode, permit.scope_hash, permit.source, permit.decider)
+    if any(type(t) is not int or t < 0 for t in (permit.granted_at, permit.expires_at)):
+        raise ValueError("许可时刻须为非负整数")
+    if permit.revoked:
+        return "revoked_permit"
+    if not permit.granted_at <= now < permit.expires_at:
+        return "inactive_permit"
+    if (type(permit.parent) is not identity_history.Head or type(permit.parent.generation) is not int
+            or permit.parent != locks.parent or permit.mode != locks.intent.mode
+            or permit.operation is not boundary.Operation.WRITE or permit.scope_hash != scope_hash):
+        return "permit_scope"
+    if not fact or (permit.source, permit.decider) != (fact["source"], fact["decider"]):
+        return "permit_provenance"
+    return None
+
+
+def preflight(before: InterfaceView, after: InterfaceView, locks: LockSet, limits: boundary.Boundary,
+              *, history: identity_history.History, candidate: identity_history.Revision, now: int,
+              permit: WritePermit | None = None, trusted_migrations=(), require=()):
+    """只读历史锁预检。check 仍只处理原生身份不变的局部快照，不可替代本入口。
+
+    history 为独立核验的当前账本；candidate 必须带来源所报的父版、代次与快照。
+    只在内存试算相邻版，不发布新检查点。require 仅加严操作依赖，始终比较完整
+    输入。无变化可在没有写权时通过只读核对；任何 PASS 均不授权执行、写回或投板。
+    不验证原生提取、签名、时钟或实物。不完整、越界或未确定时不得据此放行。
+    """
+    if (type(history) is not identity_history.History or type(candidate) is not identity_history.Revision
+            or type(locks) is not LockSet or type(locks.parent) is not identity_history.Head
+            or type(locks.intent) is not Intent or type(limits) is not boundary.Boundary
+            or type(before) is not InterfaceView or type(after) is not InterfaceView):
+        raise ValueError("需要明确的历史、候选版、持久锁和逐针观察")
+    if type(now) is not int or now < 0:
+        raise ValueError("检查时刻须为非负整数")
+    head, intent = locks.parent, locks.intent
+    report = dict(status="UNKNOWN", project_id=intent.project_id, parent=asdict(head),
+                  revision=after.revision, mode=intent.mode, write_authorized=False,
+                  authorizes_execution=False, physical_verification="UNKNOWN", blockers=[],
+                  electrical_change=None, pins=[], changes=[], checked_at=now, permit_status="NOT_CHECKED")
+
+    def hold(reason, status="UNKNOWN"):
+        report.update(status=status, blockers=[reason])
+        return report
+
+    if len({intent.project_id, head.project_id, history.head.project_id, limits.project_id,
+            before.logical.project_id, after.logical.project_id, candidate.snapshot.project_id}) != 1:
+        return hold("project_mismatch")
+    if (head != history.head or type(head.generation) is not int
+            or not head.version == intent.parent_revision == limits.revision == before.revision):
+        return hold("parent_revision", "STALE")
+    if not before.mode == after.mode == intent.mode:
+        return hold("mode")
+    # 账本 v1 的公开导出中核对完整父版；仅比较版名或活跃 ID 会放过同版换针。
+    ledger = json.loads(history.dumps())
+    if (ledger["format"] != 1 or canonical(ledger["records"][-1]["observation"]["snapshot"])
+            != canonical(_logical(before.logical)) or before.fingerprint() != locks.baseline_hash):
+        return hold("baseline_mismatch", "STALE")
+    if candidate.version != after.revision or _logical(candidate.snapshot) != _logical(after.logical):
+        return hold("candidate_mismatch")
+    preview, diff = history.advance(candidate, trusted_migrations=trusted_migrations)
+    report["identity"] = diff
+    report["identity_preview_only"] = True
+    if not diff["recorded"]:
+        return hold("identity")
+    if _index(before) is None or _index(after) is None:
+        return hold("incomplete_snapshot")
+    left, old = _persistent(before, history, head)
+    right, new = _persistent(after, preview, preview.head)
+    if left is None or right is None:
+        return hold("external_coverage")
+    action = boundary.CheckPermission(boundary.ActionScope(head.project_id, head.version, intent.mode),
+                                      boundary.Operation.WRITE)
+    operation = boundary.preflight(limits, action, require=require)
+    local = _check(left, right, intent, limits, bindings=(old, new), operation=operation)
+    # 逐针索引已是持久身份，不把它作为原生 ID 输出。保留原始迁移依据。
+    for row in local["pins"]:
+        row["persistent_id"] = row.pop("native_id")
+    local.pop("identity")
+    report.update(local, dependencies=operation["dependencies"],
+                  scope_hash=locks.scope_hash(after, trusted_migrations=trusted_migrations))
+    if report["changes"]:
+        reason = _permit_blocker(permit, locks, report["scope_hash"], report["write_fact"], now)
+        report["permit_status"] = "FAIL" if reason else "CURRENT"
+        if reason:
+            report["blockers"].append(reason)
+            report["status"] = "FAIL"
     return report
