@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from . import board, build_binding, clearance, emit, grid, mechanical, nets, project, routing
+from . import board, build_binding, build_routing, clearance, emit, grid, mechanical, nets, project, routing
 from .probe import read, run
 
 
@@ -48,14 +48,20 @@ def verify_board(path, design, widths):
 
 
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
-             *, emit_plan, constraints=None):
+             *, emit_plan, constraints=None, two_sided_smd=False):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
     geometry = json.loads(run([*build, str(tmp/"shape.json"), "--geometry"]))
-    design["sch"] = wire(design, geometry)
-    tracks, vias, expanded = grid.route(design["board"], geometry, widths, list(widths), rules, **route_options)
-    physical = clearance.verify(design["board"], geometry, tracks, vias, rules)
+    design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd else geometry)
+    build_binding.check_inputs(design, constraints)
+    capability = {}
+    if two_sided_smd:
+        routed_pads = build_routing.check_geometry(design, geometry, route_options.get("escape"))
+        capability["two_sided_smd"] = True
+    tracks, vias, expanded = grid.route(design["board"], geometry, widths, list(widths), rules,
+                                        **capability, **route_options)
+    physical = clearance.verify(design["board"], geometry, tracks, vias, rules, **capability)
     design["pcb"].update(tracks=tracks, vias=vias)
     build_binding.check_inputs(design, constraints)
     save(tmp/"design.json", design)
@@ -86,16 +92,29 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     saved = verify_board(files[-1], design, widths)
     if validate_files:
         saved.update(validate_files(files, circuit, geometry))
-    return {"geometry": physical, "rules_mil": asdict(rules), "expanded": expanded,
+    report = {"geometry": physical, "rules_mil": asdict(rules), "expanded": expanded,
             "elements": elements, "documents": summaries, "saved": saved,
             "before_pour": review["drc"]["findings"] + review["lint"]["findings"],
             "erc_warnings": review["erc"]["warnings"], "validation_warnings": review["validate"]["warnings"]}
+    if two_sided_smd:
+        report["_routed_pads"] = routed_pads
+    return report
 
 
 def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
-          footprint_review=None, **route_options):
-    """装配意向及独立封装映射见 build_binding；旧生成入口无装配资格。"""
+          footprint_review=None, two_sided_smd=False, pose_reader=None, **route_options):
+    """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
+
+    双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
+    dx/dy 是 native_top 同面局部 mil。需与实际保存 PCB 内嵌封装及 PAD_NET 齐套一致。
+
+    pose_reader(root, *, fingerprint, observations) 可补充读回，不能代替独立保存核验。
+    旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
+    """
+    if type(two_sided_smd) is not bool or (pose_reader is not None and (
+            not two_sided_smd or not callable(pose_reader))):
+        raise ValueError("双面能力和可选位姿读回必须显式且受支持")
     target, path, output = args.out/"project", args.out/"nets.json", args.out/"design.json"
     for entry in (target, path, output):
         if entry.exists() or entry.is_symlink():
@@ -103,12 +122,14 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     design, circuit, intent = deepcopy(design), deepcopy(circuit), deepcopy(assembly_intent)
     indexed = emit_plan.index(circuit)
     expected = {ref: item.uid for ref, item in indexed.items()}
-    constraints, footprint_plan = build_binding.prepare(
-        design, circuit, indexed, intent, deepcopy(footprint_map), footprint_review)
+    locks = deepcopy(emit_plan.locked_mm)
+    constraints, footprint_plan, declared_sides = build_binding.prepare(
+        design, circuit, indexed, intent, deepcopy(footprint_map), footprint_review,
+        two_sided_smd=two_sided_smd, locks=locks)
     with tempfile.TemporaryDirectory(dir=args.out) as work:
         tmp = Path(work)
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
-                          emit_plan=emit_plan, constraints=constraints)
+                          emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd)
         # 从实际生成输入读回，后续不与回调共享可变对象。
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
         if project.canonical(generated) != project.canonical(design):
@@ -131,9 +152,10 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
                 raise ValueError(f"{name} 原生网表稳定身份与生成清单不一致")
         if intent is not None:
             build_binding.verify_export(value, evidence, native, indexed, (sch, pcb), source,
-                                        design["parts"], footprint_plan)
+                                        design["parts"], footprint_plan, two_sided_smd=two_sided_smd)
         report["netlist"] = verify_parts(sch, pcb, circuit["parts"])
-        report["poses"] = mechanical.readback(value["poses"], design["pcb"]["place"], emit_plan.locked_mm)
+        if not two_sided_smd:
+            report["poses"] = mechanical.readback(value["poses"], design["pcb"]["place"], locks)
         report["fingerprint"] = native["fingerprint"]
         report["editor"] = native["editor"]
         # Windows 客户端可能暂持目录句柄。只复制已验证的原生文件，再核对目标指纹。
@@ -142,6 +164,14 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         if project.digest(project.snapshot(target)) != report["fingerprint"]:
             raise ValueError("交付副本指纹与客户端读回不一致")
     # 先退出生成工作区；即使其清理失败，也未发布装配合同。
+    if two_sided_smd:
+        report["poses"] = build_binding.verify_poses(
+            target, fingerprint=source, observations=raw, pcb=pcb,
+            expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=pose_reader)
+        report["saved_pads"] = build_routing.verify_saved(
+            target, source, design, report.pop("_routed_pads"), (sch, pcb), footprint_plan)
+        delivered, = (p for p in project.native_files(target) if p.suffix.lower() == ".epcb2")
+        verify_board(delivered, design, widths)
     if intent is not None:
         build_binding.verify_delivery(target, indexed, footprint_plan)
         report["footprint_binding"] = dict(footprint_plan.provenance, parts=len(expected),

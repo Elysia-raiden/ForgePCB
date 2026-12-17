@@ -1,0 +1,605 @@
+"""实跑双面构建联结；仅模拟生成/客户端边缘，不调用真实 EDA、CAM 或设备。"""
+from argparse import Namespace
+from copy import deepcopy
+from dataclasses import replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from forgepcb import __main__ as cli
+from forgepcb import assembly_plan, builder, clearance, emit, fabrication, grid, native_poses, nets, project
+
+
+FRAME = dict(frame="native_top", length_unit="mil", angle_unit="deg")
+BOARD = dict(width=600, height=450, layers=2)
+WIDTHS = {"A": 10, "B": 10, "M": 10}
+RULES = grid.Rules()
+REF = {"uid-01": "K3", "uid-1": "X9", "uid-b": "Z2", "uid-d": "TP0"}
+UIDS = tuple(REF)
+PINS = ({"01": "M"}, {"1": "M", "007": "B"}, {"01": "B", "1": "A", "2": "M"}, {"1": "A", "02": "B"})
+PACKAGES = ("SMT-top", "Wire", "SMT-bottom", "No-mount")
+# Independently declared design file, not computed from a native export.
+PLACES = ([80, 320, 0], [440, 320, 0], [200, 60, 270], [360, 160, 90])
+DESIGN_PADS = ([["01", 0, 0, 30, 30]], [["1", 0, 0, 30, 30], ["007", 50, 0, 30, 30]],
+               [["01", 0, 0, 30, 30], ["1", -100, -140, 30, 30], ["2", -200, -120, 30, 30]],
+               [["1", 0, 0, 30, 30], ["02", -100, 20, 22, 30]])
+# Shape query fixture is actual board coordinates (not center/rotation calculations from design).
+PAD_ROWS = ((("01", "M", 80, 320, 1),), (("1", "M", 440, 320, 1), ("007", "B", 490, 320, 1)),
+            (("01", "B", 200, 60, 2), ("1", "A", 60, 160, 2), ("2", "M", 80, 260, 2)),
+            (("1", "A", 360, 160, 2), ("02", "B", 340, 60, 2)))
+# Saved native file and original export are separate producer fixtures.
+SAVED = ((80, 320, 0, 1), (440, 320, 0, 1), (200, 60, -90, 2), (360, 160, 90, 2))
+SAVED_PADS = (
+    {"e6": ("01", "M", 0, 0, 30, 30)},
+    {"e6": ("1", "M", 0, 0, 30, 30), "e8": ("007", "B", 50, 0, 30, 30)},
+    {"e6": ("01", "B", 0, 0, 30, 30), "e8": ("1", "A", -100, -140, 30, 30),
+     "e9": ("2", "M", -200, -120, 30, 30)},
+    {"e6": ("1", "A", 0, 0, 30, 30), "e8": ("02", "B", -100, 20, 22, 30)},
+)
+OWNED = (
+    dict(x=80.0002, y=320, angle=0, layer=1, locked=False),
+    dict(x=440, y=320, angle=0, layer=1, locked=False),
+    dict(x=200, y=60, angle=270, layer=2, locked=True, object_id="uid-b"),
+    dict(x=360, y=160, angle=90, layer=2, locked=False),
+)
+ESCAPE = grid.EscapePlan(("edge",), "uid-b", (
+    grid.EscapeEndpoint("01", "B", 2, (200, 60), (0, 1), 10, (200, 160)),
+    grid.EscapeEndpoint("1", "A", 2, (60, 160), (0, 1), 4, (60, 200)),
+    grid.EscapeEndpoint("2", "M", 2, (80, 260), (0, -1), 3, (80, 230)),
+))
+CLEAN = dict(errors=0, warnings=[], findings=[])
+
+
+def record(kind, key, body, ticket):
+    if type(key) is list:
+        key = json.dumps(key)
+    return f'{emit.encode(dict(type=kind, id=key, ticket=ticket))}||{emit.encode(body)}|\n'
+
+
+def text_doc(domain, identifier, rows):
+    return "".join(record(kind, key, body, i) for i, (kind, key, body) in enumerate([
+        ("DOCHEAD", identifier, dict(docType=domain, uuid=identifier, client="synthetic")), *rows
+    ], 1))
+
+
+class BuildJoinTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def set_case(self, *, rename=False):
+        self.out = self.root/str(len(list(self.root.iterdir())))
+        self.out.mkdir()
+        self.final = self.out/"design.json"
+        self.ref = REF if not rename else dict(zip(UIDS, ("Z2", "TP0", "K3", "X9"), strict=True))
+        self.design = dict(name="join", board=dict(BOARD), pcb=dict(place={
+            self.ref[uid]: list(PLACES[i]) for i, uid in enumerate(UIDS)}), parts=[
+                dict(id=self.ref[uid], object_id=uid, value="equal", pins=dict(PINS[i]),
+                     footprint=dict(name=PACKAGES[i], pads=deepcopy(DESIGN_PADS[i]))) for i, uid in enumerate(UIDS)])
+        if rename:
+            self.design["parts"].reverse()
+        self.circuit = dict(parts={p["id"]: dict(pins=dict(p["pins"]), value=p["value"])
+                                   for p in self.design["parts"]})
+        self.intent = dict(variant="sparse", coordinates=dict(FRAME), items=[
+            dict(object_id=uid, layer="T" if i < 2 else "B",
+                 state="DNP" if i == 3 else "FIT", installation=("machine", "hand", "machine", None)[i])
+            for i, uid in enumerate(UIDS)])
+        if rename:
+            self.intent["items"].reverse()
+        pages = (emit.Page("left", tuple(self.binding(i) for i in (0, 3))),
+                 emit.Page("edge", tuple(self.binding(i) for i in (2, 1))))
+        self.plan = emit.Plan(pages[::-1] if rename else pages, {self.ref["uid-b"]: [5.08, 1.524, 270]},
+                              None, None)
+        self.geodata = self.geometry()
+        self.saved_change = {}
+        self.saved_pads = deepcopy(SAVED_PADS)
+        self.pad_net = lambda owner, pin, local, net: [("PAD_NET", ["PAD_NET", owner, pin, local], dict(padNet=net))]
+        self.pad_change = {}
+        self.footprint_rows = {}
+        self.pcb_rows = []
+        self.via_fields = {}
+        self.export_change = {}
+        self.side_changes = {}
+        self.footprint_change = {}
+        self.exported = {}
+
+    def binding(self, i):
+        uid = UIDS[i]
+        return emit.Binding(self.ref[uid], uid, "$"+uid)
+
+    def geometry(self):
+        # Deliberately not in design/emit/netlist order and without display refs.
+        order = (3, 1, 0, 2)
+        return dict(units=dict(pcb="mil"), footprints=[
+            dict(native_id=UIDS[i], instance=["edge" if i in (1, 2) else "left"], pads=[
+                dict(num=pin, net=net, boardAt=[x, y], layer=layer, hole=None,
+                     width=30, height=(22 if (i, pin) == (3, "02") else 30))
+                for pin, net, x, y, layer in PAD_ROWS[i][::-1]]) for i in order])
+
+    def make_doc(self, path, order, *, tracks=(), vias=()):
+        is_board = path.suffix == ".epcb2"
+        items, devices = [], []
+        if is_board:
+            items += [("CANVAS", "CANVAS", dict(originX=800, originY=900, unit="mm"))]
+            for k, role in ((2, "BOTTOM"), (1, "TOP")):
+                items.extend([("LAYER", ["LAYER", k], dict(layerId=k, layerType=role, use=True)),
+                              ("LAYER_PHYS", ["LAYER_PHYS", k], dict(zIndex=k))])
+            items.append(("LAYER", ["LAYER", 11], dict(layerId=11, layerType="BOARD_OUTLINE", use=True)))
+            items.append(("POLY", "frame", dict(layerId=11, polyType="BOARD_OUTLINE",
+                                               path=["R", 0, BOARD["height"], BOARD["width"], BOARD["height"], 0, 0])))
+            for i, t in enumerate(tracks):
+                (x, y), (u, v) = t["points"]
+                items.append(("LINE", f"track:{i}", dict(
+                    netName=t["net"], layerId=t["layer"], width=t["width"], startX=x, startY=y, endX=u, endY=v)))
+            for i, v in enumerate(vias):
+                x, y = v["at"]
+                items.append(("VIA", f"via:{i}", dict(
+                    netName=v["net"], centerX=x, centerY=y, viaDiameter=v["diameter"],
+                    holeDiameter=v["drill"], viaType="NORMAL") | self.via_fields))
+            items.extend(self.pcb_rows)
+        for i in order:
+            uid, device, loc = UIDS[i], "device:"+UIDS[i], "local:"+UIDS[i]
+            pkg = self.footprint_change.get(uid, PACKAGES[i])
+            x, y, angle, layer = SAVED[i]
+            component = dict(attrs={}, x=x, y=y, angle=angle, layerId=layer, locked=False)
+            if is_board:
+                component.update(self.saved_change.get(uid, {}))
+            items.append(("COMPONENT", loc, component))
+            attrs = {"Designator": self.ref[uid], "Device": device, "Footprint": pkg, "Name": "raw"}
+            if not is_board:
+                attrs.update({"Unique ID": "raw-id", "Channel ID": "raw-channel"})
+            items.extend(("ATTR", loc+":"+key, dict(parentId=loc, key=key, value=value))
+                         for key, value in attrs.items())
+            devices.append(text_doc("DEVICE", device, [("META", "m:"+uid,
+                           dict(attributes=dict(Symbol="simple", Footprint=pkg)))]))
+            if is_board:
+                lib = [("CANVAS", "CANVAS", dict(originX=0, originY=0, unit="mil"))]
+                for local, (pin, net, dx, dy, w, h) in self.saved_pads[i].items():
+                    pad = dict(num=pin, centerX=dx, centerY=dy, layerId=layer, padAngle=0, hole=None,
+                               specialPad=[], defaultPad=dict(padType="RECT", width=w, height=h, radius=0))
+                    edit = self.pad_change.get((uid, local), {})
+                    pad.update(edit)
+                    lib.append(("PAD", local, pad))
+                    items.extend(self.pad_net(loc, pin, local, net))
+                lib.extend(self.footprint_rows.get(uid, ()))
+                devices.append(text_doc("FOOTPRINT", pkg, lib))
+        name, domain = ("p-b", "PCB") if is_board else (path.stem, "SCH_PAGE")
+        path.write_bytes((text_doc(domain, name, items) + "".join(devices)).encode())
+
+    def generator(self, cmd):
+        self.assertFalse(self.final.exists())
+        if "--geometry" in cmd:
+            path = Path(cmd[cmd.index("--design")+1])
+            data = json.loads(path.read_bytes())
+            if "sides" in data["pcb"]:
+                self.assertEqual(data["pcb"]["sides"], {
+                    self.ref[uid]: dict(object_id=uid, layer=(1 if i < 2 else 2)) for i, uid in enumerate(UIDS)})
+            self.assertNotIn("assembly", data)
+            return emit.encode(self.geodata)
+        if "--report" in cmd:
+            report = Path(cmd[cmd.index("--report")+1])
+            stage = report.parent/"raw"
+            stage.mkdir()
+            design = json.loads(Path(cmd[cmd.index("--design")+1]).read_bytes())
+            self.assertNotIn("revision", design)
+            self.make_doc(stage/"s-z.esch2", (3, 0))
+            self.make_doc(stage/"s-a.esch2", (1, 2))
+            self.make_doc(stage/"b.epcb2", (1, 3, 0, 2), tracks=design["pcb"]["tracks"], vias=design["pcb"]["vias"])
+            builder.save(stage/"synthetic.eprj3", dict(name="join", format="folder",
+                         profile=dict(pcbs={"p-b": {}}, sheets={"s-z": {}, "s-a": {}})))
+            builder.save(report, dict(audit=dict(ok=True), netcheck=dict(match=True),
+                                      drc=CLEAN, lint=CLEAN, erc=CLEAN, validate=CLEAN, pcb=dict(rats=0)))
+        return emit.encode(dict(ok=True, value=dict(fills=1), summary=dict(error=0, warning=0)))
+
+    def client(self, cmd):
+        if cmd[-1] == "doctor":
+            return emit.encode(dict(ok=True, value=dict(ok=True, version="synthetic")))
+
+        def side(name, order):
+            rows = {}
+            for i in order:
+                uid = UIDS[i]
+                rows[uid] = dict(props={"Designator": self.ref[uid], "Unique ID": uid, "Channel ID": "$"+uid,
+                                       "Value": "equal", "Footprint": self.footprint_change.get(uid, PACKAGES[i])},
+                                 pinInfoMap={pin: dict(number=pin, net=net) for pin, net in PINS[i].items()})
+            self.side_changes.get(name, lambda _: None)(rows)
+            return dict(projectId="join", version="2.0.0", components=rows)
+
+        poses = [dict(OWNED[i], ref=self.ref[UIDS[i]]) | self.export_change.get(UIDS[i], {})
+                 for i in (3, 2, 0, 1)]
+        clean = {"pass": True, "issues": []}
+        value = dict(sch=side("sch", (1, 2, 3, 0)), pcb=side("pcb", (0, 3, 1, 2)), poses=poses,
+                     groundFills=1, drc=dict(schematic=clean, layout=clean, ratlines=dict(items=[], hasMore=False)))
+        return emit.encode(dict(ok=True, value=value))
+
+    def export(self, args):
+        self.exported["fingerprint"] = project.digest(project.snapshot(args.project))
+        report = cli.export(args)
+        self.exported["observations"] = args.out.read_bytes()
+        return report
+
+    def run_join(self, *, escape=(ESCAPE,), via_cost=280000, two_sided_smd=True, with_intent=True,
+                 pose_reader=None, export=None, wire=lambda d, g: {}):
+        args = Namespace(out=self.out, scripts=self.root, format_dir=self.root, node="unused")
+        decl = self.intent if with_intent else None
+        before = deepcopy((self.design, self.circuit, self.intent, self.geodata))
+        with patch.object(builder, "run", self.generator), patch.object(cli, "run", self.client):
+            try:
+                return builder.build(args, export or self.export, self.circuit, self.design, WIDTHS, RULES,
+                                     wire, lambda a,b,_: nets.check(a,b), emit_plan=self.plan,
+                                     assembly_intent=decl, escape=escape, via_cost=via_cost,
+                                     two_sided_smd=two_sided_smd, pose_reader=pose_reader)
+            finally:
+                self.assertEqual(before, (self.design, self.circuit, self.intent, self.geodata))
+
+    def result(self):
+        return json.loads(self.final.read_bytes())
+
+    def tables(self):
+        bom = ["Designator\tValue\tFootprint\tQuantity\tUnique ID"]
+        cpl = ["Designator\tValue\tFootprint\tMid X\tMid Y\tLayer\tRotation\tPins\tUnique ID"]
+        for i in (2, 0, 3, 1):
+            uid = UIDS[i]
+            row = f"{self.ref[uid]}\tequal\t{PACKAGES[i]}"
+            x, y, a, layer = SAVED[i]
+            side = "T" if layer == 1 else "B"
+            bom.append(f"{row}\t1\t{uid}")
+            cpl.append(f"{row}\t{x}mil\t{y}mil\t{side}\t{a}\t{len(PINS[i])}\t{uid}")
+        result = {name: "\n".join(rows).encode("utf16") for name, rows in (("bom.tsv", bom), ("positions.tsv", cpl))}
+        for name, data in result.items():
+            (self.out/name).write_bytes(data)
+        return result
+
+    def test_mixed_face_two_pages_consumed_by_existing_assembly(self):
+        baseline = None
+        for rename in (False, True):
+            self.set_case(rename=rename)
+
+            def reader(root, *, fingerprint, observations):
+                self.assertEqual(root, self.out/"project")
+                self.assertEqual(fingerprint, self.exported["fingerprint"])
+                self.assertEqual(observations, self.exported["observations"])
+                return native_poses.read_poses(root, fingerprint=fingerprint, observations=observations)[::-1]
+
+            report = self.run_join(pose_reader=reader if rename else None)
+            result = self.result()
+            routed = (result["pcb"]["tracks"], result["pcb"]["vias"])
+            if baseline is None:
+                baseline = routed
+            else:
+                self.assertEqual(routed, baseline)
+            fingerprint = project.digest(project.snapshot(self.out/"project"))
+            self.assertEqual(report["poses"], dict(status="PASS", parts=4, locked=1))
+            self.assertEqual(report["saved_pads"], 8)
+            self.assertEqual(len(report["documents"]), 3)
+            self.assertEqual(fingerprint, self.exported["fingerprint"])
+            self.assertEqual(report["fingerprint"], fingerprint)
+            self.assertEqual(result["revision"], fingerprint)
+            self.assertEqual(result["assembly"]["revision"], fingerprint)
+            raw = (self.out/"nets.json").read_bytes()
+            self.assertEqual(raw, self.exported["observations"])
+            sch, pcb, _ = nets.decode(raw)
+            for observed in (sch, pcb):
+                plan = assembly_plan.resolve(result, native={part.ref: uid for uid, part in observed.items()},
+                                             fingerprint=fingerprint)
+                self.assertEqual({item["object_id"] for item in plan["items"] if item["included"]},
+                                 {"uid-01", "uid-b"})
+                bottom = next(item for item in plan["items"] if item["object_id"] == "uid-b")
+                self.assertEqual(bottom["pose"], dict(layer="B", x_nm=5080000, y_nm=1524000, rotation_mdeg=270000))
+            originals = self.tables()
+            selected = fabrication.assembly(self.out, result)
+            for data in selected.values():
+                self.assertEqual({line.split("\t")[-1] for line in data.decode("utf16").splitlines()[1:]},
+                                 {"uid-01", "uid-b"})
+            self.assertEqual(originals, {name: (self.out/name).read_bytes() for name in originals})
+
+    def test_real_search_obeys_corridors_and_through_via_is_necessary(self):
+        self.set_case()
+        self.run_join(escape=None)
+        baseline = self.result()["pcb"]["tracks"]
+        for reserve in (False, True):
+            self.set_case()
+            plan = replace(ESCAPE, endpoints=(replace(ESCAPE.endpoints[0], reserve_via=reserve), *ESCAPE.endpoints[1:]))
+            report = self.run_join(escape=(plan,))
+            pcb = self.result()["pcb"]
+            self.assertEqual(report["geometry"]["status"], "PASS")
+            self.assertNotEqual([t for t in pcb["tracks"] if t["net"] == "A"], [t for t in baseline if t["net"] == "A"])
+            self.assertEqual(len(pcb["vias"]), 2)
+            self.assertEqual({v["net"] for v in pcb["vias"]}, {"B", "M"})
+            self.assertTrue(all(v["at"] != [200, 160] for v in pcb["vias"]))
+            with self.assertRaisesRegex(ValueError, "断路"):
+                clearance.verify(BOARD, self.geodata, pcb["tracks"], [], RULES, two_sided_smd=True)
+        self.set_case()
+        with self.assertRaisesRegex(ValueError, "(B|M).*搜索失败"):
+            self.run_join(via_cost=None)
+        self.assertFalse(self.final.exists())
+
+    def test_real_builder_distinguishes_corridor_from_requested_hole(self):
+        for reserve in (False, True):
+            self.set_case()
+            # A copper reservation on B is allowed over an unrelated top pad.
+            # Only a requested through hole must keep clearance on both faces.
+            top = next(part for part in self.geodata["footprints"] if part["native_id"] == "uid-01")
+            top["pads"][0]["boardAt"] = [200, 160]
+            self.saved_pads[0]["e6"] = ("01", "M", 120, -160, 30, 30)
+            self.design["parts"][0]["footprint"]["pads"][0] = ["01", 120, -160, 30, 30]
+            plan = replace(ESCAPE, endpoints=(replace(ESCAPE.endpoints[0], reserve_via=reserve),
+                                              *ESCAPE.endpoints[1:]))
+            if reserve:
+                with self.assertRaisesRegex(ValueError, "受阻或净距不足"):
+                    self.run_join(escape=(plan,))
+                self.assertFalse(self.final.exists())
+            else:
+                self.assertEqual(self.run_join(escape=(plan,))["geometry"]["status"], "PASS")
+
+    def test_no_inferred_perm_for_bottom_or_unproven_geometry(self):
+        for options in (dict(with_intent=False), dict(two_sided_smd=False), dict(two_sided_smd=True, escape={"K3": 2}),
+                        dict(two_sided_smd=1), dict(two_sided_smd=False, with_intent=False)):
+            self.set_case()
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.run_join(**options)
+            self.assertFalse(self.final.exists())
+        for change in (dict(layer=1), dict(layer=True), dict(num="01"), dict(net="B"), dict(num=1)):
+            self.set_case()
+            self.geodata["footprints"][0]["pads"][-1].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "焊盘|物理脚号"):
+                self.run_join()
+            self.assertFalse(self.final.exists())
+        for change in (dict(native_id="uid-1"), dict(native_id="TP0"), dict(mirror=True), dict(ref="X9")):
+            self.set_case()
+            self.geodata["footprints"][0].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "稳定身份|镜像|焊盘"):
+                self.run_join()
+            self.assertFalse(self.final.exists())
+
+    def test_wrong_saved_and_export_rows_cannot_supply_consumable_contract(self):
+        for saved, exported in (
+            ({"layerId": 1}, {"layer": 1}), ({"x": 400}, {"x": 400}),
+            ({"angle": 90}, {"angle": 90}), ({"mirror": True}, {}),
+            ({}, {"object_id": "uid-1"}), ({}, {"locked": False}), ({}, {"layer": 1}),
+        ):
+            self.set_case()
+            self.saved_change["uid-b"], self.export_change["uid-b"] = saved, exported
+            with self.subTest(saved=saved, exported=exported), self.assertRaises(ValueError):
+                self.run_join()
+            self.assertFalse(self.final.exists())
+
+    def test_export_needs_direct_design_reconciliation_not_accumulated_tolerance(self):
+        self.set_case()
+        # Both differences saved ⇄ design and export ⇄ saved are <= .001;
+        # the original export is nevertheless outside design tolerance.
+        self.saved_change["uid-01"] = dict(x=80.0007)
+        self.export_change["uid-01"] = dict(x=80.0013)
+        with self.assertRaisesRegex(ValueError, "位姿不符"):
+            self.run_join()
+        self.assertFalse(self.final.exists())
+
+    def test_wrong_pins_nets_uid_footprints_in_export_or_actual_copy(self):
+        def mutate(mode, rows):
+            part = rows["uid-b"]
+            if mode == "pin":
+                part["pinInfoMap"]["001"] = part["pinInfoMap"].pop("01") | dict(number="001")
+            elif mode == "net":
+                part["pinInfoMap"]["01"]["net"] = "C"
+            elif mode == "uid":
+                part["props"]["Unique ID"] = "uid-replacement"
+            else:
+                part["props"]["Footprint"] = "other"
+
+        for mode in ("pin", "net", "uid", "footprint"):
+            self.set_case()
+            self.side_changes = dict.fromkeys(("sch", "pcb"), lambda rows: mutate(mode, rows))
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.run_join()
+            self.assertFalse(self.final.exists())
+        self.set_case()
+        self.footprint_change["uid-b"] = "old-other"
+        self.side_changes = dict.fromkeys(("sch", "pcb"), lambda rows: rows["uid-b"]["props"].update(
+            Footprint="SMT-bottom"))
+        with self.assertRaisesRegex(ValueError, "交付原生封装"):
+            self.run_join()
+        self.assertFalse(self.final.exists())
+
+    def test_optional_reader_cannot_substitute_saved_or_original_observations(self):
+        self.set_case()
+        self.saved_change["uid-b"] = dict(layerId=1)
+        self.export_change["uid-b"] = dict(layer=1)
+        with self.assertRaises(ValueError):
+            self.run_join(pose_reader=lambda *a, **kw: [])
+        self.assertFalse(self.final.exists())
+
+    def test_stale_export_resealed_to_new_saved_bytes_still_fails(self):
+        self.set_case()
+        self.run_join()
+        previous = json.loads(self.exported["observations"])
+        old = self.exported["fingerprint"]
+        self.set_case()
+        self.saved_change["uid-b"] = dict(x=210)
+
+        def reseal(args):
+            current = project.digest(project.snapshot(args.project))
+            self.assertNotEqual(current, old)
+            previous["forgepcb"] = nets.seal(previous, current, "synthetic")
+            args.out.write_bytes(emit.encode(previous).encode())
+            return dict(previous["forgepcb"], status="PASS", native={}, ground_fills=1)
+
+        with self.assertRaisesRegex(ValueError, "位姿"):
+            self.run_join(export=reseal)
+        self.assertFalse(self.final.exists())
+
+    def test_fresh_seal_does_not_attest_wrong_saved_pad_net(self):
+        self.set_case()
+        self.run_join(escape=None)
+        original_export = json.loads(self.exported["observations"])["value"]
+        original_fp = self.exported["fingerprint"]
+        for mode in ("renamed-pin", "net", "owner", "deleted", "other-local", "duplicate", "unknown-type"):
+            self.set_case()
+            default = self.pad_net
+
+            def alter(owner, pin, local, net):
+                primary = default(owner, pin, local, net)
+                if (owner, pin) != ("local:uid-b", "01"):
+                    return primary
+                if mode == "renamed-pin":
+                    return default(owner, "001", local, net)
+                if mode == "net":
+                    return default(owner, pin, local, "M")
+                if mode == "owner":
+                    return default("local:uid-d", pin, local, net)
+                if mode == "deleted":
+                    return []
+                if mode == "other-local":
+                    return default(owner, pin, "e8", net)
+                if mode == "duplicate":
+                    return primary + default(owner, pin, "unknown-local", net)
+                # A newer row with the same PAD_NET key but different type removes the old fact.
+                _, key, body = primary[0]
+                return primary + [("META", key, body)]
+
+            self.pad_net = alter
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "PAD_NET"):
+                self.run_join(escape=None)
+            self.assertFalse(self.final.exists())
+            observed = json.loads(self.exported["observations"])
+            self.assertEqual(observed["value"], original_export)
+            self.assertNotEqual(observed["forgepcb"]["fingerprint"], original_fp)
+            self.assertEqual(observed["forgepcb"]["fingerprint"], project.digest(project.snapshot(self.out/"project")))
+            nets.decode(self.exported["observations"])
+
+    def test_fresh_seal_does_not_make_query_pad_geometry_authoritative(self):
+        for mode in ("translate-query", "swap-query", "size-query", "native-layer", "native-shape",
+                     "native-origin-shift", "native-size"):
+            self.set_case()
+            btm = next(part for part in self.geodata["footprints"] if part["native_id"] == "uid-b")
+            if mode == "translate-query":
+                for pad in btm["pads"]:
+                    pad["boardAt"][1] += 120
+            elif mode == "swap-query":
+                a, b, _ = btm["pads"]
+                a["boardAt"], b["boardAt"] = b["boardAt"], a["boardAt"]
+            elif mode == "size-query":
+                btm["pads"][0]["width"] += 1
+            else:
+                self.pad_change["uid-b", "e6"] = {
+                    "native-layer": dict(layerId=1),
+                    "native-shape": dict(defaultPad=dict(padType="RECT", width=30, height=30, radius=2)),
+                    "native-origin-shift": dict(centerY=120),
+                    "native-size": dict(defaultPad=dict(padType="RECT", width=31, height=30, radius=0)),
+                }[mode]
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "保存的焊盘|封装|焊盘"):
+                self.run_join(escape=None)
+            self.assertFalse(self.final.exists())
+            self.assertTrue(self.exported["observations"])
+
+    def test_coordinated_pin_omission_cannot_hide_existing_physical_pad(self):
+        for remove_native_map, remove_declared_pad in ((False, False), (True, False), (True, True)):
+            self.set_case()
+            uid, pin = "uid-b", "01"
+            ref = self.ref[uid]
+            designed = next(part for part in self.design["parts"] if part["id"] == ref)
+            designed["pins"].pop(pin)
+            if remove_declared_pad:
+                designed["footprint"]["pads"] = [r for r in designed["footprint"]["pads"] if r[0] != pin]
+            self.circuit["parts"][ref]["pins"].pop(pin)
+            btm = next(part for part in self.geodata["footprints"] if part["native_id"] == uid)
+            btm["pads"] = [r for r in btm["pads"] if r["num"] != pin]
+            self.side_changes = dict.fromkeys(("sch", "pcb"), lambda rows: rows[uid]["pinInfoMap"].pop(pin))
+            if remove_native_map:
+                default = self.pad_net
+                self.pad_net = lambda owner, p, local, net: (
+                    [] if (owner, p) == ("local:"+uid, pin) else default(owner, p, local, net))
+            with (self.subTest(remove_native_map=remove_native_map, remove_declared_pad=remove_declared_pad),
+                  self.assertRaisesRegex(ValueError, "焊盘与引脚未齐套|保存的封装物理焊盘")):
+                self.run_join(escape=None)
+            self.assertFalse(self.final.exists())
+            self.assertTrue(self.exported["observations"])
+
+    def test_fresh_seal_cannot_hide_native_footprint_short_or_unknown_record(self):
+        self.set_case()
+        self.run_join(escape=None)
+        baseline = json.loads(self.exported["observations"])["value"]
+        fp = self.exported["fingerprint"]
+        # Serialized pad centers in the bottom footprint: 01/B at (0, 0),
+        # 1/A at (-100, -140). Empty netName does not make this layer-2 line nonconductive.
+        bridge = dict(layerId=2, netName="", width=12, startX=0, startY=0, endX=-100, endY=-140)
+        for kind, row in (("LINE", bridge), ("FILL", bridge), ("EVOLVED_PRIMITIVE", {}), ("META", dict(layerId=2, path=[1, 2]))):
+            self.set_case()
+            self.footprint_rows["uid-b"] = [(kind, "extra", row)]
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "封装含未核验图元"):
+                self.run_join(escape=None)
+            self.assertFalse(self.final.exists())
+            sch, pcb, evidence = nets.decode(self.exported["observations"])
+            self.assertEqual(sch, pcb)
+            self.assertEqual(json.loads(self.exported["observations"])["value"], baseline)
+            self.assertNotEqual(evidence["fingerprint"], fp)
+            self.assertEqual(evidence["fingerprint"], project.digest(project.snapshot(self.out/"project")))
+
+    def test_fresh_seal_cannot_hide_native_pcb_copper_or_directives(self):
+        self.set_case()
+        self.run_join(escape=None)
+        baseline = json.loads(self.exported["observations"])["value"]
+        fp = self.exported["fingerprint"]
+        shape = dict(layerId=2, netName="B", fillStyle="SOLID",
+                     path=[60, 160, "L", 200, 160, 200, 60, 60, 60, 60, 160])
+        for kind, row in (("FILL", shape), ("POUR", shape), ("POURED", shape),
+                          ("STRING", dict(layerId=2, x=200, y=60, text="B")),
+                          ("CONNECT", dict(relatedIds=["local:uid-b", "local:uid-d"])),
+                          ("TRACK_OVERRIDE", {}), ("NET", dict(componentId="local:uid-b", net="A")), ("VIA", None)):
+            self.set_case()
+            if kind == "VIA":
+                self.via_fields = {"ruleName": "unproven-span"}
+            else:
+                self.pcb_rows = [(kind, "extra", row)]
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "PCB 含未核验图元或指令"):
+                self.run_join(escape=None)
+            self.assertFalse(self.final.exists())
+            _, _, evidence = nets.decode(self.exported["observations"])
+            self.assertEqual(json.loads(self.exported["observations"])["value"], baseline)
+            self.assertNotEqual(evidence["fingerprint"], fp)
+            self.assertEqual(evidence["fingerprint"], project.digest(project.snapshot(self.out/"project")))
+
+    def test_silk_requires_no_net_and_authority_in_its_own_document(self):
+        layer = ("LAYER", ["LAYER", 4], dict(layerId=4, layerType="BOT_SILK", use=True))
+        line = ("LINE", "mark", dict(layerId=4, width=12, startX=0, startY=0, endX=-100, endY=-140))
+        for mode in ("proven", "no-local-layer", "wrong-layer-role", "net-attached"):
+            self.set_case()
+            self.pcb_rows = [layer, line]
+            self.footprint_rows["uid-b"] = {
+                "proven": [layer, line],
+                "no-local-layer": [line],
+                "wrong-layer-role": [(layer[0], layer[1], dict(layer[2], layerType="MECHANICAL")), line],
+                "net-attached": [layer, (line[0], line[1], dict(line[2], netName="B"))],
+            }[mode]
+            if mode == "proven":
+                self.assertEqual(self.run_join(escape=None)["saved_pads"], 8)
+            else:
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "封装含未核验图元"):
+                    self.run_join(escape=None)
+                self.assertFalse(self.final.exists())
+
+    def test_copy_export_and_contract_drift_or_interruption_do_not_publish(self):
+        for mode in ("saved", "export", "contract", "write"):
+            self.set_case()
+            save = builder.save
+
+            def disrupted(path, data):
+                if path.name == "delivery.json":
+                    self.assertFalse(self.final.exists())
+                    if mode == "write":
+                        path.write_bytes(b"{")
+                        raise OSError("interruption")
+                    if mode == "contract":
+                        data = deepcopy(data)
+                        data["assembly"]["items"][0]["layer"] = "B"
+                    else:
+                        bad = self.out/("project/b.epcb2" if mode == "saved" else "nets.json")
+                        bad.write_bytes(bad.read_bytes() + b"\n")
+                save(path, data)
+
+            with self.subTest(mode=mode), patch.object(builder, "save", disrupted), self.assertRaises((ValueError, OSError)):
+                self.run_join()
+            self.assertFalse(self.final.exists())
+            self.assertFalse(list(self.out.rglob("delivery.json")))
