@@ -1,12 +1,16 @@
 """只读快照与已提交事件。稳定 ID 由上游核实，不由位号、顺序或原生文件名推断。
 
 输入为完整快照而非补丁。调用方负责预检、提供已核实事实及当前任务代次。
+从规范化对象接入见 event_inputs.record_commit。
 本模块不实施变更、不持久化、不调度检查，也不修改问题或签发放行结论。
 """
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
 
-from .project import digest
+from .nets import unique_object
+from .project import canonical, digest
 from .receipts import CheckResult, assess_evidence
 
 
@@ -127,8 +131,27 @@ class EngineeringEvent:
             _ids((self.parent_event_id,))
         if type(self.sequence) is not int or self.sequence < 1:
             raise ValueError("事件序号应为正整数")
+        if type(self.before) is not Snapshot or type(self.after) is not Snapshot:
+            raise ValueError("事件需要完整的前后快照")
         if self.before.revision == self.after.revision or not impact(self.before, self.after).changed_ids:
             raise ValueError("提交需有新版本及实际变化")
+
+    def dumps(self):
+        """独立事件包含前后快照；record 是可重算的审计索引，不是变化输入。"""
+        return canonical(dict(format="forgepcb.event/1", record=self.record(),
+                              before=asdict(self.before), after=asdict(self.after)))
+
+    @classmethod
+    def loads(cls, payload, *, expected):
+        """expected 是由可信渠道独立提供的规范 UTF-8 文本 SHA-256。"""
+        doc = _verified_json(payload, expected)
+        try:
+            event = _decode_event(doc["record"], _snapshot(doc["before"]), _snapshot(doc["after"]))
+        except (KeyError, TypeError) as exc:
+            raise ValueError("事件格式错误") from exc
+        if event.dumps() != payload:
+            raise ValueError("非规范事件或审计索引与事实不符")
+        return event
 
     def record(self):
         ids = impact(self.before, self.after).changed_ids
@@ -179,6 +202,29 @@ class Decision:
     result: CheckResult
 
 
+def _verified_json(payload, expected):
+    # 不从不可信的记录里取检查点。只接受规范表示，由重建后逐字比较封闭字段和类型。
+    if (type(payload) is not str or type(expected) is not str
+            or sha256(payload.encode("utf-8")).hexdigest() != expected):
+        raise ValueError("独立检查点不匹配")
+    try:
+        return json.loads(payload, object_pairs_hook=unique_object)
+    except RecursionError as exc:
+        raise ValueError("记录嵌套过深") from exc
+
+
+def _snapshot(doc):
+    facts = tuple(Fact(row["object_id"], row["value_ref"],
+                       None if row["depends_on"] is None else tuple(row["depends_on"]))
+                  for row in doc["facts"])
+    return Snapshot(doc["project_id"], doc["revision"], doc["snapshot_kind"], facts)
+
+
+def _decode_event(row, before, after):
+    return EngineeringEvent(row["event_id"], row["operation_id"], row["sequence"],
+                            row["cause_id"], before, after, row["parent_event_id"])
+
+
 class EventLog:
     """项目内共用事件序号，父快照按域追踪。缺号后停止签收，以完整历史重新构建。"""
 
@@ -186,6 +232,7 @@ class EventLog:
         self._heads = {s.snapshot_kind: s for s in initial}
         if len(self._heads) != len(initial) or len({s.project_id for s in initial}) != 1:
             raise ValueError("需提供同一工程、每域唯一的初始快照")
+        self._initial = tuple(self._heads[k] for k in sorted(self._heads))
         self._events = {}
         self._operations = set()
         self._revisions = {(s.snapshot_kind, s.revision) for s in initial}
@@ -195,10 +242,46 @@ class EventLog:
     def head(self, snapshot_kind):
         return self._heads[snapshot_kind]
 
-    def append(self, event: EngineeringEvent):
+    @property
+    def events(self):
+        return tuple(self._events.values())
+
+    def dumps(self):
+        """仅导出事件历史。白名单、签收、任务代次或写权都不随重放恢复。"""
+        if self._gap:
+            raise ValueError("缺号后不得生成检查点")
+        return canonical(dict(format="forgepcb.event-log/1",
+                              initial=[asdict(s) for s in self._initial],
+                              events=[dict(record=e.record(), after=asdict(e.after))
+                                      for e in self.events]))
+
+    @property
+    def checkpoint(self):
+        """单独保管此摘要；摘要本身不鉴别来源。"""
+        return sha256(self.dumps().encode("utf-8")).hexdigest()
+
+    @classmethod
+    def loads(cls, payload, *, expected):
+        """从可信检查点重放，任何不一致都不交付部分状态。后续事件仍走 append。"""
+        doc = _verified_json(payload, expected)
+        try:
+            log = cls(*(_snapshot(s) for s in doc["initial"]))
+            for item in doc["events"]:
+                after = _snapshot(item["after"])
+                event = _decode_event(item["record"], log.head(after.snapshot_kind), after)
+                log.append(event)
+        except (KeyError, TypeError) as exc:
+            raise ValueError("事件历史格式错误") from exc
+        if log.dumps() != payload:
+            raise ValueError("非规范事件历史或审计索引与事实不符")
+        return log
+
+    def append(self, event: EngineeringEvent, *, whitelist=()):
         """返回一次失效范围，精确重发不重复触发。拒绝混版、分叉及改写历史。"""
         if self._gap:
             raise ValueError("缺号后须全量对账重放")
+        if type(event) is not EngineeringEvent:
+            raise ValueError("只接受已提交事件")
         previous = self._events.get(event.event_id)
         if previous is not None:
             if previous == event:
@@ -217,7 +300,7 @@ class EventLog:
         key = domain, event.after.revision
         if event.operation_id in self._operations or key in self._revisions:
             raise ValueError("操作或版本重复")
-        delta = impact(event.before, event.after)
+        delta = impact(event.before, event.after, whitelist=whitelist)
         self._events[event.event_id] = event
         self._operations.add(event.operation_id)
         self._revisions.add(key)
