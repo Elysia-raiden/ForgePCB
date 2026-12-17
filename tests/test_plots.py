@@ -51,17 +51,27 @@ class PlotTests(unittest.TestCase):
             root = Path(tmp)
             positions = "Designator\tMid X\tMid Y\tLayer\tRotation\tPins\tValue\tFootprint\n"
             bom = "Designator\tQuantity\tValue\tFootprint\n"
-            parts = []
-            for i, ref in enumerate(["R1","J1"],1):
+            parts, declarations = [], []
+            for i, (ref, installation) in enumerate([("R1", "machine"), ("J1", "hand")], 1):
                 positions += f"{ref}\t{i*2.54}mm\t1.27mm\tT\t0\t2\tX\tP\n"
                 bom += f"{ref}\t1\tX\tP\n"
-                parts.append(dict(id=ref,pins={"1":"a","2":"b"},value="X",footprint=dict(name="P")))
+                uid = f"native:{i}"
+                parts.append(dict(id=ref, object_id=uid, pins={"1":"a","2":"b"},
+                                  value="X", footprint=dict(name="P")))
+                declarations.append(dict(object_id=uid, state="FIT", installation=installation, layer="T"))
             (root/"positions.tsv").write_text(positions,encoding="utf-16")
             (root/"bom.tsv").write_text(bom,encoding="utf-16")
-            design = {"parts":parts,"pcb":{"place":{"R1":[100,50,0],"J1":[200,50,0]}}}
+            design = {"parts": parts, "pcb": {"place": {"R1": [100,50,0], "J1": [200,50,0]}},
+                      "revision": "candidate:one", "variant": "manual-and-machine",
+                      "assembly": {"revision": "candidate:one", "variant": "manual-and-machine",
+                                   "coordinates": {"frame": "native_top", "length_unit": "mil",
+                                                   "angle_unit": "deg"},
+                                   "items": declarations}}
+            originals = {p: p.read_bytes() for p in root.iterdir()}
             for data in fabrication.assembly(root,design).values():
                 self.assertIn("R1",data.decode("utf-16"))
                 self.assertNotIn("J1",data.decode("utf-16"))
+            self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, originals)
             (root/"bom.tsv").write_text(bom.replace("X","Y"),encoding="utf-16")
             with self.assertRaisesRegex(ValueError,"bom"):
                 fabrication.assembly(root,design)

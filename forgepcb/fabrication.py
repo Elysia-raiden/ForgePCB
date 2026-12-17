@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 import tempfile
 
-from . import builder, nets, placement, plots, project, silk, timer_board
+from . import assembly_plan, builder, nets, placement, plots, project, silk, timer_board
+from .constraints import scaled_integer
 from .probe import read, run
 
 
@@ -27,6 +28,8 @@ def collect(args, design):
         raise ValueError("缺少通过原生检查的候选版本")
     circuit = read(args.source/"circuit.json")
     timer_board.verify_parts(sch, pcb, circuit["parts"])
+    plan = assembly_plan.resolve(design, native={part.ref: uid for uid, part in pcb.items()},
+                                 fingerprint=evidence["fingerprint"])
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp)/"project"
         source = project.snapshot(root, copy)
@@ -56,25 +59,41 @@ def collect(args, design):
         with (args.out/filename).open("xb") as f:
             f.write(content)
         hashes[filename] = sha256(content).hexdigest()
-    return dict(fingerprint=evidence["fingerprint"], files=hashes)
+    return dict(fingerprint=evidence["fingerprint"], files=hashes, assembly=plan)
 
 
 def assembly(folder, design):
-    parts = {part["id"]:part for part in design["parts"]}
-    poses = placement.read(folder/"positions.tsv")
-    if poses.keys() != parts.keys() or poses.keys() != design["pcb"]["place"].keys():
-        raise ValueError("贴装表与设计位号不符")
-    for ref, pose in poses.items():
-        x,y,angle = design["pcb"]["place"][ref]
-        if (abs(pose.x_nm-plots.mm6(x)) > 500 or abs(pose.y_nm-plots.mm6(y)) > 500
-                or pose.layer != "T" or pose.rotation_mdeg != angle*1000):
-            raise ValueError(f"{ref} 贴装坐标、面或旋转不符")
+    """保留内存副表接口；新输入须声明候选版本、变体及逐件装配策略。"""
+    return _tables(folder, design, assembly_plan.resolve(design))
+
+
+def _check_pose(row, expected):
+    # 原始坐标行自带长度单位；角度是原生顶视的度数。仅归一化，不镜像 B 面。
+    x, y = (placement.length(row[field]) for field in ("Mid X", "Mid Y"))
+    angle = scaled_integer(row["Rotation"], "deg") % 360_000
+    if (abs(x - expected["x_nm"]) > 500 or abs(y - expected["y_nm"]) > 500
+            or row["Layer"] != expected["layer"] or angle != expected["rotation_mdeg"]):
+        raise ValueError(f"{row['Designator']} 贴装坐标、面或旋转不符")
+
+
+def _tables(folder, design, plan, original_hashes=None):
+    parts = {part["id"]: part for part in design["parts"]}
+    decisions = {item["designator"]: item for item in plan["items"]}
     outputs = {}
     for name in ("bom","positions"):
-        with (folder/(name+".tsv")).open(encoding="utf-16",newline="") as f:
-            rows = csv.DictReader(f,delimiter="\t",strict=True)
+        filename = name + ".tsv"
+        raw = (folder/filename).read_bytes()
+        if original_hashes is not None and sha256(raw).hexdigest() != original_hashes[filename]:
+            raise ValueError(f"{filename} 导出后发生变化")
+        text = raw.decode("utf-16")
+        if "\0" in text:
+            raise ValueError(f"{filename} 包含空字符")
+        with io.StringIO(text, newline="") as f:
+            rows = csv.DictReader(f, delimiter="\t", strict=True)
             fields = rows.fieldnames
-            if not fields or len(fields) != len(set(fields)):
+            required = {"Designator", "Value", "Footprint"}
+            required.update({"Quantity"} if name == "bom" else {"Mid X", "Mid Y", "Layer", "Rotation", "Pins"})
+            if not fields or len(fields) != len(set(fields)) or not required.issubset(fields):
                 raise ValueError("表头缺失或重复")
             out = io.StringIO(newline="")
             writer = csv.DictWriter(out, fieldnames=fields,delimiter="\t")
@@ -90,7 +109,12 @@ def assembly(folder, design):
                         or (name == "bom" and row["Quantity"] != "1")
                         or (name == "positions" and row["Pins"] != str(len(part["pins"])))):
                     raise ValueError(f"{ref} 的 {name} 与设计不符")
-                if ref != "J1":
+                decision = decisions[ref]
+                if "Unique ID" in row and row["Unique ID"] != decision["object_id"]:
+                    raise ValueError(f"{ref} 的 {name} 身份与设计不符")
+                if name == "positions":
+                    _check_pose(row, decision["pose"])
+                if decision["included"]:
                     writer.writerow(row)
             if seen != parts.keys():
                 raise ValueError(f"{name} 位号不完整")
@@ -98,8 +122,26 @@ def assembly(folder, design):
     return outputs
 
 
+def _verify_outputs(folder, tables, plan):
+    """从落盘副表读回实际行数，并以已核对的一件一行约束核实两表。"""
+    expected = {row["designator"] for row in plan["items"] if row["included"]}
+    if tables.keys() != {"assembly-bom.tsv", "assembly-positions.tsv"}:
+        raise ValueError("装配副表不完整")
+    counts = {}
+    for name, content in tables.items():
+        actual = (folder/name).read_bytes()
+        if actual != content:
+            raise ValueError(f"{name} 写入内容不符")
+        rows = csv.DictReader(io.StringIO(actual.decode("utf-16"), newline=""), delimiter="\t", strict=True)
+        refs = [row["Designator"] for row in rows]
+        if len(refs) != len(expected) or set(refs) != expected:
+            raise ValueError(f"{name} 与机器装配清单不符")
+        counts[name] = len(refs)
+    return counts["assembly-bom.tsv"]
+
+
 def build(args):
-    design = read(args.source/"design.json")
+    design = json.loads((args.source/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
     report = collect(args,design)
     pads = plots.board_pads(design)
     ipc = plots.ipc_check(args.out/"board.ipc", pads, design["pcb"]["vias"])
@@ -108,13 +150,22 @@ def build(args):
     printing = silk.check(layers["GTO"], layers["GTS"])
     if printing["violations"] or printing["openings"] != len(pads):
         raise ValueError(f"顶层丝印与开窗核对未通过：{printing}")
-    for name, data in assembly(args.out, design).items():
+    plan = report["assembly"]
+    tables = _tables(args.out, design, plan, report["files"])
+    for name, data in tables.items():
         with (args.out/name).open("xb") as f:
             f.write(data)
         report["files"][name] = sha256(data).hexdigest()
+    count = _verify_outputs(args.out, tables, plan)
+    excluded = []
+    for row in plan["items"]:
+        if not row["included"]:
+            reason = "手焊" if row["installation"] == "hand" else row["state"]
+            excluded.append(f"{row['designator']}（{reason}）")
     result = dict(status="PASS",scope="timer_export_checks",ipc_pads=ipc,gerber=gerber,silk=printing,
-                  assembly_parts=len(design["parts"])-1,release="REVIEW",
-                  review=["J1 为手焊焊盘，已从装配副表排除，原始锡膏层仍含 J1",
+                  assembly_parts=count, assembly=plan, release="REVIEW",
+                  review=["机器装配副表排除：" + ("、".join(excluded) or "无"),
+                          "原始锡膏层未修改，需另行复核开口",
                           "未核实采购料号、丝印互距、钢网工艺及工厂能力"])
     builder.save(args.out/"verification.json",report | result)
     return result
