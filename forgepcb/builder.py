@@ -1,12 +1,14 @@
 """新建双层工程的统一构建、重开验收和候选交付。"""
 from argparse import Namespace
 from collections import Counter
+from copy import deepcopy
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import tempfile
 
-from . import board, clearance, emit, grid, mechanical, nets, project, routing
+from . import board, build_binding, clearance, emit, grid, mechanical, nets, project, routing
 from .probe import read, run
 
 
@@ -45,7 +47,8 @@ def verify_board(path, design, widths):
     return {"lines": len(traces), "vias": len(vias), "outline_mil": [w,h]}
 
 
-def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options, *, emit_plan):
+def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
+             *, emit_plan, constraints=None):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
@@ -54,8 +57,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     tracks, vias, expanded = grid.route(design["board"], geometry, widths, list(widths), rules, **route_options)
     physical = clearance.verify(design["board"], geometry, tracks, vias, rules)
     design["pcb"].update(tracks=tracks, vias=vias)
-    save(args.out/"design.json", design)
-    build.append(str(args.out/"design.json"))
+    build_binding.check_inputs(design, constraints)
+    save(tmp/"design.json", design)
+    build.append(str(tmp/"design.json"))
     run([*build, "--plan"])
     run([*build, "--report", str(tmp/"report.json"), "--quiet"])
     review = read(tmp/"report.json")
@@ -89,30 +93,47 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
 
 
 def build(args, export, circuit, design, widths, rules, wire, verify_parts,
-          validate_files=None, *, emit_plan, **route_options):
-    target = args.out/"project"
-    if target.exists() or target.is_symlink():
-        raise FileExistsError("拒绝覆盖输出工程")
+          validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
+          footprint_review=None, **route_options):
+    """装配意向及独立封装映射见 build_binding；旧生成入口无装配资格。"""
+    target, path, output = args.out/"project", args.out/"nets.json", args.out/"design.json"
+    for entry in (target, path, output):
+        if entry.exists() or entry.is_symlink():
+            raise FileExistsError(f"拒绝覆盖输出：{entry.name}")
+    design, circuit, intent = deepcopy(design), deepcopy(circuit), deepcopy(assembly_intent)
     indexed = emit_plan.index(circuit)
+    expected = {ref: item.uid for ref, item in indexed.items()}
+    constraints, footprint_plan = build_binding.prepare(
+        design, circuit, indexed, intent, deepcopy(footprint_map), footprint_review)
     with tempfile.TemporaryDirectory(dir=args.out) as work:
         tmp = Path(work)
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
-                          emit_plan=emit_plan)
-        path = args.out/"nets.json"
+                          emit_plan=emit_plan, constraints=constraints)
+        # 从实际生成输入读回，后续不与回调共享可变对象。
+        generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
+        if project.canonical(generated) != project.canonical(design):
+            raise ValueError("生成中设计文件发生变化")
+        build_binding.check_inputs(generated, constraints)
+        design = generated
+        if intent is not None:
+            source = project.digest(project.snapshot(tmp/"project"))
         native = export(Namespace(project=tmp/"project", out=path, scripts=args.scripts,
                                   node=args.node, limit=3, drc=True, ground=True))
         report["native"] = native["native"]
         report["ground_fills"] = native["ground_fills"]
         if native["status"] != "PASS":
             raise ValueError("严格 DRC、飞线或网表未通过，请查阅 nets.json")
-        sides = nets.load(path)
-        expected = {ref: item.uid for ref, item in indexed.items()}
-        for side in sides:
+        raw = path.read_bytes()
+        sch, pcb, evidence = nets.decode(raw)
+        value = json.loads(raw)["value"]
+        for name, side in (("sch", sch), ("pcb", pcb)):
             if {part.ref: uid for uid, part in side.items()} != expected:
-                raise ValueError("原生网表稳定身份与生成清单不一致")
-        report["netlist"] = verify_parts(*sides, circuit["parts"])
-        report["poses"] = mechanical.readback(read(path)["value"]["poses"], design["pcb"]["place"],
-                                              emit_plan.locked_mm)
+                raise ValueError(f"{name} 原生网表稳定身份与生成清单不一致")
+        if intent is not None:
+            build_binding.verify_export(value, evidence, native, indexed, (sch, pcb), source,
+                                        design["parts"], footprint_plan)
+        report["netlist"] = verify_parts(sch, pcb, circuit["parts"])
+        report["poses"] = mechanical.readback(value["poses"], design["pcb"]["place"], emit_plan.locked_mm)
         report["fingerprint"] = native["fingerprint"]
         report["editor"] = native["editor"]
         # Windows 客户端可能暂持目录句柄。只复制已验证的原生文件，再核对目标指纹。
@@ -120,4 +141,19 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         project.snapshot(tmp/"project", target)
         if project.digest(project.snapshot(target)) != report["fingerprint"]:
             raise ValueError("交付副本指纹与客户端读回不一致")
+    # 先退出生成工作区；即使其清理失败，也未发布装配合同。
+    if intent is not None:
+        build_binding.verify_delivery(target, indexed, footprint_plan)
+        report["footprint_binding"] = dict(footprint_plan.provenance, parts=len(expected),
+                                           fingerprint=report["fingerprint"])
+        design = build_binding.finalize(design, intent, expected, report["fingerprint"])
+    # 完整写读后以同卷硬链接排他发布，避免半写或覆盖。
+    with tempfile.TemporaryDirectory(dir=args.out, ignore_cleanup_errors=True) as delivery:
+        draft = Path(delivery)/"delivery.json"
+        save(draft, design)
+        if (project.canonical(json.loads(draft.read_bytes(), object_pairs_hook=nets.unique_object))
+                != project.canonical(design) or path.read_bytes() != raw
+                or project.digest(project.snapshot(target)) != report["fingerprint"]):
+            raise ValueError("发布前交付设计、网表或工程副本发生变化")
+        os.link(draft, output)
     return report

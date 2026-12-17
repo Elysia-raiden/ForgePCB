@@ -1,0 +1,494 @@
+"""合成片段经过实际构建、emit、导出封存与装配副表入口；不运行客户端或布线。"""
+from argparse import Namespace
+from copy import deepcopy
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from forgepcb import __main__ as cli
+from forgepcb import assembly_plan, build_binding, builder, emit, fabrication, grid, nets, project
+if __package__:
+    from .test_assembly_export import MIXED, fragment, refs
+    from .test_emit_plan import fragment as document, read
+else:
+    from test_assembly_export import MIXED, fragment, refs
+    from test_emit_plan import fragment as document, read
+
+
+def rewrite_document(path, edit):
+    domain = "PCB" if path.suffix == ".epcb2" else "SCH_PAGE"
+    docs = emit.sections(path, domain)
+    edit(docs)
+    path.write_bytes("".join(f"{emit.encode(h)}||{emit.encode(b)}|\n"
+                             for doc in docs for h, b in doc).encode())
+
+
+def write_footprints(path, names):
+    def modify(docs):
+        props = emit.properties(docs[0])
+        devices = {d[0][1]["uuid"]: d[1][1]["attributes"] for d in docs[1:]}
+        for attrs in props.values():
+            if "Designator" in attrs:
+                name = names[attrs["Designator"]["value"]]
+                attrs["Footprint"]["value"] = name
+                devices[attrs["Device"]["value"]]["Footprint"] = name
+
+    rewrite_document(path, modify)
+
+
+class BuildBindingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.inputs(MIXED)
+
+    def inputs(self, rows):
+        self.design, self.tables = fragment(rows)
+        self.intent = self.design.pop("assembly")
+        del self.intent["revision"], self.design["revision"]
+        self.design["board"] = dict(layers=2)
+        self.parts = self.design["parts"]
+        self.circuit = dict(parts={p["id"]: dict(value=p["value"], pins=p["pins"]) for p in self.parts})
+        bindings = tuple(emit.Binding(p["id"], p["object_id"], "$"+p["object_id"]) for p in self.parts)
+        self.plan = emit.Plan((emit.Page(3, bindings[::-1]),), {}, None, None)
+        self.poses = deepcopy(self.design["pcb"]["place"])
+        self.document_names = dict.fromkeys(self.poses, "P")
+        self.export_names = {}
+        self.mapping = self.review = None
+        self.editor = "synthetic"
+        self.out = self.root/str(len(list(self.root.iterdir())))
+        self.out.mkdir()
+        self.final = self.out/"design.json"
+
+    def generator(self, cmd):
+        if "--design" in cmd:
+            path = Path(cmd[cmd.index("--design")+1])
+            self.assertNotEqual(path, self.final)
+            spec = json.loads(path.read_bytes())
+            self.assertNotIn("assembly", spec)
+            self.assertNotIn("revision", spec)
+            self.assertFalse(any("object_id" in p for p in spec["parts"]))
+        if "--report" in cmd:
+            path = Path(cmd[cmd.index("--report")+1])
+            clean = dict(errors=0, findings=[], warnings=[])
+            builder.save(path, dict(audit=dict(ok=True), netcheck=dict(match=True),
+                                    validate=clean, drc=clean, lint=clean, erc=clean, pcb=dict(rats=0)))
+            raw = path.parent/"raw"
+            document(raw/"p.esch2", list(self.poses))
+            document(raw/"b.epcb2", list(reversed(self.poses)))
+            for name in ("p.esch2", "b.epcb2"):
+                write_footprints(raw/name, self.document_names)
+            builder.save(raw/"stub.eprj3", dict(name="stub", format="folder",
+                                               profile=dict(pcbs=["b"], sheets=["p"])))
+        return emit.encode(dict(ok=True, value=dict(fills=1), summary=dict(error=0, warning=0)))
+
+    def client(self, cmd):
+        self.assertFalse(self.final.exists())
+        if cmd[-1] == "doctor":
+            return emit.encode(dict(ok=True, value=dict(ok=True, version=self.editor)))
+        root = Path(cmd[cmd.index("--dir")+1])
+
+        def side(name):
+            facts, doc = read(root/name)
+            packages = {attrs["Designator"]["value"]: attrs["Footprint"]["value"]
+                        for attrs in emit.properties(doc).values() if "Designator" in attrs}
+            return dict(projectId="demo", version="2.0.0", components={
+                r: dict(props={"Designator": r, "Unique ID": uid, "Channel ID": channel, "Value": value,
+                               "Footprint": self.export_names.get(packages[r], packages[r])},
+                        pinInfoMap={"1": dict(number="1", net="a")})
+                for r, (uid, channel, value, _) in facts.items()})
+
+        poses = [dict(ref=r, x=x, y=y, angle=a, layer=1, locked=False)
+                 for r, (x, y, a) in self.poses.items()]
+        clean = {"pass": True, "issues": []}
+        value = dict(sch=side("p.esch2"), pcb=side("b.epcb2"), poses=poses, groundFills=1,
+                     drc=dict(schematic=clean, layout=clean, ratlines=dict(items=[], hasMore=False)))
+        self.mutate(value)
+        return emit.encode(dict(ok=True, value=value))
+
+    def mutate(self, value):
+        pass
+
+    def build(self, export=cli.export, *, legacy=False, wire=lambda d, g: {"wires": ["stub"]}):
+        args = Namespace(out=self.out, node="", scripts=self.root, format_dir=self.root)
+        inputs = self.design, self.intent, self.circuit, self.mapping
+        before = deepcopy(inputs)
+        options = ({} if legacy else dict(assembly_intent=self.intent, footprint_map=self.mapping,
+                                          footprint_review=self.review))
+        try:
+            with (patch.object(builder, "run", self.generator), patch.object(cli, "run", self.client),
+                  patch.object(builder, "verify_board", return_value={}),
+                  patch.object(builder.clearance, "verify", return_value={}),
+                  patch.object(grid, "route", return_value=(["track"], [], 0))):
+                return builder.build(args, export, self.circuit, self.design, {}, grid.Rules(),
+                                     wire, lambda a, b, p: nets.check(a, b), emit_plan=self.plan, **options)
+        finally:
+            self.assertEqual(before, inputs)
+
+    def test_final_contract_is_consumed_after_renumber_and_reorder(self):
+        for rows in (MIXED, [("R9", "FIT", "machine"), ("J1", "FIT", "hand"), *MIXED[2:]]):
+            self.inputs(rows)
+            self.parts.reverse()
+            report = self.build()
+            result = json.loads(self.final.read_bytes())
+            fingerprint = project.digest(project.snapshot(self.out/"project"))
+            sch, pcb, evidence = nets.decode((self.out/"nets.json").read_bytes())
+            self.assertEqual(evidence["fingerprint"], fingerprint)
+            self.assertEqual(report["fingerprint"], fingerprint)
+            self.assertEqual(result["assembly"], dict(self.intent, revision=fingerprint))
+            self.assertEqual(result["pcb"]["tracks"], ["track"])
+            self.assertEqual(result["sch"]["wires"], ["stub"])
+            for side in (sch, pcb):
+                plan = assembly_plan.resolve(result, native={p.ref: k for k, p in side.items()},
+                                             fingerprint=fingerprint)
+                self.assertEqual(plan["variant"], "demo")
+                self.assertEqual([(p["designator"], p["state"], p["installation"]) for p in plan["items"]], rows)
+            for name, data in self.tables.items():
+                (self.out/name).write_bytes(data)
+            for data in fabrication.assembly(self.out, result).values():
+                self.assertCountEqual(refs(data), [rows[0][0], "L4"])
+            self.assertEqual({name: (self.out/name).read_bytes() for name in self.tables}, self.tables)
+
+    def test_explicit_role_change_without_renumber(self):
+        by_id = {item["object_id"]: item for item in self.intent["items"]}
+        by_id["native:1"]["installation"] = "hand"
+        by_id["native:2"]["installation"] = "machine"
+        self.build()
+        for name, data in self.tables.items():
+            (self.out/name).write_bytes(data)
+        for data in fabrication.assembly(self.out, json.loads(self.final.read_bytes())).values():
+            self.assertCountEqual(refs(data), ["R9", "L4"])
+
+    def two_footprints(self):
+        self.parts[1]["footprint"]["name"] = "Q"
+        self.document_names[self.parts[1]["id"]] = "Q"
+        for name, raw in self.tables.items():
+            self.tables[name] = raw.decode("utf-16").replace("\tP\tnative:2", "\tQ\tnative:2").encode("utf-16")
+
+    def mapped(self):
+        self.two_footprints()
+        self.document_names = {ref: "id:"+key for ref, key in self.document_names.items()}
+        self.export_names = {"id:P": "code-7", "id:Q": "code-9"}
+        # 复核的期望从独立设计和预先已知的合成库建立，不读取生成结果。
+        self.mapping = dict(schema=1, source=dict(reference="fixture-library:review",
+                                                  revision="release-1", sha256="a"*64),
+                            scope=build_binding.footprint_scope(self.design, self.intent["variant"]),
+                            editor="synthetic", items=[
+                                dict(object_id=p["object_id"], design=p["footprint"]["name"],
+                                     netlist="code-9" if p["footprint"]["name"] == "Q" else "code-7",
+                                     document="id:"+p["footprint"]["name"]) for p in self.parts[::-1]])
+        self.review = project.digest(self.mapping)
+
+    def test_reviewed_footprint_mapping_can_use_both_native_namespaces(self):
+        self.mapped()
+        report = self.build()
+        result = json.loads(self.final.read_bytes())
+        self.assertEqual(report["footprint_binding"], dict(
+            mode="reviewed", schema=1, sha256=self.review, editor=self.editor,
+            scope=self.mapping["scope"], source=self.mapping["source"],
+            parts=5, fingerprint=result["revision"]))
+        for name, raw in self.tables.items():
+            (self.out/name).write_bytes(raw)
+        self.assertCountEqual(refs(fabrication.assembly(self.out, result)["assembly-positions.tsv"]), ["J1", "L4"])
+
+    def test_reviewed_mapping_follows_uid_after_renumber_and_reorder(self):
+        self.mapped()
+        mapping, review = self.mapping, self.review
+        rows = [("R9", "FIT", "machine"), ("J1", "FIT", "hand"), *MIXED[2:]]
+        self.inputs(rows)
+        self.mapped()
+        self.mapping, self.review = mapping, review
+        self.parts.reverse()
+        self.build()
+        design = json.loads(self.final.read_bytes())
+        ids = {row["designator"]: row["object_id"] for row in assembly_plan.resolve(design)["items"]}
+        self.assertEqual(ids["R9"], "native:1")
+        self.assertEqual(ids["J1"], "native:2")
+        for name, raw in self.tables.items():
+            (self.out/name).write_bytes(raw)
+        self.assertCountEqual(refs(fabrication.assembly(self.out, design)["assembly-bom.tsv"]), ["R9", "L4"])
+
+    def test_missing_ambiguous_or_wrong_mapping_or_outdated_evidence(self):
+        for mode in ("none", "no-review", "changed-source", "old-editor", "old-design", "old-variant",
+                     "unsupported-schema", "wrong-uid", "duplicate", "missing", "wrong-design", "ambiguous",
+                     "only-netlist-mapping", "missing-source"):
+            self.inputs(MIXED)
+            self.mapped()
+            if mode == "none":
+                self.mapping = self.review = None
+            elif mode == "no-review":
+                self.review = None
+            elif mode == "changed-source":
+                # 未经独立复核，不得仅改版本标签就重包。
+                self.mapping["source"]["revision"] = "release-2"
+            elif mode == "old-editor":
+                self.editor = "synthetic-new-version"
+            elif mode == "old-design":
+                self.parts[1]["footprint"]["pads"] = [[1, 0, 0, 100, 100]]
+            elif mode == "old-variant":
+                self.design["variant"] = self.intent["variant"] = "other"
+            else:
+                items = {r["object_id"]: r for r in self.mapping["items"]}
+                if mode == "unsupported-schema":
+                    self.mapping["schema"] = 2
+                elif mode == "wrong-uid":
+                    items["native:2"]["object_id"] = "not-a-part"
+                elif mode == "duplicate":
+                    self.mapping["items"].append(items["native:2"])
+                elif mode == "missing":
+                    self.mapping["items"].remove(items["native:2"])
+                elif mode == "wrong-design":
+                    items["native:2"]["design"] = "P"
+                elif mode == "ambiguous":
+                    items["native:2"]["document"] = "id:P"
+                elif mode == "only-netlist-mapping":
+                    items["native:2"]["document"] = "Q"
+                elif mode == "missing-source":
+                    del self.mapping["source"]["revision"]
+                self.review = project.digest(self.mapping)
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "封装"):
+                self.build()
+            self.assertFalse(self.final.exists())
+
+    def test_swap_two_real_document_footprints_and_reseal_never_delivers_contract(self):
+        self.two_footprints()
+        reference = self.build()
+        old = json.loads(self.final.read_bytes())
+        before = json.loads((self.out/"nets.json").read_bytes())["value"]
+        self.inputs(MIXED)
+        self.two_footprints()
+        self.document_names.update(J1="Q", R9="P")
+        sealed = {}
+
+        def export(args):
+            result = cli.export(args)
+            self.assertEqual(result["status"], "PASS")
+            sealed.update(result)
+            self.assertEqual(result["fingerprint"], project.digest(project.snapshot(args.project)))
+            return result
+
+        with self.assertRaisesRegex(ValueError, r"J1|R9"):
+            self.build(export)
+        self.assertFalse(self.final.exists())
+        changed = json.loads((self.out/"nets.json").read_bytes())
+        self.assertNotEqual(reference["fingerprint"], sealed["fingerprint"])
+        for side in ("sch", "pcb"):
+            for ref in ("J1", "R9"):
+                self.assertNotEqual(before[side]["components"][ref]["props"]["Footprint"],
+                                    changed["value"][side]["components"][ref]["props"]["Footprint"])
+                changed["value"][side]["components"][ref]["props"]["Footprint"] = (
+                    before[side]["components"][ref]["props"]["Footprint"])
+        self.assertEqual(before, changed["value"])
+        for name, data in self.tables.items():
+            (self.out/name).write_bytes(data)
+        for data in fabrication.assembly(self.out, old).values():
+            self.assertCountEqual(refs(data), ["J1", "L4"])
+        with self.assertRaises(ValueError):
+            assembly_plan.resolve(old, fingerprint=sealed["fingerprint"])
+
+    def test_old_matching_netlist_properties_resealed_to_new_bytes_fail_delivery_readback(self):
+        for mode in ("attribute", "device", "device-reference"):
+            self.inputs(MIXED)
+            self.two_footprints()
+            fingerprints = set()
+
+            generator = self.generator
+
+            def generate(command):
+                result = generator(command)
+                if "eda.js" in command[1] and mode != "attribute":
+                    path = Path(command[command.index("--dir")+1])/"p.esch2"
+
+                    def corrupt(docs):
+                        attrs = next(a for a in emit.properties(docs[0]).values()
+                                     if a.get("Designator", {}).get("value") == "J1")
+                        device = attrs["Device"]["value"]
+                        if mode == "device":
+                            meta = next(d[1][1]["attributes"] for d in docs[1:] if d[0][1]["uuid"] == device)
+                            meta["Footprint"] = "Q"
+                        else:
+                            attrs["Device"]["value"] = "other-device"
+
+                    rewrite_document(path, corrupt)
+                return result
+
+            if mode == "attribute":
+                self.document_names.update(J1="Q", R9="P")
+
+            def lost_current_footprints(value):
+                for side in ("sch", "pcb"):
+                    parts = value[side]["components"]
+                    parts["J1"]["props"]["Footprint"] = "P"
+                    parts["R9"]["props"]["Footprint"] = "Q"
+
+            def export(args):
+                report = cli.export(args)
+                self.assertEqual(report["status"], "PASS")
+                fingerprints.add(report["fingerprint"])
+                return report
+
+            self.mutate = lost_current_footprints
+            with (self.subTest(mode=mode), patch.object(self, "generator", generate),
+                  self.assertRaisesRegex(ValueError, "交付原生封装|缺少封装")):
+                self.build(export)
+            self.assertFalse(self.final.exists())
+            self.assertEqual(fingerprints, {project.digest(project.snapshot(self.out/"project"))})
+
+    def test_unbound_legacy_build_and_old_contract_reuse(self):
+        for p in self.parts:
+            del p["object_id"]
+        self.build(legacy=True)
+        with self.assertRaisesRegex(ValueError, "缺少显式装配声明"):
+            fabrication.assembly(self.out, json.loads(self.final.read_bytes()))
+        self.inputs(MIXED)
+        self.build()
+        old = json.loads(self.final.read_bytes())
+        for legacy in (True, False):
+            self.inputs(MIXED)
+            self.design = old
+            with self.assertRaises(ValueError):
+                self.build(legacy=legacy)
+            self.assertFalse(self.final.exists())
+
+    def test_reject_invalid_intent_identity_or_pose(self):
+        for change in (
+            lambda: self.intent.update(revision="stale"),
+            lambda: self.intent.update(variant="other"),
+            lambda: self.intent["coordinates"].update(length_unit="mm"),
+            lambda: self.intent["items"].pop(),
+            lambda: self.intent["items"].append(self.intent["items"][0]),
+            lambda: self.intent["items"][0].update(layer="B"),
+            lambda: self.intent["items"][0].update(state="HOLD", installation=None),
+            lambda: self.intent["items"][0].update(installation=None),
+            lambda: self.intent["items"][0].update(object_id="J1"),
+            lambda: self.design.update(revision="old"),
+            lambda: self.design["board"].update(layers=4),
+            lambda: self.parts[0].pop("object_id"),
+            lambda: self.parts[0].update(pins={"1": "wrong"}),
+            lambda: self.parts[1].update(id="J1"),
+            lambda: self.design["pcb"]["place"].pop("J1"),
+            lambda: self.design["pcb"]["place"].update(J1=[1, 0, 45]),
+        ):
+            self.inputs(MIXED)
+            change()
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.build()
+            self.assertFalse(self.final.exists())
+
+    def test_swapped_emit_bindings_even_if_both_exports_would_agree(self):
+        page, = self.plan.pages
+        a, b, *rest = page.bindings
+        page = replace(page, bindings=(replace(a, uid=b.uid), replace(b, uid=a.uid), *rest))
+        self.plan = replace(self.plan, pages=(page,))
+        with self.assertRaisesRegex(ValueError, "设计稳定身份"):
+            self.build()
+        self.assertFalse(self.final.exists())
+
+    def test_reject_swaps_on_either_native_side_and_observed_pose_drift(self):
+        def swap(value, sides):
+            for name in sides:
+                parts = value[name]["components"]
+                parts["J1"]["props"]["Unique ID"] = "native:2"
+                parts["R9"]["props"]["Unique ID"] = "native:1"
+
+        for change in (lambda v: swap(v, ["sch"]), lambda v: swap(v, ["pcb"]),
+                       lambda v: swap(v, ["sch", "pcb"]),
+                       lambda v: v["pcb"]["components"]["J1"]["props"].update({"Channel ID": "other"}),
+                       lambda v: v["poses"][0].update(x=55), lambda v: v["poses"][0].update(layer=2)):
+            self.inputs(MIXED)
+            self.mutate = change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.build()
+            self.assertFalse(self.final.exists())
+
+    def test_native_sides_agree_but_pins_do_not_match_input(self):
+        def change(value):
+            for name in ("sch", "pcb"):
+                value[name]["components"]["J1"]["pinInfoMap"]["1"]["net"] = "changed"
+
+        self.mutate = change
+        with self.assertRaisesRegex(ValueError, "J1 原生引脚"):
+            self.build()
+        self.assertFalse(self.final.exists())
+
+    def test_generator_cannot_replace_independent_pose_or_insert_contract(self):
+        for field in ("pose", "contract", "scope"):
+            self.inputs(MIXED)
+
+            def change(design, geometry):
+                if field == "pose":
+                    design["pcb"]["place"]["J1"][0] = 12
+                    self.poses["J1"][0] = 12
+                elif field == "contract":
+                    design["assembly"] = self.intent
+                else:
+                    design["name"] = "another-design"
+                return {}
+
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.build(wire=change)
+            self.assertFalse(self.final.exists())
+
+    def test_export_cannot_substitute_a_different_project_and_reseal(self):
+        def export(args):
+            (args.project/"extra.ecfg").write_bytes(b"changed")
+            return cli.export(args)
+
+        with self.assertRaisesRegex(ValueError, "版本"):
+            self.build(export)
+        self.assertFalse(self.final.exists())
+
+    def test_reject_unsealed_or_stale_evidence_even_with_pass(self):
+        for mode in ("unsealed", "stale", "both"):
+            self.inputs(MIXED)
+
+            def export(args):
+                report = cli.export(args)
+                raw = json.loads(args.out.read_bytes())
+                del raw["forgepcb"]
+                if mode != "unsealed":
+                    raw["forgepcb"] = nets.seal(raw, "0"*64, report["editor"])
+                    if mode == "both":
+                        report.update(raw["forgepcb"])
+                args.out.write_text(emit.encode(raw), encoding="utf8")
+                return report
+
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.build(export)
+            self.assertFalse(self.final.exists())
+
+    def test_no_delivery_after_copy_drift_or_interrupted_write(self):
+        save = builder.save
+        for mode in ("project", "nets", "write"):
+            self.inputs(MIXED)
+
+            def fail(path, data):
+                if path.name == "delivery.json":
+                    self.assertFalse(self.final.exists())
+                    if mode == "write":
+                        path.write_bytes(b"{")
+                        raise OSError("interrupted")
+                    target = self.out/("project/b.epcb2" if mode == "project" else "nets.json")
+                    target.write_bytes(b"changed")
+                save(path, data)
+
+            with self.subTest(mode=mode), patch.object(builder, "save", fail), self.assertRaises((ValueError, OSError)):
+                self.build()
+            self.assertFalse(self.final.exists())
+            self.assertFalse(list(self.out.rglob("delivery.json")))
+
+    def test_never_replace_original_even_when_created_during_build(self):
+        def export(args):
+            result = cli.export(args)
+            self.final.write_bytes(b"original")
+            return result
+
+        with self.assertRaises(FileExistsError):
+            self.build(export)
+        with self.assertRaises(FileExistsError):
+            self.build()
+        self.assertEqual(self.final.read_bytes(), b"original")
