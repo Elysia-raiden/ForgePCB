@@ -1,6 +1,6 @@
 """R03b：在可信上游已提供的规范化记录中查找知识、物料及历史决定。
 
-无连接器、存储、网络或发布能力。授权与证据状态来自可信适配器，
+纯查询，无网络或发布能力。本地持久化与事件重评见 knowledge_store。授权与证据状态来自可信适配器，
 不能从用户查询、相似文本、候选记录或仅格式正确的摘要推断。
 所有时间均为 UTC Unix 整秒，有效期右端不含。
 """
@@ -91,7 +91,7 @@ class Fact:
     ref: str
 
     def __post_init__(self):
-        if self.layer not in ("original", "fact", "measurement"):
+        if self.layer not in ("original", "fact", "measurement", "experience"):
             raise ValueError("知识层类型不符")
         _text(self.ref)
 
@@ -190,7 +190,7 @@ def lookup(context: Context, subjects: tuple[str, ...], *, now: int, channel: st
     精确场景匹配才返回知识或物料候选；历史提醒可跨版本或工况，但只限同
     工程、同作用域及同一目标。提醒不是规则、选型或许可。外部通道不读取私有投影。
     """
-    if type(context) is not Context or channel not in ("local", "external"):
+    if type(context) is not Context or type(channel) is not str or channel not in ("local", "external"):
         raise ValueError("缺少精确上下文或通道")
     _labels(subjects)
     _number(now)
@@ -216,6 +216,7 @@ def lookup(context: Context, subjects: tuple[str, ...], *, now: int, channel: st
             continue
         seen.add(fingerprint)
         entry = dict(record_id=record.id, fingerprint=fingerprint, subject=record.subject)
+        entry.update(source=asdict(record.source), locator=record.locator)
         proof = evidence.get(fingerprint)
         if type(proof) is not Evidence or (proof.source, proof.locator) != (record.source, record.locator):
             filtered.append(entry | dict(reason="unverified"))
@@ -228,20 +229,28 @@ def lookup(context: Context, subjects: tuple[str, ...], *, now: int, channel: st
         report = entry | dict(context=asdict(where), evidence=asdict(proof), private=record.private)
         value = record.value
         if type(value) is Decision:
-            reminders.append(report | dict(**asdict(value), changed=diff, action="REEVALUATE"
+            reminders.append(report | dict(**asdict(value), authority="advisory",
+                                           changed=diff, action="REEVALUATE"
                                            if diff or value.state == "rejected" else "RETAIN_REASON"))
         elif diff:
             filtered.append(entry | dict(reason="inapplicable", changed=diff))
         elif type(value) is Material:
             stock_known = value.stock is not None and value.stock_at <= now
             quote_valid = value.quote is not None and value.quote.as_of <= now < value.quote.expires_at
-            items.append(report | dict(kind="material", stock=value.stock if stock_known else None,
+            issues = []
+            if not stock_known:
+                issues.append("stock_missing" if value.stock is None else "stock_not_yet_valid")
+            if not quote_valid:
+                issues.append("quote_missing" if value.quote is None else "quote_out_of_date")
+            items.append(report | dict(kind="material", issues=tuple(issues),
+                                       stock=value.stock if stock_known else None,
                                        stock_at=value.stock_at if stock_known else None,
                                        quote=asdict(value.quote) if quote_valid else None,
                                        substitutes=value.substitutes,
                                        status="RECORDED" if stock_known and quote_valid else "UNKNOWN"))
         else:
-            items.append(report | dict(kind=value.layer, ref=value.ref, status="CANDIDATE"))
+            items.append(report | dict(kind=value.layer, ref=value.ref, status="CANDIDATE",
+                                       authority="advisory" if value.layer == "experience" else "candidate"))
 
     def order(row):
         return row["subject"], row["record_id"], row["fingerprint"]
