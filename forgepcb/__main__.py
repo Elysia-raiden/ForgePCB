@@ -53,6 +53,9 @@ def export(args):
 
 
 def execute(args):
+    if args.command == "context":
+        from . import cli_context
+        return cli_context.execute(args)
     if args.command == "control":
         from . import control
         return control.build(args,export)
@@ -180,6 +183,8 @@ def main():
             p.add_argument("--index", type=Path, help="可复用的本地 .forgeidx 文件")
         if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
+    from . import cli_context
+    cli_context.register(commands)
     args = parser.parse_args()
     if getattr(args, "limit", 1) < 1 or getattr(args, "offset", 0) < 0 or getattr(args, "net", "x").strip() == "":
         parser.error("limit 必须为正，offset 不能为负，网络名不能为空")
@@ -199,7 +204,8 @@ def main():
         code = 2
     else:
         code = int(data.get("status") in {"STALE", "FAIL", "UNKNOWN"} or data.get("connectivity") == "FAIL"
-                   or "FAIL" in data.get("cross_checks", []))
+                   or "FAIL" in data.get("cross_checks", [])
+                   or args.command == "context" and data.get("status") in {"DENIED", "REJECT", "HOLD"})
     line = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     print(line)
     if args.measure:
