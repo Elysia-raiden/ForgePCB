@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import re
 
 from .project import digest
-from .receipts import CheckResult, ReceiptLog, SEVERITY, Usage
+from .receipts import CheckResult, ReceiptLog, SEVERITY, Usage, assess_evidence
 from .rules import stage_full
 
 
@@ -127,8 +127,8 @@ def _audit(run, expected, check_rows, page_limit, problems):
             continue
         current[check.key] = row
         planned = check_rows[check.key]
-        if (not _sha(planned["input_hash"]) or check.input_hash != planned["input_hash"]
-                or check.revision != expected.revision or check.verdict == "STALE"):
+        assessment = assess_evidence(check, revision=expected.revision, input_hash=planned["input_hash"])
+        if not _sha(planned["input_hash"]) or assessment.validity == "STALE":
             problems.append((*labels, "stale_or_missing_binding", *check.key))
         if (not _sha(check.output_hash) or not _text(row.source)
                 or not check.evidence or not all(_text(r) for r in check.evidence)):
@@ -137,7 +137,7 @@ def _audit(run, expected, check_rows, page_limit, problems):
                 or any(f.mode != expected.mode or planned["object_id"] not in f.objects
                        for f in check.findings)):
             problems.append((*labels, "object_or_mode_coverage", *check.key))
-        if type(row.margin) is not int or (check.verdict == "PASS" and row.margin < 0):
+        if type(row.margin) is not int or (assessment.reported_verdict == "PASS" and row.margin < 0):
             problems.append((*labels, "margin_missing_or_inconsistent", *check.key))
         if run.path == "full" and any(ref.startswith("reference:") for ref in check.evidence):
             problems.append((*labels, "full_reused_receipt", *check.key))
@@ -154,7 +154,7 @@ def _audit(run, expected, check_rows, page_limit, problems):
     severities = {}
     for row in current.values():
         r = row.receipt
-        if r.revision != expected.revision or r.verdict == "STALE":
+        if assess_evidence(r, revision=expected.revision).validity == "STALE":
             continue
         for f in r.findings:
             rank = SEVERITY.index(f.severity)
@@ -232,11 +232,11 @@ def compare(view, rules, incremental, full, *, scene_hash, generation,
         worst[label] = tuple((metric,unit,value) for (metric,unit),value in sorted(minima.items()))
     for key in sorted(inc.keys() & all_rows.keys()):
         a,b = inc[key],all_rows[key]
-        p,q = a.receipt,b.receipt
-        if ((p.execution,p.verdict,a.objects,a.margin,_findings(p))
-                != (q.execution,q.verdict,b.objects,b.margin,_findings(q))):
+        p, q = (assess_evidence(row.receipt) for row in (a, b))
+        if ((p,a.objects,a.margin,_findings(a.receipt))
+                != (q,b.objects,b.margin,_findings(b.receipt))):
             issues.append(("compare","check_or_finding_mismatch",*key))
-        if (p.verdict != "PASS" or q.verdict != "PASS" or p.gap or q.gap):
+        if p.effective_verdict != "PASS" or q.effective_verdict != "PASS":
             blockers.append(("quality","not_pass",*key))
     if worst["incremental"] != worst["full"]:
         issues.append(("compare","worst_margin_mismatch"))

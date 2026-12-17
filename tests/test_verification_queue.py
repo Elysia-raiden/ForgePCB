@@ -4,7 +4,7 @@ import unittest
 
 from forgepcb.events import Binding, EngineeringEvent, Fact, Snapshot
 from forgepcb.receipts import CheckResult, Finding, Usage
-from forgepcb.rules import Fragment, Interval, Rule, Selector, Subject, View, precheck
+from forgepcb.rules import Fragment, Interval, Rule, Selector, Subject, View, precheck, stage_full
 from forgepcb.verification_queue import Request, VerificationQueue, from_activation
 
 
@@ -185,6 +185,46 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.gate(both)["state"], "READY_FOR_REVIEW")
         self.assertEqual(self.gate(both, unresolved=("extra:drift",))["state"], "BLOCKED")
         self.assertEqual(self.gate(both, observed_scene_ref="scene:2")["state"], "BLOCKED")
+
+    def test_r10a_incomplete_pass_blocks_independent_rule_and_queue_review(self):
+        rules = (rule(),)
+        job, = submit(self.q, rules)
+        self.q.claim()
+        partial = replace(result(job), gap="缺少必检波形")
+        self.assertEqual(self.q.finish(job.job_id, partial), "ACCEPTED")
+        self.assertEqual(stage_full(view(self.start), rules, receipts=(partial,))["gate"], "BLOCKED")
+        self.assertEqual(self.gate()["state"], "BLOCKED")
+        self.assertEqual(self.gate()["gaps"][0]["reason"], "receipt_coverage_incomplete")
+
+        last = self.q.request(job.request, retry=True)
+        self.q.claim()
+        self.q.finish(last.job_id, result(last))
+        self.assertEqual(self.gate()["state"], "READY_FOR_REVIEW")
+
+    def test_r10a_incomplete_pass_is_not_reused_across_unchanged_dependencies(self):
+        job, = submit(self.q, (rule(),))
+        self.q.claim()
+        self.assertEqual(self.q.finish(job.job_id, replace(result(job), gap="缺少热启动覆盖")),
+                         "ACCEPTED")
+        self.q.committed(event(self.start, snap("R13", title="B")))
+        current, = submit(self.q, (rule(),))
+        self.assertEqual(job.request.input_hash, current.request.input_hash)
+        self.assertFalse(self.q.reference(job.job_id, current.job_id))
+        self.assertEqual(self.q.get(current.job_id).state, "QUEUED")
+        self.assertEqual(self.gate()["state"], "BLOCKED")
+
+    def test_r10a_reused_violation_with_incomplete_coverage_remains_blocking(self):
+        job, = submit(self.q, (rule(),))
+        self.q.claim()
+        partial_fail = replace(result(job, "FAIL"), gap="缺少另一工况")
+        self.assertEqual(self.q.finish(job.job_id, partial_fail), "ACCEPTED")
+        self.assertEqual(self.gate()["gaps"][0]["reason"], "receipt_fail")
+        self.q.committed(event(self.start, snap("R13", title="B")))
+        current, = submit(self.q, (rule(),))
+        self.assertTrue(self.q.reference(job.job_id, current.job_id))
+        gate = self.gate()
+        self.assertEqual((gate["state"], gate["open_blocking"]), ("BLOCKED", 1))
+        self.assertEqual(gate["gaps"][0]["reason"], "receipt_fail")
 
     def test_rule_version_or_generation_change_requires_current_result(self):
         job, = submit(self.q, (rule(),))

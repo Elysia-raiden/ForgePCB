@@ -9,7 +9,7 @@ import re
 
 from .events import Decision
 from .project import canonical, digest
-from .receipts import SEVERITY
+from .receipts import SEVERITY, assess_evidence
 from .source_checks import Source
 
 
@@ -320,11 +320,13 @@ def reconcile(scope, *, proposer, document, native, mechanical=None):
         snapshot = binding.snapshot
         if ((snapshot.project_id, snapshot.revision, snapshot.fingerprint, binding.scope)
                 == (scope.project, scope.revision, scope.fingerprint, scope.selector)
-                and result.revision == scope.revision and result.key == (binding.check_id, binding.scope)
-                and _hex(binding.dependency_digest) and result.input_hash == binding.dependency_digest
-                and result.verdict in ("PASS", "FAIL")):
-            m = result.verdict
-            mechanical_evidence = result.evidence
+                and _hex(binding.dependency_digest)):
+            assessment = assess_evidence(result, revision=scope.revision,
+                                         key=(binding.check_id, binding.scope),
+                                         input_hash=binding.dependency_digest)
+            if assessment.effective_verdict in ("PASS", "FAIL"):
+                m = assessment.effective_verdict
+                mechanical_evidence = result.evidence
     verdict = "FAIL" if m == "FAIL" else "PASS" if m == "PASS" and review == "agree" else "UNKNOWN"
     return dict(verdict=verdict, review=review, mechanical=m,
                 review_inputs=tuple(r.input_hash for r in (d,n) if r),

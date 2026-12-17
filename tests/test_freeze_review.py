@@ -194,6 +194,11 @@ class FreezeReviewTests(unittest.TestCase):
         self.assertFalse(normal["freeze_authorized"])
         self.assertEqual(normal["evidence_class"],"synthetic")
         self.assertIn("real_tool_coverage", normal["not_verified"])
+        partial = replace(a[0], receipt=replace(a[0].receipt, gap="缺少必检覆盖"))
+        inadequate = reconcile(run(s, "incremental", [partial, *a[1:]], keys, usage=usage))
+        self.assertEqual(inadequate["state"], "HOLD")
+        self.assertFalse(inadequate["equivalent"])
+        self.assertIn(("quality", "not_pass", *partial.receipt.key), inadequate["problems"])
         for historical in (None, ("pending:unresolved-design-issue",)):
             self.assertEqual(reconcile(replace(inc,unresolved=historical))["state"],"HOLD")
         self.assertFalse(normal["comparable_cost"])

@@ -1,4 +1,7 @@
-"""只读比较同一工程的两份规范化事实，不从显示文字推断连接或修改原生文件。"""
+"""只读比较同一工程的两份规范化事实，不从显示文字推断连接或修改原生文件。
+
+逐父版的持久身份另见 `identity_history`；本模块两快照接口不读取历史。
+"""
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 
@@ -113,10 +116,8 @@ def compare(before: Snapshot, after: Snapshot):
     """
     if before.project_id != after.project_id:
         raise ValueError("不可跨工程认领身份")
-    issues, names, endpoints = [], [], []
-    result = dict(project_id=before.project_id, status="UNKNOWN", mappings=[], ambiguities=issues,
-                  name_changes=names, endpoint_changes=endpoints, package_changes=[], page_changes=[],
-                  unmatched_before=[], unmatched_after=[])
+    result = _report(before.project_id)
+    issues = result["ambiguities"]
     a, old = _index(before, "before", issues)
     b, new = _index(after, "after", issues)
     if issues:
@@ -144,6 +145,18 @@ def compare(before: Snapshot, after: Snapshot):
     if issues:
         return result
 
+    return _describe(before, after, a, b, left, right, matches, result)
+
+
+def _report(project_id):
+    return dict(project_id=project_id, status="UNKNOWN", mappings=[], ambiguities=[],
+                name_changes=[], endpoint_changes=[], package_changes=[], page_changes=[],
+                unmatched_before=[], unmatched_after=[])
+
+
+def _describe(before, after, a, b, left, right, matches, result):
+    """记录已给定映射的差异；本函数不负责取得映射或授予权限。"""
+    names, endpoints = result["name_changes"], result["endpoint_changes"]
     result["unmatched_before"] = [_key(k) for k in sorted(left)]
     result["unmatched_after"] = [_key(k) for k in sorted(right)]
     for kind, x, y in (("page", before.pages, after.pages), ("net", before.nets, after.nets)):

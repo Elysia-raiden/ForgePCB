@@ -10,7 +10,7 @@ import json
 from . import boundary, resources
 from .nets import unique_object
 from .project import digest
-from .receipts import CheckResult
+from .receipts import CheckResult, assess_evidence
 
 
 @dataclass(frozen=True)
@@ -205,13 +205,14 @@ def assess(candidate, limits: boundary.Boundary, required, *, cost: CostInputs,
 
     caps = digest([library, auxiliary])
     proof = reviewed.pinout if type(reviewed) is ReviewedHardware and reviewed.fingerprint == caps else None
-    if (type(proof) is not CheckResult or proof.key != ("source.pinout", candidate)
-            or proof.revision != limits.revision or proof.execution != "COMPLETED"
-            or "artifact:" + library["source"]["sha256"] not in proof.evidence):
+    if type(proof) is not CheckResult or "artifact:" + library["source"]["sha256"] not in proof.evidence:
         proof = None
-    if not proof or proof.verdict != "PASS":
-        verdict = "FAIL" if proof and proof.verdict == "FAIL" else "UNKNOWN"
-        result["hardware"] = dict(status=verdict, capabilities=caps, review=asdict(proof) if proof else None)
+    evidence = assess_evidence(proof, revision=limits.revision,
+                               key=("source.pinout", candidate)) if proof else None
+    if not evidence or evidence.effective_verdict != "PASS":
+        verdict = "FAIL" if evidence and evidence.effective_verdict == "FAIL" else "UNKNOWN"
+        review = asdict(proof) if evidence and evidence.validity not in ("STALE", "UNAVAILABLE") else None
+        result["hardware"] = dict(status=verdict, capabilities=caps, review=review)
         return finish("REJECT" if verdict == "FAIL" else "HOLD", "independent_review")
 
     _check_caps(auxiliary)

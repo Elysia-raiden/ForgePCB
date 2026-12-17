@@ -1,9 +1,10 @@
 import unittest
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
 from forgepcb import resources
-from forgepcb.receipts import CheckResult, Finding, ReceiptLog, Usage, from_assignment
+from forgepcb.receipts import CheckResult, Finding, ReceiptLog, Usage, assess_evidence, from_assignment
 
 
 DATA = Path(__file__).resolve().parents[1] / "examples" / "control"
@@ -28,7 +29,7 @@ class ReceiptTests(unittest.TestCase):
         lib = resources.read(DATA/"stm32g030f6p6.json")
         report = resources.solve(board, lib)
         self.assertTrue(report["rejected"])
-        receipt = from_assignment(report, "R1", "assignment:1")
+        receipt = from_assignment(report, "R1", "assignment:1", requirements=board)
         log = ReceiptLog("R1", [receipt.key])
         log.record(receipt)
         self.assertEqual(log.page()["verdict"], "PASS")
@@ -37,14 +38,96 @@ class ReceiptTests(unittest.TestCase):
         for patch in (dict(scope="pin_assignment_and_declared_modes"),
                       dict(execution_digest="bad"), dict(assignments={}), dict(status="FAIL")):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
-                from_assignment(report | patch, "R1", "assignment:2")
+                from_assignment(report | patch, "R1", "assignment:2", requirements=board)
         board["ports"]["console"]["instances"] = ["USART1"]
         blocked = resources.solve(board, lib)
         log.revise("R2")
-        log.record(from_assignment(blocked, "R2", "assignment:3"))
+        log.record(from_assignment(blocked, "R2", "assignment:3", requirements=board))
         self.assertEqual(log.page()["verdict"], "FAIL")
         self.assertEqual(log.page()["totals"]["blocking"], 1)
         self.assertEqual(log.page()["items"][0]["evidence"], ("assignment:3",))
+
+    def _assignment_recheck_case(self):
+        board = resources.read(DATA/"board.json")
+        lib = resources.read(DATA/"stm32g030f6p6.json")
+        blocked = deepcopy(board)
+        blocked["ports"]["console"]["instances"] = ["USART1"]
+        failed = from_assignment(resources.solve(blocked, lib), "R1", "assignment:conflict",
+                                 requirements=blocked)
+        return board, resources.solve(board, lib), failed
+
+    def _pending_assignment(self, failed):
+        log = ReceiptLog("R1", [failed.key])
+        log.record(failed)
+        self.assertEqual(log.page()["verdict"], "FAIL")
+        log.revise("R2")
+        self.assertEqual(log.page()["totals"]["blocking"], 1)
+        return log, failed.findings[0].finding_id
+
+    def test_r10a_a01_recheck_matches_independent_interface_role_set(self):
+        board, original, failed = self._assignment_recheck_case()
+        for case, missing, extra in (
+            ("normal", (), ()),
+            ("reordered", (), ()),
+            ("deleted", (("sensor", "SDA"),), ()),
+            ("renamed", (("sensor", "SDA"),), (("sensor", "invented"),)),
+            ("added", (), (("sensor", "invented"),)),
+        ):
+            with self.subTest(case=case):
+                report = deepcopy(original)
+                signals = report["assignments"]["sensor"]["signals"]
+                if case == "reordered":
+                    report["assignments"] = dict(reversed(tuple(report["assignments"].items())))
+                    report["assignments"]["sensor"]["signals"] = dict(reversed(tuple(signals.items())))
+                if case == "deleted":
+                    del signals["SDA"]
+                if case == "renamed":
+                    signals["invented"] = signals.pop("SDA")
+                if case == "added":
+                    signals["invented"] = deepcopy(signals["SDA"])
+                self.assertEqual(report["execution_digest"], original["execution_digest"])
+                log, fid = self._pending_assignment(failed)
+                receipt = from_assignment(report, "R2", f"assignment:{case}",
+                                          requirements=board, rechecked=(fid,))
+                self.assertEqual((receipt.verdict, receipt.gap), ("PASS", ""))
+                observed = assess_evidence(receipt)
+                self.assertEqual((observed.missing_roles, observed.extra_roles), (missing, extra))
+                log.record(receipt)
+                if missing or extra:
+                    self.assertEqual((observed.coverage, observed.validity, observed.effective_verdict),
+                                     ("INCOMPLETE", "INSUFFICIENT", "UNKNOWN"))
+                    self.assertEqual((log.page()["verdict"], log.page()["totals"]["blocking"]), ("UNKNOWN", 1))
+                    self.assertEqual(log.history[fid][-1]["state"], "pending")
+                else:
+                    self.assertEqual((observed.coverage, observed.validity, observed.effective_verdict),
+                                     ("COMPLETE", "VALID", "PASS"))
+                    self.assertEqual((log.page()["verdict"], log.page()["totals"]["blocking"]), ("PASS", 0))
+                    self.assertEqual(log.history[fid][-1]["state"], "resolved")
+
+    def test_r10a_a01_pass_requires_expected_roles_bound_to_report_requirements(self):
+        board, report, failed = self._assignment_recheck_case()
+        other = board | {"supply_mv": board["supply_mv"] + 1}  # 角色相同，但需求摘要不同
+        for case, requirements, validity, reason in (
+            ("missing", None, "INSUFFICIENT", "coverage_unverified"),
+            ("wrong_hash", other, "STALE", "requirements_mismatch"),
+            ("legacy", board, "INSUFFICIENT", "coverage_unverified"),
+        ):
+            with self.subTest(case=case):
+                log, fid = self._pending_assignment(failed)
+                receipt = from_assignment(report, "R2", "assignment:unbound",
+                                          requirements=requirements, rechecked=(fid,))
+                if case == "legacy":  # 旧形态的分配回执不能绕过适配器
+                    receipt = replace(receipt, role_coverage=None)
+                observed = assess_evidence(receipt)
+                self.assertEqual((observed.coverage, observed.validity, observed.effective_verdict, observed.reason),
+                                 ("UNKNOWN", validity, "UNKNOWN", reason))
+                self.assertEqual((observed.missing_roles, observed.extra_roles), (None, None))
+                log.record(receipt)
+                self.assertEqual((log.page()["verdict"], log.page()["totals"]["blocking"]), ("UNKNOWN", 1))
+                self.assertEqual(log.history[fid][-1]["state"], "pending")
+        observed = assess_evidence(failed)
+        self.assertEqual((observed.coverage, observed.validity, observed.effective_verdict),
+                         ("UNKNOWN", "VALID", "FAIL"))
 
     def test_count_before_paging_and_bind_cursor(self):
         issues = [problem(i) for i in range(5)] + [problem(5, "blocking")]
@@ -103,6 +186,45 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(self.log.history[f.finding_id][-1]["state"], "resolved")
         self.log.record(result(f, revision="R2"))
         self.assertEqual(self.log.notifications[-1]["event"], "reopened")
+
+    def test_r10a_incomplete_pass_does_not_close_historical_blocker(self):
+        f = problem(1, "blocking")
+        self.log.record(result(f))
+        self.log.revise("R2")
+        incomplete = result(revision="R2", rechecked=(f.finding_id,), gap="温升工况未复验")
+        self.log.record(incomplete)
+        page = self.log.page()
+        self.assertEqual((page["verdict"], page["totals"]["blocking"]), ("UNKNOWN", 1))
+        self.assertEqual(self.log.history[f.finding_id][-1]["state"], "pending")
+        self.assertEqual(self.log.records[-1], incomplete)
+        self.log.record(result(revision="R2", ref="trace:complete", rechecked=(f.finding_id,)))
+        self.assertEqual(self.log.history[f.finding_id][-1]["state"], "resolved")
+        self.assertEqual(self.log.page()["verdict"], "PASS")
+
+    def test_r10a_evidence_distinguishes_execution_coverage_freshness_and_conclusion(self):
+        passed = result(input_hash="bound:1")
+        failed = result(problem(1, "blocking"), gap="另一个工况尚未覆盖")
+        error = CheckResult("R1", "timing", "boot", "ERROR", "UNKNOWN", gap="timeout")
+        not_requested = CheckResult("R1", "timing", "boot", "NOT_REQUESTED", "NOT_REQUESTED")
+        cases = (
+            (passed, {}, ("COMPLETE", "VALID", "PASS")),
+            (replace(passed, gap="缺工况"), {}, ("INCOMPLETE", "INSUFFICIENT", "UNKNOWN")),
+            (failed, {}, ("INCOMPLETE", "VALID", "FAIL")),
+            (failed, {"revision": "R0"}, ("INCOMPLETE", "STALE", "UNKNOWN")),
+            (passed, {"input_hash": "bound:2"}, ("COMPLETE", "STALE", "UNKNOWN")),
+            (passed, {"key": ("timing", "warm")}, ("COMPLETE", "STALE", "UNKNOWN")),
+            (error, {}, ("UNKNOWN", "UNAVAILABLE", "UNKNOWN")),
+            (not_requested, {}, ("UNKNOWN", "UNAVAILABLE", "NOT_REQUESTED")),
+        )
+        for receipt, binding, expected in cases:
+            with self.subTest(receipt=receipt, binding=binding):
+                assessment = assess_evidence(receipt, **binding)
+                self.assertEqual((assessment.coverage, assessment.validity, assessment.effective_verdict), expected)
+                self.assertEqual((assessment.execution, assessment.reported_verdict, assessment.scope),
+                                 (receipt.execution, receipt.verdict, receipt.scope))
+        self.log.record(failed)
+        self.assertEqual(self.log.page()["verdict"], "FAIL")
+        self.assertEqual(self.log.page()["items"][0]["evidence"], failed.evidence)
 
     def test_errors_are_not_violations_and_missing_coverage_cannot_pass(self):
         error = CheckResult("R1", "timing", "boot", "ERROR", "UNKNOWN", gap="timeout")

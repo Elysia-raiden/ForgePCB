@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 
 from .events import Binding, EngineeringEvent, Snapshot, impact
 from .project import digest
-from .receipts import CheckResult
+from .receipts import CheckResult, assess_evidence
 
 
 VERSION = "r05a:1"
@@ -421,10 +421,16 @@ def stage_full(view: View, rules: tuple[Rule, ...], *, exceptions: tuple[Excepti
                 reason = "ambiguous_receipt"
             elif not current:
                 reason = "stale_receipt" if candidates else "missing_receipt"
-            elif current[0].execution == "COMPLETED" and current[0].verdict == "PASS":
-                continue
             else:
-                reason = "receipt_" + current[0].verdict.lower()
+                observed = assess_evidence(current[0])
+                if observed.effective_verdict == "PASS":
+                    continue
+                if observed.validity == "STALE":
+                    reason = "receipt_stale"
+                elif observed.reason == "coverage_incomplete":
+                    reason = "receipt_coverage_incomplete"
+                else:
+                    reason = "receipt_" + observed.effective_verdict.lower()
         gaps.append(dict(check_id=key[0], scope=key[1], reason=reason,
                          rule_id=row["rule_id"], source=row["source"],
                          object_id=row["object_id"], fragment_id=row["fragment_id"]))

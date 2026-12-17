@@ -7,6 +7,8 @@ from .project import digest
 
 SEVERITY = ("blocking", "important", "suggestion")
 CATEGORIES = ("DESIGN", "TOOL", "FALLBACK", "RESCUE", "CORE_CHANGE")
+ASSIGNMENT_KEY = ("assign", "pin_assignment")
+Role = tuple[str, str]  # 接口 ID、角色 ID
 
 
 def _name(value):
@@ -74,9 +76,42 @@ class Usage:
                 raise ValueError("计量值应为非负整数或未知")
 
 
+def _role_pairs(rows):
+    if not isinstance(rows, (tuple, list)):
+        raise ValueError("角色覆盖需要接口、角色二元组序列")
+    pairs = tuple(_names(pair) for pair in rows)
+    if any(len(pair) != 2 for pair in pairs) or len(set(pairs)) != len(pairs):
+        raise ValueError("角色覆盖需要无重复的接口、角色二元组")
+    return tuple(sorted(pairs))
+
+
+@dataclass(frozen=True)
+class RoleCoverage:
+    """独立需求绑定的预期角色，与分配报告实际给出的角色。None 表示不可核实。"""
+
+    reported_requirements_hash: str
+    expected_requirements_hash: str | None
+    required: tuple[Role, ...] | None
+    observed: tuple[Role, ...] | None
+
+    def __post_init__(self):
+        _name(self.reported_requirements_hash)
+        if self.required is None:
+            if self.expected_requirements_hash is not None:
+                raise ValueError("预期角色与需求摘要必须一并提供")
+        else:
+            _name(self.expected_requirements_hash)
+            required = _role_pairs(self.required)
+            if not required:
+                raise ValueError("独立预期角色不能为空")
+            object.__setattr__(self, "required", required)
+        if self.observed is not None:
+            object.__setattr__(self, "observed", _role_pairs(self.observed))
+
+
 @dataclass(frozen=True)
 class CheckResult:
-    """ERROR 是执行异常，不是设计 FAIL。只有明确复验的问题可由 PASS 关闭。"""
+    """保留检查器的原始声明；消费证据前使用 assess_evidence。"""
     revision: str
     check_id: str
     scope: str
@@ -89,6 +124,7 @@ class CheckResult:
     input_hash: str = "UNKNOWN"
     output_hash: str = "UNKNOWN"
     usage: Usage = Usage()
+    role_coverage: RoleCoverage | None = None
 
     def __post_init__(self):
         _names((self.revision, self.check_id, self.scope, self.input_hash, self.output_hash))
@@ -103,6 +139,8 @@ class CheckResult:
         object.__setattr__(self, "findings", tuple(self.findings))
         if not isinstance(self.usage, Usage) or not all(isinstance(f, Finding) for f in self.findings):
             raise ValueError("问题或计量类型无效")
+        if self.role_coverage is not None and not isinstance(self.role_coverage, RoleCoverage):
+            raise ValueError("角色覆盖类型无效")
         if self.verdict in ("PASS", "FAIL") and not self.evidence:
             raise ValueError("确定结论需要证据")
         if bool(self.findings) != (self.verdict == "FAIL"):
@@ -115,8 +153,88 @@ class CheckResult:
         return (self.check_id, self.scope)
 
 
-def from_assignment(report, revision, evidence_ref, *, rechecked=(), usage=Usage()):
-    """接收 resources.solve 的原始结果；不把淘汰候选或固件声明当成分配违规。"""
+@dataclass(frozen=True)
+class EvidenceAssessment:
+    """原始执行与结论、声明范围、覆盖和当前可采信性分列。"""
+
+    execution: str
+    reported_verdict: str
+    scope: str
+    coverage: str
+    validity: str
+    effective_verdict: str
+    reason: str
+    missing_roles: tuple[Role, ...] | None = None
+    extra_roles: tuple[Role, ...] | None = None
+
+
+def assess_evidence(
+    result: CheckResult, *, revision: str | None = None,
+    key: tuple[str, str] | None = None, input_hash: str | None = None,
+) -> EvidenceAssessment:
+    """判定当前范围可采信的结论，不改写原始回执。
+
+    资源分配须比较绑定同一需求的预期角色与观察角色，不能只看空 gap；
+    尚未接入结构化覆盖的检查仍沿用原作用域契约。覆盖不足不能证明通过，
+    也不会撤销仍绑定当前输入的已证实违规。
+    """
+    roles = result.role_coverage
+    wrong_requirements = (roles is not None and roles.expected_requirements_hash is not None
+                          and roles.expected_requirements_hash != roles.reported_requirements_hash)
+    missing = extra = None
+    if roles and not wrong_requirements and roles.required is not None and roles.observed is not None:
+        required, observed = set(roles.required), set(roles.observed)
+        missing = tuple(sorted(required - observed))
+        extra = tuple(sorted(observed - required))
+    coverage = "UNKNOWN"
+    if result.execution == "COMPLETED" and result.verdict != "STALE":
+        if result.gap or missing or extra:
+            coverage = "INCOMPLETE"
+        elif (missing is not None or (roles is None and result.key != ASSIGNMENT_KEY
+                                     and result.verdict in ("PASS", "FAIL"))):
+            coverage = "COMPLETE"
+
+    def outcome(validity, verdict, reason):
+        return EvidenceAssessment(result.execution, result.verdict, result.scope, coverage,
+                                  validity, verdict, reason, missing, extra)
+
+    if ((revision is not None and result.revision != revision)
+            or (key is not None and result.key != key)
+            or (input_hash is not None and result.input_hash != input_hash)
+            or result.verdict == "STALE"):
+        return outcome("STALE", "UNKNOWN", "stale_or_wrong_binding")
+    if wrong_requirements:
+        return outcome("STALE", "UNKNOWN", "requirements_mismatch")
+    if result.execution == "ERROR":
+        return outcome("UNAVAILABLE", "UNKNOWN", "tool_error")
+    if result.execution == "NOT_REQUESTED":
+        return outcome("UNAVAILABLE", "NOT_REQUESTED", "not_requested")
+    if result.verdict == "FAIL":
+        return outcome("VALID", "FAIL", "confirmed_violation")
+    if coverage == "INCOMPLETE":
+        return outcome("INSUFFICIENT", "UNKNOWN", "coverage_incomplete")
+    if result.verdict == "PASS":
+        if coverage == "COMPLETE":
+            return outcome("VALID", "PASS", "complete_pass")
+        return outcome("INSUFFICIENT", "UNKNOWN", "coverage_unverified")
+    return outcome("INSUFFICIENT", "UNKNOWN", "conclusion_unknown")
+
+
+def _required_roles(requirements):
+    ports = requirements.get("ports") if isinstance(requirements, dict) else None
+    if not isinstance(ports, dict) or not ports:
+        raise ValueError("独立需求缺少接口声明")
+    pairs = []
+    for name, port in ports.items():
+        signals = port.get("signals") if isinstance(port, dict) else None
+        if not isinstance(signals, dict) or not signals:
+            raise ValueError(f"{name} 的独立需求角色为空或不是映射")
+        pairs.extend((name, role) for role in signals)
+    return tuple(pairs)
+
+
+def from_assignment(report, revision, evidence_ref, *, requirements=None, rechecked=(), usage=Usage()):
+    """接收原始分配结果；requirements 来自求解报告之外的需求输入，可缺省但不能据此通过。"""
     run = report.get("execution")
     if (report.get("scope") != "pin_assignment" or not isinstance(run, dict)
             or digest(run) != report.get("execution_digest")
@@ -127,6 +245,7 @@ def from_assignment(report, revision, evidence_ref, *, rechecked=(), usage=Usage
     if not ports or status not in ("PASS", "FAIL"):
         raise ValueError("缺少端口或分配结论")
     findings = ()
+    observed = None
     if status == "FAIL":
         if "assignments" in report or not report.get("rejected"):
             raise ValueError("无解回执与证据不符")
@@ -134,12 +253,20 @@ def from_assignment(report, revision, evidence_ref, *, rechecked=(), usage=Usage
     else:
         assignments = report.get("assignments")
         if (not isinstance(assignments, dict) or set(assignments) != set(ports)
-                or any(not isinstance(v, dict) or not v.get("instance") or not v.get("signals")
+                or any(not isinstance(v, dict) or not v.get("instance") or not isinstance(v.get("signals"), dict)
                        for v in assignments.values())):
             raise ValueError("分配结果不完整")
-    return CheckResult(revision, "assign", "pin_assignment", "COMPLETED", status,
+        if any(not isinstance(signal, dict) or not signal
+               for assignment in assignments.values() for signal in assignment["signals"].values()):
+            raise ValueError("缺少有效的角色分配记录")
+        observed = tuple((name, role) for name, assignment in assignments.items()
+                         for role in assignment["signals"])
+    required = _required_roles(requirements) if requirements is not None else None
+    coverage = RoleCoverage(run["requirements"], digest(requirements) if required is not None else None,
+                            required, observed)
+    return CheckResult(revision, *ASSIGNMENT_KEY, "COMPLETED", status,
                        (evidence_ref,), findings, rechecked, input_hash=digest(run),
-                       output_hash=digest(report), usage=usage)
+                       output_hash=digest(report), usage=usage, role_coverage=coverage)
 
 
 class ReceiptLog:
@@ -174,12 +301,14 @@ class ReceiptLog:
             raise ValueError("检查或范围不属于此批")
         seq = len(self.records) + 1
         self.records.append(result)
-        if result.revision != self.revision or result.verdict == "STALE":
+        assessment = assess_evidence(result, revision=self.revision)
+        if assessment.validity == "STALE":
             return seq
         self._latest[result.key] = result
         if result.execution == "ERROR":
             self.notifications.append(dict(sequence=seq, event="tool_error", check=result.key))
-        for fid in result.rechecked:
+        verified_rechecks = result.rechecked if assessment.effective_verdict == "PASS" else ()
+        for fid in verified_rechecks:
             if result.key in self._active.get(fid, {}):
                 del self._active[fid][result.key]
                 state = "partial"
@@ -233,7 +362,7 @@ class ReceiptLog:
         if any(r.revision == self.revision for group in self._active.values() for r, _, _ in group.values()):
             verdict = "FAIL"
         elif (self.required and not ordered and self._latest.keys() == self.required
-              and all(r.verdict == "PASS" for r in self._latest.values())):
+              and all(assess_evidence(r).effective_verdict == "PASS" for r in self._latest.values())):
             verdict = "PASS"
         return dict(revision=self.revision, verdict=verdict,
                     errors=sum(r.execution == "ERROR" for r in self._latest.values()),

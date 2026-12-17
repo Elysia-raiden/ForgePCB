@@ -149,7 +149,21 @@ class SelectionTests(unittest.TestCase):
         bad = s.verify("r1","group-A",artifact=RAW,assertion=TABLE,reviewed_hash=TABLE.fingerprint,
                        extraction=swapped,withdrawn=False)
         self.assertEqual(assess(reviewed=replace(proof,pinout=bad))["status"], "REJECT")
+        incomplete_failure = replace(bad, gap="其余引脚尚未复核")
+        report = assess(reviewed=replace(proof, pinout=incomplete_failure))
+        self.assertEqual((report["status"], report["hardware"]["status"]), ("REJECT", "FAIL"))
         self.assertEqual(assess(solver_budget=1)["reason"], "search_budget")
+
+    def test_r10a_incomplete_pinout_pass_does_not_authorize_selection(self):
+        firmware = export()
+        self.assertEqual(assess(firmware=firmware)["status"], "CANDIDATE")
+        partial = replace(PINOUT, gap="物理脚序覆盖不全")
+        proof = sel.ReviewedHardware(digest([LIB, AUX]), partial)
+        report = assess(reviewed=proof, firmware=firmware)
+        self.assertEqual((report["status"], report["reason"]), ("HOLD", "independent_review"))
+        self.assertEqual(report["hardware"]["status"], "UNKNOWN")
+        self.assertEqual(report["hardware"]["review"]["gap"], partial.gap)
+        self.assertEqual(report["firmware"]["status"], "NOT_REQUESTED")
 
     def test_coverage_missing_never_infers_capacity(self):
         caps = deepcopy(AUX)

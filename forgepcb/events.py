@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .project import digest
-from .receipts import CheckResult
+from .receipts import CheckResult, assess_evidence
 
 
 def _ids(values):
@@ -226,7 +226,7 @@ class EventLog:
 
     def receive(self, sent: Binding, current: Binding, result: CheckResult, *,
                 applicable: bool, cancelled: bool):
-        """旧版只能归档；即便依赖相同，晚到结果也不能直接写入新版。"""
+        """签收只确认归属，不确认覆盖或工程结论；旧版及晚到结果只能归档。"""
         reason = None
         if self._gap:
             reason = "sequence_gap"
@@ -240,7 +240,7 @@ class EventLog:
             reason = "snapshot_or_request_changed"
         elif result.key != (sent.check_id, sent.scope) or result.input_hash != sent.dependency_digest:
             reason = "dependency_mismatch"
-        elif result.verdict == "STALE":
+        elif assess_evidence(result).validity == "STALE":
             reason = "stale_result"
         if reason:
             return Decision("STALE", reason, sent, result)
@@ -249,15 +249,16 @@ class EventLog:
         return decision
 
     def reference(self, accepted: Decision, current: Binding, *, applicable: bool, cancelled: bool):
-        """只允许引用先前已签收的完整证据；中间发生过相关变更也需复验。"""
+        """仅引用已签收的有效结论，保留原覆盖；中间有相关变更仍须复验。"""
         old, result = accepted.binding, accepted.result
         if (self._gap or applicable is not True or cancelled is not False
                 or self._heads.get(current.snapshot.snapshot_kind) != current.snapshot):
             return Decision("STALE", "not_current", current, result)
-        if (accepted not in self._accepted or result.verdict not in ("PASS", "FAIL")
-                or old.generation >= current.generation or old.dependency_digest is None
+        if (accepted not in self._accepted or old.generation >= current.generation
+                or old.dependency_digest is None
                 or result.input_hash != old.dependency_digest
-                or old.dependency_digest != current.dependency_digest):
+                or old.dependency_digest != current.dependency_digest
+                or assess_evidence(result).effective_verdict not in ("PASS", "FAIL")):
             return Decision("STALE", "not_reusable", current, result)
         # 同域沿已验证的父链回溯；根本身或任一上游变化都在观察集内。
         cursor = current.snapshot
