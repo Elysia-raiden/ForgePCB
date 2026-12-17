@@ -1,4 +1,4 @@
-"""双层小板路由。使用顶面矩形 SMD 焊盘和贯通过孔，所有几何以 mil 计。"""
+"""双层小板路由。使用矩形 SMD 焊盘（默认仅顶面）和贯通过孔，所有几何以 mil 计。"""
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -39,10 +39,11 @@ def obstacles(pads, paths, vias, net, width, rules):
         return hypot(d,half_step) if rules.tight_bounds else d+half_step
     r = width/2
     vr = rules.diameter/2
-    for name, x, y, w, h in pads:
+    for pad in pads:
+        name, x, y, w, h, side = clearance.Pad(*pad)
         no_via.update(cells(x, y, w/2, h/2, vr+gap, step))
         if name != net:
-            blocked.update((i, j, 1) for i, j in cells(x, y, w/2, h/2, r+gap+half_step, step))
+            blocked.update((i, j, side) for i, j in cells(x, y, w/2, h/2, r+gap+half_step, step))
     for name, other_width, points in paths:
         if name == net:
             continue
@@ -81,11 +82,15 @@ def tracks(paths, step):
     return result
 
 
-def route(board, geometry, widths, order, rules=Rules(), *, escape=None, via_cost=280000):
+def route(board, geometry, widths, order, rules=Rules(), *, escape=None, via_cost=280000,
+          two_sided_smd=False):
     """escape 接受逐脚 EscapePlan 或旧双列 Escape；位号字典仅供未标注身份的几何。
 
     逐脚通道默认不预留孔位；旧双列仍保留交错孔位。引出不创建强制铜段。
-    实际走线和过孔在声明模式下仍须通过连续净距终检。
+    two_sided_smd=True 开启双面轴对齐矩形焊盘（板坐标，整数层 1/2，无孔）。
+    每个焊盘仅接受 num、net（字符串）、boardAt、width、height、layer、hole（空或零），
+    以及可选 shape（rect 或 RECT）；不推断、旋转或镜像。旧双列目标仍限顶面。
+    双面模式即使无引出也做连续净距及连通终检。
     """
     if (not isinstance(board, Mapping) or board.get("layers") != 2 or not isinstance(geometry, Mapping)
             or not isinstance(geometry.get("units"), Mapping) or geometry["units"].get("pcb") != "mil"):
@@ -95,7 +100,8 @@ def route(board, geometry, widths, order, rules=Rules(), *, escape=None, via_cos
     step = rules.step
     if type(step) is not int or step <= 0:
         raise ValueError("网格步长必须为正整数")
-    parts, plans = bind_escape(board, geometry.get("footprints"), widths, rules, escape)
+    parts, plans = bind_escape(board, geometry.get("footprints"), widths, rules, escape,
+                               two_sided_smd=two_sided_smd)
     margin = ceil((rules.edge+max(rules.diameter, max(widths.values()))/2)/step)
     bounds = margin, margin, floor(board["width"]/step)-margin, floor(board["height"]/step)-margin
     pads, paths, vias, stats = [], [], [], {}
@@ -111,21 +117,23 @@ def route(board, geometry, widths, order, rules=Rules(), *, escape=None, via_cos
             rows = sorted({pad["boardAt"][1] for pad in part["pads"]})
         label = part.get("ref", part.get("native_id"))
         for pad in part["pads"]:
-            if pad["layer"] != 1 or pad["hole"] or pad["net"] not in widths:
+            side = pad["layer"]
+            if (type(side) is not int or (side != 1 and (not two_sided_smd or escape_steps))
+                    or pad["hole"] or pad["net"] not in widths):
                 raise ValueError(f"{label} 的焊盘层、孔或网络不受支持")
             x, y = pad["boardAt"]
             net, w, h = pad["net"], pad["width"], pad["height"]
             i, j = round(x/step), round(y/step)
             if abs(x-i*step)+widths[net]/2 > w/2 or abs(y-j*step)+widths[net]/2 > h/2:
                 raise ValueError(f"{label}.{pad['num']} 无法接入网格，请减小步长")
-            pads.append((net, x, y, w, h))
+            pads.append(clearance.Pad(net, x, y, w, h, side))
             if escape_steps:
                 direction = 1 if x == columns[0] else -1
                 length = escape_steps+6*(rows.index(y)%2)
                 stub = [(i+direction*k,j,1) for k in range(length+1)]
                 corridors.append((net,widths[net],stub))
                 reserve.append((net,stub[-1][0],j))
-            endpoints[net].add((i, j, 1))
+            endpoints[net].add((i, j, side))
     add_reservations(plans, pads, corridors, reserve, widths, rules, board)
     for net in order:
         if len(endpoints[net]) < 2:
@@ -167,5 +175,7 @@ def route(board, geometry, widths, order, rules=Rules(), *, escape=None, via_cos
     if isinstance(escape, (tuple, list)):
         # 搜索不检查同网焊盘间距。用稳定键作终检诊断，不要求或修改显示位号。
         checked = [dict(p, ref=(tuple(p["instance"]), p["native_id"])) for p, _ in parts]
-        clearance.verify(board, dict(footprints=checked), lines, holes, rules)
+        geometry = dict(geometry, footprints=checked)
+    if two_sided_smd or isinstance(escape, (tuple, list)):
+        clearance.verify(board, geometry, lines, holes, rules, two_sided_smd=two_sided_smd)
     return lines, holes, stats

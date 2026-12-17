@@ -1,9 +1,8 @@
 """逐脚引出的输入适配；只解析当前几何，不按别名、显示文字或遍历次序猜测身份。"""
 from collections.abc import Mapping
 from dataclasses import dataclass
-from math import isfinite
 
-from .clearance import Copper
+from .clearance import Copper, Pad, finite, validate_pads
 from .search import DIRECTIONS
 
 
@@ -79,13 +78,15 @@ def _steps(value):
     return value
 
 
-def bind(board, footprints, widths, rules, escape):
+def bind(board, footprints, widths, rules, escape, *, two_sided_smd=False):
     """返回旧双列输入和已核对的逐脚声明；旧位号字典仅限未标注稳定身份的几何。"""
     if footprints is None:
         raise ValueError("缺少封装几何")
-    if escape is None or (isinstance(escape, Mapping) and not escape):
+    no_escape = escape is None or (isinstance(escape, Mapping) and not escape)
+    if two_sided_smd is not False or not no_escape:
+        _validate(board, footprints, widths, rules, two_sided_smd)
+    if no_escape:
         return [(part, 0) for part in footprints], []
-    _validate(board, footprints, widths, rules)
     legacy = isinstance(escape, Mapping)
     parts, pins, plans = {}, {}, []
     for part in footprints:
@@ -138,7 +139,7 @@ def _pair(value, valid):
 def _plan(key, pad, ep, step):
     label = (*key, ep.pin)
     if (type(ep.layer) is not int or ep.layer != pad["layer"]
-            or not _pair(ep.start, _finite) or tuple(ep.start) != tuple(pad["boardAt"])):
+            or not _pair(ep.start, finite) or tuple(ep.start) != tuple(pad["boardAt"])):
         raise ValueError(f"引出端点起点或层与焊盘不符：{label}")
     if not _pair(ep.direction, lambda v: type(v) is int) or tuple(ep.direction) not in DIRECTIONS:
         raise ValueError(f"引出方向须为八邻域单位向量：{label}")
@@ -147,7 +148,7 @@ def _plan(key, pad, ep, step):
     count = _steps(ep.steps)
     start = tuple(round(v/step) for v in ep.start)
     end = tuple(a + d*count for a, d in zip(start, ep.direction))
-    if not _pair(ep.end, _finite) or tuple(ep.end) != tuple(v*step for v in end):
+    if not _pair(ep.end, finite) or tuple(ep.end) != tuple(v*step for v in end):
         raise ValueError(f"引出终点与起点、方向或步数不符：{label}")
     return label, ep.net, ep.layer, start, end, tuple(ep.direction), count, ep.reserve_via
 
@@ -169,16 +170,14 @@ def add_reservations(plans, pads, corridors, reserves, widths, rules, board):
         return Copper(net, 3, name, (xy(point),), radius)
 
     def blocked(a, b):
-        return (a.net != b.net or (a.layer == b.layer == 3)) and a.gap(b) < gap
+        return (a.layer & b.layer and (a.net != b.net or a.layer == b.layer == 3)
+                and a.gap(b) < gap)
 
     def edge_violation(shape):
         return any(min(x, y, board["width"]-x, board["height"]-y) < rules.edge + shape.radius
                    for x, y in shape.vertices)
 
-    pad_shapes = [
-        Copper(net, 1, "焊盘", ((x-w/2, y-h/2), (x+w/2, y-h/2), (x+w/2, y+h/2), (x-w/2, y+h/2)), 0)
-        for net, x, y, w, h in pads
-    ]
+    pad_shapes = [Pad(*pad).copper("焊盘") for pad in pads]
     # 旧双列通道和孔位仍按原契约生成；有逐脚声明时才做以下新增预检。
     others = [line(net, width, points[0], points[-1], points[0][2], "旧双列预留")
               for net, width, points in corridors]
@@ -188,7 +187,8 @@ def add_reservations(plans, pads, corridors, reserves, widths, rules, board):
         shapes = [channel, via(net, end, str(name))] if reserve_via else [channel]
         if any(map(edge_violation, shapes)):
             raise ValueError(f"引出通道或预留孔板边净距不足：{name}")
-        if any((shape.layer == 3 or shape.net != pad.net) and shape.gap(pad) < gap
+        if any(shape.layer & pad.layer and (shape.layer == 3 or shape.net != pad.net)
+               and shape.gap(pad) < gap
                for shape in shapes for pad in pad_shapes) or any(
                 blocked(shape, other) for shape in shapes for other in others):
             raise ValueError(f"引出受阻或净距不足：{name}")
@@ -201,39 +201,18 @@ def add_reservations(plans, pads, corridors, reserves, widths, rules, board):
             reserves.append((net, u, v))
 
 
-def _finite(value):
-    try:
-        return type(value) in (int, float) and isfinite(value)
-    except OverflowError:
-        return False
-
-
-def _validate(board, footprints, widths, rules):
-    """检查引出所依赖的尺寸，避免坏坐标进入取整或障碍膨胀。"""
-    if (not widths or not all(_finite(d) and d > 0 for d in (
-            board.get("width"), board.get("height"), rules.diameter, rules.drill, *widths.values()))
-            or rules.drill >= rules.diameter
-            or not all(_finite(d) and d >= 0 for d in (rules.edge, rules.clearance))):
-        raise ValueError("引出板框或布线规则尺寸无效")
-    if not isinstance(footprints, (list, tuple)):
-        raise ValueError("缺少引出封装")
+def _validate(board, footprints, widths, rules, two_sided_smd):
+    """先检查物理几何，再检查每层各自的网格落点。"""
+    validate_pads(board, footprints, rules, two_sided_smd=two_sided_smd)
+    if not widths or not all(finite(w) and w > 0 for w in widths.values()):
+        raise ValueError("布线宽度无效")
     occupied = set()
     for part in footprints:
-        pads = part.get("pads") if isinstance(part, Mapping) else None
-        if not isinstance(pads, (list, tuple)) or not pads:
-            raise ValueError("缺少引出焊盘")
-        for pad in pads:
-            xy = pad.get("boardAt") if isinstance(pad, Mapping) else None
-            if not isinstance(xy, (list, tuple)) or len(xy) != 2 or not all(map(_finite, xy)):
-                raise ValueError("引出焊盘坐标无效")
-            if (type(pad.get("layer")) is not int or pad["layer"] != 1 or pad.get("hole", True) not in (None, 0)
-                    or _text(pad.get("net")) not in widths):
-                raise ValueError("引出焊盘层、孔或网络不受支持")
-            for pos, size in zip(xy, ("width", "height")):
-                d = pad.get(size)
-                if not _finite(d) or d <= 0 or min(pos, board[size]-pos) < rules.edge+d/2:
-                    raise ValueError("引出焊盘尺寸或板边净距无效")
-            cell = tuple(round(v/rules.step) for v in xy)
+        for pad in part["pads"]:
+            if pad["net"] not in widths:
+                raise ValueError("引出焊盘网络不受支持")
+            x, y = pad["boardAt"]
+            cell = round(x/rules.step), round(y/rules.step), pad["layer"]
             if cell in occupied:
                 raise ValueError("引出焊盘网格端点重合")
             occupied.add(cell)

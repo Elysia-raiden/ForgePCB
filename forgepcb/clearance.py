@@ -1,7 +1,9 @@
 """小板终检：独立于搜索网格，直接比较连续的线段、圆盘和轴对齐矩形（mil）。"""
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import combinations
 from math import hypot, isfinite
+from typing import NamedTuple
 
 
 def point_distance(p, a, b):
@@ -46,22 +48,105 @@ class Copper:
                    for c,d in other.edges()) - self.radius-other.radius
 
 
-def verify(board, geometry, tracks, vias, rules):
+class Pad(NamedTuple):
+    """板坐标轴对齐矩形。仅历史五元组内部接口省略层时取顶面。"""
+    net: str
+    x: float
+    y: float
+    width: float
+    height: float
+    layer: int = 1
+
+    def copper(self, name):
+        x, y, w, h = self.x, self.y, self.width/2, self.height/2
+        return Copper(self.net, self.layer, name,
+                      ((x-w,y-h), (x+w,y-h), (x+w,y+h), (x-w,y+h)), 0)
+
+
+def finite(value):
+    try:
+        return type(value) in (int, float) and isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _point(xy):
+    return isinstance(xy, (tuple, list)) and len(xy) == 2 and all(map(finite, xy))
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_pads(board, footprints, rules, *, two_sided_smd):
+    """在取整和连续终检前核对矩形模型。此处不把层号当成贯通孔掩码。"""
+    if type(two_sided_smd) is not bool:
+        raise ValueError("双面贴片能力须显式为布尔值")
+    if (not isinstance(board, Mapping) or (two_sided_smd and (
+            type(board.get("layers")) is not int or board["layers"] != 2))
+            or not all(finite(d) and d > 0 for d in (
+                board.get("width"), board.get("height"), rules.diameter, rules.drill))
+            or rules.drill >= rules.diameter
+            or not all(finite(d) and d >= 0 for d in (rules.edge, rules.clearance))):
+        raise ValueError("板框或布线规则尺寸无效")
+    if not isinstance(footprints, (list, tuple)) or (two_sided_smd and not footprints):
+        raise ValueError("缺少封装")
+    for part in footprints:
+        pads = part.get("pads") if isinstance(part, Mapping) else None
+        if not isinstance(pads, (list, tuple)) or not pads:
+            raise ValueError("缺少焊盘")
+        for pad in pads:
+            if not isinstance(pad, Mapping) or not _point(pad.get("boardAt")):
+                raise ValueError("焊盘坐标无效")
+            layer = pad.get("layer")
+            if (type(layer) is not int or layer not in ((1, 2) if two_sided_smd else (1,))
+                    or pad.get("hole", True) not in (None, 0) or not _text(pad.get("net"))):
+                raise ValueError("焊盘层、孔或网络不受支持")
+            if two_sided_smd and (
+                    pad.keys() - {"num", "net", "boardAt", "width", "height", "layer", "hole", "shape"}
+                    or pad.get("shape", "rect") not in ("rect", "RECT")
+                    or (pad["hole"] is not None and not finite(pad["hole"]))
+                    or not _text(pad.get("num"))):
+                raise ValueError("双面模式仅支持带脚号的轴对齐矩形贴片焊盘")
+            for pos, size in zip(pad["boardAt"], ("width", "height")):
+                d = pad.get(size)
+                if not finite(d) or d <= 0 or min(pos, board[size]-pos) < rules.edge+d/2:
+                    raise ValueError("焊盘尺寸或板边净距无效")
+
+
+def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
+    """按实际铜层验净距和连通；仅显式双面模式允许底面矩形焊盘。"""
+    if two_sided_smd is not False:
+        if (not isinstance(geometry, Mapping) or not isinstance(geometry.get("units"), Mapping)
+                or geometry["units"].get("pcb") != "mil"):
+            raise ValueError("仅支持 mil 几何")
+        validate_pads(board, geometry.get("footprints"), rules, two_sided_smd=two_sided_smd)
     shapes = []
-    for part in geometry["footprints"]:
+    for index, part in enumerate(geometry["footprints"]):
         for p in part["pads"]:
             x, y = p["boardAt"]
-            w, h = p["width"]/2, p["height"]/2
-            if p["layer"] != 1 or p["hole"] or not (w > 0 and h > 0):
+            pad = Pad(p["net"], x, y, p["width"], p["height"], p["layer"])
+            if not two_sided_smd and (type(pad.layer) is not int or pad.layer != 1
+                                      or p["hole"] or not (pad.width > 0 and pad.height > 0)):
                 raise ValueError("仅支持顶层矩形贴片焊盘")
-            shapes.append(Copper(p["net"], 1, f"{part['ref']}.{p['num']}",
-                                 ((x-w,y-h), (x+w,y-h), (x+w,y+h), (x-w,y+h)), 0))
+            label = part.get("ref", index) if two_sided_smd else part["ref"]
+            shapes.append(pad.copper(f"{label}.{p['num']}"))
     for i, t in enumerate(tracks):
+        if two_sided_smd and (not isinstance(t, Mapping) or not _text(t.get("net"))
+                              or set(t) != {"net", "points", "layer", "width"}
+                              or not isinstance(t.get("points"), (tuple, list))
+                              or len(t["points"]) != 2 or not all(map(_point, t["points"]))
+                              or type(t.get("layer")) is not int or not finite(t.get("width"))):
+            raise ValueError("线段坐标、尺寸或层错误")
         a, b = t["points"]
-        if a == b or t["layer"] not in (1, 2) or not t["width"] > 0:
+        if tuple(a) == tuple(b) or t["layer"] not in (1, 2) or not t["width"] > 0:
             raise ValueError("线段尺寸或层错误")
         shapes.append(Copper(t["net"], t["layer"], f"走线{i}", (a, b), t["width"]/2))
     for i, v in enumerate(vias):
+        if two_sided_smd and (not isinstance(v, Mapping) or set(v) != {"net", "at", "diameter", "drill"}
+                              or not _point(v["at"]) or not _text(v["net"])
+                              or not finite(v["diameter"]) or not finite(v["drill"])):
+            raise ValueError("仅支持标准贯通孔")
         if v["diameter"] != rules.diameter or v["drill"] != rules.drill:
             raise ValueError("过孔规格错误")
         shapes.append(Copper(v["net"], 3, f"过孔{i}", (v["at"],), v["diameter"]/2))
@@ -80,7 +165,7 @@ def verify(board, geometry, tracks, vias, rules):
         gap = a.gap(b)
         # 即便同网也不允许孔落焊盘或孔间距不足；两个独立焊盘不能重叠。
         if a.net != b.net or (len(a.vertices) != 2 and len(b.vertices) != 2):
-            if gap < rules.clearance:
+            if gap < rules.clearance or (two_sided_smd and gap == 0):
                 raise ValueError(f"{a.name}/{b.name} 净距不足：{gap:.4f} mil")
             closest = gap if closest is None else min(closest, gap)
         elif gap < 0 and groups[i] != groups[j]:
