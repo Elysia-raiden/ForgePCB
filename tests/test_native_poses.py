@@ -30,6 +30,17 @@ def attribute(parent, key, value, *, ticket=1, locator=None):
     return record("ATTR", locator or (parent+":"+key), dict(parentId=parent, key=key, value=value), ticket)
 
 
+def libraries():
+    # 各文档独立使用局部 ID：库中的 board-b 和 CANVAS 都不是 PCB 对象。
+    symbol = doc("SYMBOL", "symbol") + record("PART", "board-b", {"name": "simple"})
+    footprint = (doc("FOOTPRINT", "footprint")
+                 + record("CANVAS", "CANVAS", dict(originX=0, originY=0, unit="mil"))
+                 + record("PAD", "e6", dict(num="01", centerX=0, centerY=0, layerId=1)))
+    device = doc("DEVICE", "device") + record("META", "meta", {
+        "attributes": {"Symbol": "symbol", "Footprint": "footprint"}})
+    return symbol, footprint, device
+
+
 def rows(*, top=None, bottom=None):
     # 保存原生字段不是导出脚本 JSON；测试分别模拟两种来源。
     a = dict(x=125, y=-40.5, angle=270, layerId=1, locked=False, attrs={"Unique ID": "uid-01"})
@@ -68,9 +79,9 @@ class NativePoseTests(unittest.TestCase):
         self.keep = {"X9": "uid-01", "K3": "uid-1"}
         self.write_board()
 
-    def write_board(self, body=None, *, header="p-b", last=""):
+    def write_board(self, body=None, *, header="p-b", first="", last=""):
         body = rows() if body is None else body
-        self.board.write_bytes((doc("PCB", header)+"".join(body)+last).encode("utf-8-sig"))
+        self.board.write_bytes((first+doc("PCB", header)+"".join(body)+last).encode("utf-8-sig"))
         return self.fingerprint()
 
     def fingerprint(self):
@@ -189,7 +200,7 @@ class NativePoseTests(unittest.TestCase):
     def test_native_tickets_and_library_documents_do_not_drive_binding(self):
         base = rows()
         old = record("COMPONENT", "board-b", dict(x=400, attrs={"Unique ID": "obsolete"}), ticket=0)
-        library = doc("DEVICE", "library")+"".join(rows(bottom={"x": 424}))
+        library = "".join(libraries())
         self.write_board(base+[old], last=library)
         self.assertEqual(self.read(), [BOTTOM, TOP])
         for bad in (base+[base[7]], base+[record("COMPONENT", "board-b", None, 2)], base+[library+doc("PCB", "else")],
@@ -197,6 +208,57 @@ class NativePoseTests(unittest.TestCase):
             self.write_board(bad)
             with self.subTest(board=bad), self.assertRaises(ValueError):
                 self.read()
+
+    def test_library_first_pcb_first_and_split_order_read_same_saved_pose(self):
+        symbol, footprint, device = libraries()
+        library = symbol+footprint+device
+        fingerprints = []
+        for first, last in ((library, ""), ("", library), (symbol, footprint+device)):
+            fp = self.write_board(first=first, last=last)
+            original = self.board.read_bytes()
+            self.assertEqual(self.read(expected=fp), [BOTTOM, TOP])
+            self.assertEqual(self.board.read_bytes(), original)
+            self.assertEqual(self.fingerprint(), fp)
+            fingerprints.append(fp)
+        self.assertEqual(len(set(fingerprints)), len(fingerprints))
+
+    def test_library_order_cannot_hide_conflicting_identity_or_replace_board_data(self):
+        library = "".join(libraries())
+        conflict = attribute("board-b", "Unique ID", "another-id")
+        self.write_board(rows()+[conflict], first=library)
+        with self.assertRaisesRegex(ValueError, "Unique ID 缺失或冲突"):
+            self.read()
+        # 保存板的 Designator 漏录；库里同名局部记录不能补回独立板证据。
+        self.write_board(rows()[:8]+rows()[9:], first=library + doc("FOOTPRINT", "other")
+                         + attribute("board-b", "Designator", "K3"))
+        with self.assertRaisesRegex(ValueError, "Designator 缺失或冲突"):
+            self.read()
+        self.write_board(first=library, last=doc("PCB", "p-b"))
+        with self.assertRaisesRegex(ValueError, "重复 PCB 文档头"):
+            self.read()
+
+    def test_library_errors_reject_on_either_side_and_orphan_record_rejects(self):
+        symbol, footprint, device = libraries()
+        failures = (
+            (doc("EVOLVED_DOC", "unknown")+record("META", "x", {}), "不支持其他嵌入文档"),
+            (symbol+symbol, "UUID 重复"),
+            (footprint+doc("DEVICE", "footprint")+record("META", "x", {}), "UUID 重复"),
+            (doc("SYMBOL", "p-b")+record("PART", "e0", {}), "UUID 重复"),
+            (doc("DEVICE", "empty"), "嵌入库文档不完整"),
+            (symbol+record("PART", "board-b", {"name": "collision"}), "票据重复或冲突"),
+            (symbol+record("PIN", "board-b", {}, ticket=2), "记录 ID 冲突"),
+            (device+record("META", "pending", {}, pend=True), "协同编辑"),
+            (device+record("PAD_NET", "unscoped", {}), "不支持的记录"),
+            (symbol+record("LINE", "broken", {}).replace("{}|", "[]|"), "JSON 对象"),
+        )
+        for raw, error in failures:
+            for first, last in ((raw, ""), ("", raw)):
+                self.write_board(first=first, last=last)
+                with self.subTest(error=error, before=bool(first)), self.assertRaisesRegex(ValueError, error):
+                    self.read()
+        self.write_board(first=record("META", "orphan", {})+footprint)
+        with self.assertRaisesRegex(ValueError, "缺少所属文档头"):
+            self.read()
 
     def test_missing_or_duplicate_coverage_rejected_in_both_sources(self):
         fp = self.fingerprint()
@@ -247,19 +309,19 @@ class NativePoseTests(unittest.TestCase):
             self.read(expected=new, observations=json.dumps(data).encode())
 
     def test_before_after_fingerprints_and_bytes_used_are_checked(self):
-        fp = self.fingerprint()
+        fp = self.write_board(first="".join(libraries()))
         exported, raw = self.export(fp), self.board.read_bytes()
         actual_decode = native_poses.nets.decode
 
         def changed(content):
             result = actual_decode(content)
-            (self.root/"s.esch2").write_bytes(b"changed while reading")
+            self.board.write_bytes(raw.replace(b'"simple"', b'"drifted"'))
             return result
 
         with patch.object(native_poses.nets, "decode", side_effect=changed):
             with self.assertRaisesRegex(ValueError, "期间"):
                 self.read(expected=fp, observations=exported)
-        (self.root/"s.esch2").write_bytes(doc("SCH_PAGE", "s").encode())
+        self.board.write_bytes(raw)
         real_read = Path.read_bytes
         reads = []
 

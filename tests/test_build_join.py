@@ -70,10 +70,11 @@ class BuildJoinTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def set_case(self, *, rename=False):
+    def set_case(self, *, rename=False, library_first=None):
         self.out = self.root/str(len(list(self.root.iterdir())))
         self.out.mkdir()
         self.final = self.out/"design.json"
+        self.library_first = library_first
         self.ref = REF if not rename else dict(zip(UIDS, ("Z2", "TP0", "K3", "X9"), strict=True))
         self.design = dict(name="join", board=dict(BOARD), pcb=dict(place={
             self.ref[uid]: list(PLACES[i]) for i, uid in enumerate(UIDS)}), parts=[
@@ -121,7 +122,7 @@ class BuildJoinTests(unittest.TestCase):
 
     def make_doc(self, path, order, *, tracks=(), vias=()):
         is_board = path.suffix == ".epcb2"
-        items, devices = [], []
+        items, devices, footprints = [], [], []
         if is_board:
             items += [("CANVAS", "CANVAS", dict(originX=800, originY=900, unit="mm"))]
             for k, role in ((2, "BOTTOM"), (1, "TOP")):
@@ -165,9 +166,20 @@ class BuildJoinTests(unittest.TestCase):
                     lib.append(("PAD", local, pad))
                     items.extend(self.pad_net(loc, pin, local, net))
                 lib.extend(self.footprint_rows.get(uid, ()))
-                devices.append(text_doc("FOOTPRINT", pkg, lib))
+                library = text_doc("FOOTPRINT", pkg, lib)
+                if self.library_first is None:
+                    devices.append(library)
+                else:
+                    footprints.append(library)
         name, domain = ("p-b", "PCB") if is_board else (path.stem, "SCH_PAGE")
-        path.write_bytes((text_doc(domain, name, items) + "".join(devices)).encode())
+        board_doc = text_doc(domain, name, items)
+        library_docs = "".join(devices)
+        if is_board and self.library_first is not None:
+            symbol = text_doc("SYMBOL", "simple", [("PART", "part", dict(name="simple"))])
+            library_docs = symbol + "".join(footprints) + library_docs
+        contents = (library_docs + board_doc if is_board and self.library_first
+                    else board_doc + library_docs)
+        path.write_bytes(contents.encode())
 
     def generator(self, cmd):
         self.assertFalse(self.final.exists())
@@ -295,6 +307,40 @@ class BuildJoinTests(unittest.TestCase):
                 self.assertEqual({line.split("\t")[-1] for line in data.decode("utf16").splitlines()[1:]},
                                  {"uid-01", "uid-b"})
             self.assertEqual(originals, {name: (self.out/name).read_bytes() for name in originals})
+
+    def test_library_first_delivered_bytes_preserve_mixed_join_and_same_version_evidence(self):
+        fingerprints, outcomes = [], []
+        for library_first in (False, True):
+            with self.subTest(library_first=library_first):
+                self.set_case(library_first=library_first)
+                report = self.run_join()
+                delivered = self.out/"project"
+                pcb_file = delivered/"b.epcb2"
+                original = pcb_file.read_bytes()
+                docs = emit.sections(pcb_file, "PCB", saved=True)
+                stock_order = ["SYMBOL"] + ["FOOTPRINT"] * 4 + ["DEVICE"] * 4
+                order = stock_order + ["PCB"] if library_first else ["PCB"] + stock_order
+                self.assertEqual([d[0][1]["docType"] for d in docs], order)
+                fp = project.digest(project.snapshot(delivered))
+                observations = (self.out/"nets.json").read_bytes()
+                self.assertEqual(observations, self.exported["observations"])
+                self.assertEqual(fp, self.exported["fingerprint"])
+                self.assertEqual(report["fingerprint"], fp)
+                result = self.result()
+                self.assertEqual(result["assembly"]["revision"], fp)
+                sch, pcb, evidence = nets.decode(observations)
+                self.assertEqual(evidence["fingerprint"], fp)
+                actual = native_poses.read_poses(delivered, fingerprint=fp, observations=observations)
+                bottom = next(row for row in actual if row["object_id"] == "uid-b")
+                self.assertEqual((bottom["x"], bottom["y"], bottom["angle"], bottom["layer"], bottom["locked"]),
+                                 (200, 60, 270, 2, True))
+                self.assertEqual(pcb_file.read_bytes(), original)
+                self.assertEqual(report["saved_pads"], 8)
+                self.assertEqual(report["poses"], dict(status="PASS", parts=4, locked=1))
+                outcomes.append((actual, sch, pcb, report["geometry"], result["pcb"], result["assembly"]["items"]))
+                fingerprints.append(fp)
+        self.assertEqual(outcomes[0], outcomes[1])
+        self.assertNotEqual(fingerprints[0], fingerprints[1])
 
     def test_real_search_obeys_corridors_and_through_via_is_necessary(self):
         self.set_case()
@@ -436,7 +482,7 @@ class BuildJoinTests(unittest.TestCase):
         original_export = json.loads(self.exported["observations"])["value"]
         original_fp = self.exported["fingerprint"]
         for mode in ("renamed-pin", "net", "owner", "deleted", "other-local", "duplicate", "unknown-type"):
-            self.set_case()
+            self.set_case(library_first=True)
             default = self.pad_net
 
             def alter(owner, pin, local, net):
@@ -526,7 +572,7 @@ class BuildJoinTests(unittest.TestCase):
         # 1/A at (-100, -140). Empty netName does not make this layer-2 line nonconductive.
         bridge = dict(layerId=2, netName="", width=12, startX=0, startY=0, endX=-100, endY=-140)
         for kind, row in (("LINE", bridge), ("FILL", bridge), ("EVOLVED_PRIMITIVE", {}), ("META", dict(layerId=2, path=[1, 2]))):
-            self.set_case()
+            self.set_case(library_first=True)
             self.footprint_rows["uid-b"] = [(kind, "extra", row)]
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "封装含未核验图元"):
                 self.run_join(escape=None)
@@ -548,7 +594,7 @@ class BuildJoinTests(unittest.TestCase):
                           ("STRING", dict(layerId=2, x=200, y=60, text="B")),
                           ("CONNECT", dict(relatedIds=["local:uid-b", "local:uid-d"])),
                           ("TRACK_OVERRIDE", {}), ("NET", dict(componentId="local:uid-b", net="A")), ("VIA", None)):
-            self.set_case()
+            self.set_case(library_first=True)
             if kind == "VIA":
                 self.via_fields = {"ruleName": "unproven-span"}
             else:
@@ -582,7 +628,7 @@ class BuildJoinTests(unittest.TestCase):
 
     def test_copy_export_and_contract_drift_or_interruption_do_not_publish(self):
         for mode in ("saved", "export", "contract", "write"):
-            self.set_case()
+            self.set_case(library_first=True)
             save = builder.save
 
             def disrupted(path, data):

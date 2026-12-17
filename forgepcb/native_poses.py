@@ -15,6 +15,14 @@ _COPPER = {"TOP", "BOTTOM", "SIGNAL", "PLANE"}
 _FIELDS = {"ref", "layer", "locked", "x", "y", "angle"}
 
 
+# .epcb2 的嵌入库是独立文档，通常先于 PCB，不与板上对象共享记录 ID。
+# https://prodocs.lceda.cn/en/api/guide/cli.html#vi-writing-pcb-files
+_LIBRARY_DOCS = {"SYMBOL", "FOOTPRINT", "DEVICE"}
+_SYMBOL_KINDS = {"META", "CANVAS", "PART", "PIN", "LINE", "POLY", "ATTR", "ARC",
+                 "CIRCLE", "ELLIPSE", "RECT", "BEZIER", "STRING", "TEXT", "OBJ"}
+_BOARD_ONLY = {"COMPONENT", "PAD_NET", "LAYER_PHYS", "NET"}
+
+
 def _text(value):
     if type(value) is not str or not value or value.strip() != value or not value.isprintable():
         raise ValueError("原生位号或身份缺失或无效")
@@ -35,10 +43,21 @@ def _saved_bytes(root, files, key):
     return raw
 
 
+def _check_library(domain, live):
+    if domain not in _LIBRARY_DOCS:
+        return
+    count = sum(body is not None for _, _, body in live.values())
+    if not count or (domain == "DEVICE" and count != 1):
+        raise ValueError(f"{domain} 嵌入库文档不完整")
+
+
 def _records(raw, pcb_id):
-    """按 PCB 文档作用域重放票据；其他文档的同名对象不参与。"""
-    live, seen = {}, set()
-    active, found = False, False
+    """原位解析库前置/后置顺序，仅投影唯一 PCB 的当前记录。
+
+    库记录核对容器、边界、票据与局部 ID；不投影库几何或替代封装独立读回。
+    """
+    pcb, domain, live = None, None, {}
+    doc_ids, seen = set(), set()
     lines = raw.decode("utf-8-sig").split("\n")
     for number, line in enumerate(lines, 1):
         line = line.removesuffix("\r")
@@ -51,26 +70,29 @@ def _records(raw, pcb_id):
                 raise ValueError("原生记录缺少结束符或已截断")
             head = _object(header)
             kind = _text(head["type"])
-            editing = "pend" in head or "revoke" in head or kind == "DELETE_DOC"
+            if "pend" in head or "revoke" in head or kind == "DELETE_DOC":
+                raise ValueError("不支持协同编辑或删除文档")
             if kind == "DOCHEAD":
-                if editing:
-                    raise ValueError("不支持协同编辑或删除文档")
+                _check_library(domain, live)
                 body = _object(payload.removesuffix("|"))
-                active = False
-                if body["docType"] == "PCB":
-                    if _text(body["uuid"]) != pcb_id:
+                domain, uid = _text(body["docType"]), _text(body["uuid"])
+                if domain == "PCB":
+                    if uid != pcb_id:
                         raise ValueError("PCB 文档身份与工程入口不符")
-                    if found:
+                    if pcb is not None:
                         raise ValueError("原生文件包含重复 PCB 文档头")
                     _text(body["client"])
-                    active = found = True
+                elif domain not in _LIBRARY_DOCS:
+                    raise ValueError(f"不支持其他嵌入文档：{domain}")
+                if uid in doc_ids:
+                    raise ValueError(f"原生文档 UUID 重复：{uid}")
+                doc_ids.add(uid)
+                live, seen = {}, set()
+                if domain == "PCB":
+                    pcb = live
                 continue
-            if not active:
-                if not found:
-                    raise ValueError("原生 PCB 文档头缺失或不在文件起始处")
-                continue
-            if editing:
-                raise ValueError("不支持协同编辑或删除文档")
+            if domain is None:
+                raise ValueError("原生记录缺少所属文档头")
             key, ticket = board.normalized(_text(head["id"])), head["ticket"]
             if type(ticket) is not int or ticket < 0:
                 raise ValueError("票据无效")
@@ -79,14 +101,21 @@ def _records(raw, pcb_id):
                 raise ValueError("同一原生对象和票据重复或冲突")
             seen.add(version)
             body = _object(payload.removesuffix("|")) if payload != "|" else None
+            if domain in _LIBRARY_DOCS:
+                if (kind in _BOARD_ONLY or (domain == "DEVICE" and kind != "META")
+                        or (domain == "SYMBOL" and kind not in _SYMBOL_KINDS)):
+                    raise ValueError(f"{domain} 嵌入库文档含不支持的记录：{kind}")
+                if key in live and live[key][1] != kind:
+                    raise ValueError(f"{domain} 嵌入库文档记录 ID 冲突：{key}")
             if key not in live or ticket > live[key][0]:
                 live[key] = ticket, kind, body
         except (KeyError, ValueError, TypeError) as exc:
             raise ValueError(f"PCB 第 {number} 行：{exc}") from exc
-    if not found:
+    _check_library(domain, live)
+    if pcb is None:
         raise ValueError("未找到唯一支持的 PCB 文档")
     result = defaultdict(dict)
-    for key, (_, kind, body) in live.items():
+    for key, (_, kind, body) in pcb.items():
         if body is not None:
             result[kind][key] = body
     return result
@@ -210,7 +239,8 @@ def read_poses(root, *, fingerprint, observations) -> list[dict]:
     legacy 行无 object_id 时，须完整交叉核对
     保存 COMPONENT/ATTR 与同版导出 PCB 网表的唯一 ref ↔ Unique ID；不猜 ID。
 
-    仅支持 UTF-8 文件夹单 PCB，T/1、B/2 共用原生顶视坐标，单位 mil 和度。
+    仅支持 UTF-8 文件夹单 PCB；可含前置或后置的 SYMBOL、FOOTPRINT、DEVICE。
+    T/1、B/2 共用原生顶视坐标，单位 mil 和度。
     不应用画布显示原点、单位或镜像；不验证设计、DRC 或编辑器现场。
     """
     if type(fingerprint) is not str or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
