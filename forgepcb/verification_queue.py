@@ -21,16 +21,20 @@ class Request:
     binding: Binding
     priority: int
     budget_micros: int
-    estimate_micros: int
+    estimate_micros: int | None
     owner: str
     needed_by: str
     applicability: str = "APPLICABLE"
     missing: tuple[str, ...] = ()
     reason: str = ""
     rule_input_hash: str | None = None
+    runtime_epoch: int | None = None
+    runtime_gaps: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self):
-        if any(type(v) is not int or v < 0 for v in (self.priority, self.budget_micros, self.estimate_micros)):
+        if any(type(v) is not int or v < 0 for v in (self.priority, self.budget_micros)):
+            raise ValueError("优先级和预算须为非负整数")
+        if self.estimate_micros is not None and (type(self.estimate_micros) is not int or self.estimate_micros < 0):
             raise ValueError("优先级和费用须为非负整数")
         _names(self.owner, self.needed_by)
         if self.applicability not in ("APPLICABLE", "UNDETERMINED", "NOT_APPLICABLE"):
@@ -41,6 +45,10 @@ class Request:
             raise ValueError("缺项应为元组")
         _names(*self.missing)
         object.__setattr__(self, "missing", tuple(sorted(set(self.missing))))
+        if self.runtime_epoch is not None and (type(self.runtime_epoch) is not int or self.runtime_epoch < 1):
+            raise ValueError("运行证据代次无效")
+        for key, reason in self.runtime_gaps:
+            _names(key, reason)
         if self.rule_input_hash is not None:
             _names(self.rule_input_hash)
 
@@ -58,6 +66,10 @@ class Request:
             return self.applicability.lower()
         if self.missing or self.binding.dependency_digest is None:
             return "waiting_for_inputs"
+        if self.runtime_gaps:
+            return "waiting_for_runtime"
+        if self.estimate_micros is None:
+            return "missing_estimate"
         if self.estimate_micros > self.budget_micros:
             return "over_budget"
         return ""
@@ -95,11 +107,14 @@ class Job:
 class VerificationQueue:
     """纯内存、按一次调用一个状态转移。单域单项目，外围负责串行访问。"""
 
-    def __init__(self, initial: Snapshot, scene_ref: str, *, generation=1):
+    def __init__(self, initial: Snapshot, scene_ref: str, *, generation=1, peers=(), namespace=""):
         _names(scene_ref)
         if type(generation) is not int or generation < 1:
             raise ValueError("代次必须是正整数")
-        self._events = EventLog(initial)
+        # 各队列只投影一个域，但必须校验同工程全部原始事件（不压缩或改编序号）。
+        self._events = EventLog(initial, *peers)
+        self._domains = {s.snapshot_kind for s in (initial, *peers)}
+        self._namespace = namespace
         self._snapshot = initial
         self._scene_ref = scene_ref
         self._generation = generation
@@ -148,14 +163,16 @@ class VerificationQueue:
             delta = self._events.append(event)
         except ValueError:
             if (event.sequence > self._sequence + 1 and event.before.project_id == self.snapshot.project_id
-                    and event.before.snapshot_kind == self.snapshot.snapshot_kind):
+                    and event.before.snapshot_kind in self._domains):
                 self._gap = True
             raise
         if delta is None:
             return None
+        self._sequence = event.sequence
+        if event.after.snapshot_kind != self.snapshot.snapshot_kind:
+            return delta
         self._snapshot = event.after
         self._generation += 1
-        self._sequence = event.sequence
         self._timeline.append(event.after)
         for job_id, job in tuple(self._jobs.items()):
             if job.state in ("WAITING", "QUEUED"):
@@ -165,11 +182,15 @@ class VerificationQueue:
                 self._jobs[job_id] = replace(job, state="CANCELLED", reason="inputs_changed")
         return delta
 
-    def refresh_generation(self, generation):
+    def refresh_generation(self, generation, *, scene_ref=None):
         """同一修订下重新绑定任务输入；取消旧请求，不抹去问题与原始回执。"""
         if self._gap or type(generation) is not int or generation <= self.generation:
             raise ValueError("须在完整历史上提升代次")
+        if scene_ref is not None:
+            _names(scene_ref)
+            self._scene_ref = scene_ref
         self._generation = generation
+        self._admitted.clear()  # 外围现场或任务重新绑定，旧签收不再可供新引用。
         for job_id, job in tuple(self._jobs.items()):
             if job.state in ("WAITING", "QUEUED", "RUNNING"):
                 self._jobs[job_id] = replace(job, state="CANCELLED", reason="generation_changed")
@@ -196,21 +217,40 @@ class VerificationQueue:
         elif retry:
             raise ValueError("重试必须绑定同一请求")
         if old and old.state in ("WAITING", "QUEUED", "RUNNING") and old.request.binding.snapshot == self.snapshot:
-            self._jobs[old_id] = replace(old, state="CANCELLED", reason="replacement_request")
-        job_id = digest([self.snapshot.fingerprint, self.generation, spec.key, len(self._jobs) + 1])
+            reason = ("runtime_inputs_changed" if old.request.runtime_epoch != spec.runtime_epoch
+                      else "replacement_request")
+            self._jobs[old_id] = replace(old, state="CANCELLED", reason=reason)
+        identity = [self.snapshot.fingerprint, self.generation, spec.key, len(self._jobs) + 1]
+        job_id = digest([self._namespace, identity] if self._namespace else identity)
         reason = spec.wait_reason
         job = Job(job_id, spec, "WAITING" if reason else "QUEUED", reason)
+        if old and old.state == "STALE" and old.reason == "superseded":
+            job = replace(job, merged=old.merged + 1)
         self._jobs[job_id] = job
         self._latest[spec.key] = job_id
         return job
 
-    def claim(self):
-        """只交付描述符；调用方另行评估调用/数据权限，队列不执行任务。"""
+    def latest(self, key):
+        return self._jobs.get(self._latest.get(key))
+
+    def budget_available(self, job_id, available):
+        """累计预算仅影响待领取作业，不能覆盖输入缺失、取消或单次限额。"""
+        job = self.get(job_id)
+        if job.state == "QUEUED" and not available:
+            self._jobs[job_id] = replace(job, state="WAITING", reason="budget_reservation_denied")
+        elif job.state == "WAITING" and job.reason == "budget_reservation_denied" and available:
+            self._jobs[job_id] = replace(job, state="QUEUED", reason="")
+
+    def candidate(self):
         if self._gap:
             return None
         candidates = (self._jobs[k] for k in self._latest.values())
-        job = min((j for j in candidates if j.state == "QUEUED"),
-                  key=lambda j: (-j.request.priority, j.request.key, j.job_id), default=None)
+        return min((j for j in candidates if j.state == "QUEUED"),
+                   key=lambda j: (-j.request.priority, j.request.key, j.job_id), default=None)
+
+    def claim(self):
+        """只交付描述符；调用方另行评估调用/数据权限，队列不执行任务。"""
+        job = self.candidate()
         if job is not None:
             self._jobs[job.job_id] = job = replace(job, state="RUNNING")
         return job
@@ -267,7 +307,8 @@ class VerificationQueue:
         self._require_current(target.request)
         source = self._admitted.get(source_id)
         if (source is None or target.state != "QUEUED" or self._latest.get(target.request.key) != target_id
-                or target.request.input_hash != self.get(source_id).request.input_hash):
+                or target.request.input_hash != self.get(source_id).request.input_hash
+                or target.request.runtime_epoch != self.get(source_id).request.runtime_epoch):
             return False
         decision = self._events.reference(source, target.request.binding, applicable=True, cancelled=False)
         if decision.state != "REFERENCE":
@@ -279,30 +320,52 @@ class VerificationQueue:
         self._accept(target, receipt, state="REFERENCED", reused_from=source_id)
         return True
 
-    def barrier(self, view, rules, *, observed_scene_ref, exceptions=(), unresolved=()):
+    def barrier(self, view, rules, *, observed_scene_ref, exceptions=(), unresolved=(),
+                incremental=None, runtime_check=None):
         """用独立全量视图复核，不由队列反推必检。READY_FOR_REVIEW 不等于冻结。"""
         _names(observed_scene_ref, *unresolved)
-        if self._gap or view.facts != self.snapshot or observed_scene_ref != self._scene_ref:
-            return dict(state="BLOCKED", reason="sequence_gap_or_scene_drift", required=(), gaps=())
+        drift = self._gap or view.facts != self.snapshot or observed_scene_ref != self._scene_ref
         receipts = tuple(self._receipts[job_id] for job_id in self._latest.values()
-                         if job_id in self._receipts
+                         if not drift and job_id in self._receipts
                          and self.get(job_id).request.binding.snapshot == self.snapshot
                          and self.get(job_id).request.binding.generation == self.generation)
-        full = stage_full(view, rules, exceptions=exceptions, receipts=receipts)
+        full = stage_full(view, rules, exceptions=exceptions, receipts=receipts, incremental=incremental)
         keys = tuple(sorted((r["check_id"], r["scope"]) for r in full["activations"]
                             if r["hard"] and r["applicability"] != "NOT_APPLICABLE"))
+        # 从独立全检的应检项观测实际运行证据，不能从已排任务推断可用性。
+        runtime = {}
+        for row in full["activations"]:
+            if (row["check_id"], row["scope"]) not in keys or runtime_check is None:
+                continue
+            key = row["check_id"], row["scope"]
+            epoch, missing = runtime_check(row)
+            job = self.latest(key)
+            if missing or (epoch is not None and job and job.request.runtime_epoch != epoch):
+                runtime[key] = (row, missing)
         gaps = []
         for gap in full["gaps"]:
             key = gap["check_id"], gap["scope"]
             job = self._jobs.get(self._latest.get(key))
             state = "MISSING" if job is None else job.state
-            if job and (job.request.binding.snapshot != self.snapshot
+            if job and (drift or job.request.binding.snapshot != self.snapshot
                         or job.request.binding.generation != self.generation):
                 state = "STALE"
-            gaps.append(dict(**gap, job_state=state, job_reason=job.reason if job else "omitted"))
-        blockers = self._feedback(keys).page()["totals"]["blocking"]
+            if key not in runtime:
+                gaps.append(dict(**gap, job_state=state, job_reason=job.reason if job else "omitted"))
+        for (check_id, scope), (row, missing) in runtime.items():
+            reason = "waiting_for_runtime" if missing else "runtime_reverification_required"
+            gaps.append(dict(check_id=check_id, scope=scope, rule_id=row["rule_id"],
+                             source=row["source"], version=row["version"], reason=reason,
+                             expected_input_hash=row["input_hash"], object_id=row["object_id"],
+                             fragment_id=row["fragment_id"], missing=tuple(key for key, _ in missing),
+                             runtime_gaps=missing, job_state="WAITING" if missing else "STALE",
+                             job_reason=reason))
+        totals = self._feedback(keys).page()["totals"]
         missing_jobs = tuple(k for k in keys if k not in self._latest)
-        ready = full["gate"] == "READY" and not unresolved and not blockers
+        rule_gate = "BLOCKED" if runtime else full["gate"]
+        ready = not drift and rule_gate == "READY" and not unresolved and not any(totals.values())
         return dict(state="READY_FOR_REVIEW" if ready else "BLOCKED", required=keys,
-                    gaps=tuple(gaps), missing_jobs=missing_jobs, rule_gate=full["gate"],
-                    unresolved=tuple(sorted(set(unresolved))), open_blocking=blockers)
+                    gaps=tuple(gaps), missing_jobs=missing_jobs, rule_gate=rule_gate,
+                    unresolved=tuple(sorted(set(unresolved))), open_blocking=totals["blocking"],
+                    open_findings=totals, issues=full["issues"], drift=full["drift"],
+                    reason="sequence_gap_or_scene_drift" if drift else "")
