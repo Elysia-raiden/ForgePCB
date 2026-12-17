@@ -3,11 +3,12 @@
 调用方须在本地按许可提供独立复核回执及当期成本输入；不请求厂商 API，
 不生成/执行固件，不读写 EDA，不采购。候选、初始化声明和实测分开。
 """
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 
-from . import boundary, resources
+from . import boundary, resources, source_checks
 from .nets import unique_object
 from .project import digest
 from .receipts import CheckResult, assess_evidence
@@ -15,9 +16,10 @@ from .receipts import CheckResult, assess_evidence
 
 @dataclass(frozen=True)
 class ReviewedHardware:
-    """可信复核登记绑定器件库及 DMA、时钟与启动能力表的整体摘要。"""
+    """整体摘要绑定能力表；脚序必须通过独立断言重验，旧回执仅归档。"""
     fingerprint: str
-    pinout: CheckResult
+    pinout: source_checks.LibraryPinoutReview | CheckResult | None = None
+    library_review: source_checks.LibraryReview | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,33 @@ def _differences(expected, observed):
     return issues
 
 
+def _review_report(check, revision, candidate, check_id):
+    proof = check["receipt"]
+    evidence = assess_evidence(proof, revision=revision, key=(check_id, candidate))
+    return dict(review=asdict(proof), assessment=asdict(evidence),
+                provenance=check["provenance"], coverage=check["coverage"])
+
+
+def _unbound_pinout(proof, check, revision, candidate):
+    """旧回执仅留作复核线索，修订、范围和原件都相同也不证明绑定当前库事实。"""
+    archive = None
+    stale = False
+    if type(proof) is CheckResult:
+        archive = asdict(proof)
+        artifact = check["provenance"].get("source", {}).get("sha256")
+        stale = (proof.revision != revision or proof.key != ("source.pinout", candidate)
+                 or proof.verdict == "STALE"
+                 or bool(artifact and proof.evidence and "artifact:" + artifact not in proof.evidence))
+    gap = "旧脚序回执未绑定当前库，须按独立脚序断言重新核对"
+    if archive and proof.gap:
+        gap += "；旧回执缺口：" + proof.gap
+    marker = CheckResult(revision, "source.pinout", candidate, "COMPLETED",
+                         "STALE" if stale else "UNKNOWN", gap=gap,
+                         input_hash=digest([revision, candidate, check["provenance"], archive]))
+    return _review_report(dict(receipt=marker, provenance={}, coverage={}), revision, candidate,
+                          "source.pinout") | dict(archived=archive, recheck_required=True)
+
+
 def assess(candidate, limits: boundary.Boundary, required, *, cost: CostInputs,
            spec, library, auxiliary, expected, contract_version, reviewed: ReviewedHardware | None,
            firmware: FirmwareExport | None, now: int, solver_budget=10000):
@@ -203,16 +232,48 @@ def assess(candidate, limits: boundary.Boundary, required, *, cost: CostInputs,
     if result["cost"]["status"] != "COMPARABLE":
         return finish("HOLD", "cost_unknown")
 
-    caps = digest([library, auxiliary])
-    proof = reviewed.pinout if type(reviewed) is ReviewedHardware and reviewed.fingerprint == caps else None
-    if type(proof) is not CheckResult or "artifact:" + library["source"]["sha256"] not in proof.evidence:
-        proof = None
-    evidence = assess_evidence(proof, revision=limits.revision,
-                               key=("source.pinout", candidate)) if proof else None
-    if not evidence or evidence.effective_verdict != "PASS":
-        verdict = "FAIL" if evidence and evidence.effective_verdict == "FAIL" else "UNKNOWN"
-        review = asdict(proof) if evidence and evidence.validity not in ("STALE", "UNAVAILABLE") else None
-        result["hardware"] = dict(status=verdict, capabilities=caps, review=review)
+    # 复核、求解、固件声明检查共用同一份私有快照；外层指纹本身不是证据。
+    library, auxiliary = deepcopy(library), deepcopy(auxiliary)
+    hardware = result["hardware"]
+    hardware.update(status="UNKNOWN", review=None)
+    try:
+        caps = digest([library, auxiliary])
+    except (TypeError, ValueError):
+        return finish("HOLD", "independent_review")
+    hardware.update(capabilities=caps)
+    if type(reviewed) is not ReviewedHardware or not reviewed.fingerprint:
+        return finish("HOLD", "independent_review")
+    if reviewed.fingerprint != caps:
+        hardware.update(status="STALE")
+        return finish("HOLD", "independent_review")
+
+    review = reviewed.library_review
+    if type(review) is not source_checks.LibraryReview:
+        review = None
+    check = source_checks.verify_library(limits.revision, candidate, library=library, review=review)
+    proof = check["receipt"]
+    reviews = {"library": _review_report(check, limits.revision, candidate, "source.library")}
+    pinout = reviewed.pinout
+    if type(pinout) is source_checks.LibraryPinoutReview:
+        pins = source_checks.verify_library_pinout(limits.revision, candidate, library=library, review=pinout)
+        reviews["pinout"] = _review_report(pins, limits.revision, candidate, "source.pinout")
+    elif pinout is not None:
+        reviews["pinout"] = _unbound_pinout(pinout, check, limits.revision, candidate)
+
+    def decision(item):
+        evidence = item["assessment"]
+        if evidence["effective_verdict"] == "FAIL":
+            return "FAIL"
+        if evidence["validity"] == "STALE":
+            return "STALE"
+        return "PASS" if evidence["effective_verdict"] == "PASS" else "UNKNOWN"
+
+    # 每份证据按自己的范围、当前性和结论处理。缺口永远不能遮蔽另一份已证实的违规。
+    priority = {"FAIL": 0, "STALE": 1, "UNKNOWN": 2, "PASS": 3}
+    active = min(reviews.values(), key=lambda item: priority[decision(item)])
+    verdict = decision(active)
+    hardware.update(active, reviews=reviews, status=verdict)
+    if verdict != "PASS":
         return finish("REJECT" if verdict == "FAIL" else "HOLD", "independent_review")
 
     _check_caps(auxiliary)
@@ -220,10 +281,13 @@ def assess(candidate, limits: boundary.Boundary, required, *, cost: CostInputs,
     try:
         assignment = resources.solve(spec, library, budget=solver_budget)
     except RuntimeError:
-        result["hardware"] = dict(status="UNKNOWN", capabilities=caps, review=asdict(proof))
+        hardware.update(status="UNKNOWN")
         return finish("HOLD", "search_budget")
-    result["hardware"] = dict(status=assignment["status"], capabilities=caps, review=asdict(proof),
-                              assignment=assignment)
+    if (assignment["library"] != check["provenance"]["library"]
+            or digest(library) != check["provenance"]["library"]):
+        hardware.update(status="STALE")
+        return finish("HOLD", "solver_library_mismatch")
+    hardware.update(status=assignment["status"], assignment=assignment)
     if assignment["status"] == "FAIL":
         return finish("REJECT", "pin_assignment")
     issues = _resource_issues(expected, auxiliary, assignment)
@@ -235,7 +299,9 @@ def assess(candidate, limits: boundary.Boundary, required, *, cost: CostInputs,
 
     binding = dict(project=limits.project_id, revision=limits.revision, candidate=candidate,
                    contract_version=contract_version, expected=digest(expected),
-                   capabilities=caps, assignment=assignment["execution_digest"])
+                   capabilities=caps, review=proof.input_hash, assignment=assignment["execution_digest"])
+    if "pinout" in reviews:
+        binding["pinout_review"] = reviews["pinout"]["review"]["input_hash"]
     result["firmware"].update(status="UNKNOWN", expected_binding=binding)
     if firmware is None:
         return finish("HOLD", "versioned_local_export_required")

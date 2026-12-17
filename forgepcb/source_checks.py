@@ -1,4 +1,4 @@
-"""R03a：仅核实规范化的完整型号、封装和物理脚序，不读写原生工程。
+"""R03a：分别核实物理脚序及实际选型库的引脚复用，不读写原生工程。
 
 原件可共用；抽取和独立断言必须分别产生。调用方从可信复核记录提供断言摘要、
 来源撤销状态和如实声明的派生链。本层不鉴别签名、不解析手册，也不从网表反推预期。
@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 import re
 
+from . import resources
 from .project import canonical, digest
 from .receipts import CheckResult, Finding
 
@@ -128,3 +129,214 @@ def verify(revision, scope, *, artifact: bytes | None, extraction: PinTable | No
             continue
         compare("pin:" + pin, expected.get(pin), observed.get(pin))
     return result("" if assertion.complete and extraction.complete else "物理脚序覆盖不全")
+
+
+LIBRARY_VERIFIER = "source.library.v1"
+PINOUT_VERIFIER = "source.pinout.current_library.v1"
+
+
+def _chain(lineage):
+    if type(lineage) is not tuple or not lineage:
+        raise ValueError("需要完整派生链")
+    _text(*lineage)
+    if len(set(lineage)) != len(lineage):
+        raise ValueError("派生链重复或存在循环")
+    return tuple(sorted(lineage))
+
+
+@dataclass(frozen=True)
+class LibraryAssertion:
+    """独立复核的有限库范围，非所有芯片能力。不得从待验库或求解结果生成。
+
+    pads 每行是物理脚号及该脚全部别名；functions 每行是实例、角色、物理脚、
+    GPIO、AF、驱动。同一脚可在不同实例出现。complete 不能替代逐项覆盖。
+    """
+    source: Source
+    revision: str
+    scope: str
+    version: str
+    locator: str
+    lineage: tuple[str, ...]
+    model: str
+    package: str
+    pads: tuple[tuple[str, tuple[str, ...]], ...]
+    functions: tuple[tuple[str, str, str, str, int, str], ...]
+    complete: bool
+
+    def __post_init__(self):
+        if type(self.source) is not Source or type(self.complete) is not bool:
+            raise ValueError("缺少资料来源或覆盖声明")
+        _text(self.revision, self.scope, self.version, self.locator, self.model, self.package)
+        object.__setattr__(self, "lineage", _chain(self.lineage))
+        if type(self.pads) is not tuple or type(self.functions) is not tuple:
+            raise ValueError("需要不可变的物理脚及复用表")
+        owners, pads, roles = {}, {}, set()
+        for row in self.pads:
+            if type(row) is not tuple or len(row) != 2:
+                raise ValueError("需要物理脚和别名表")
+            pad, aliases = row
+            resources.named(pad)
+            if pad in pads or type(aliases) is not tuple or not aliases:
+                raise ValueError("物理脚重复或缺少别名")
+            for alias in aliases:
+                if resources.named(alias) in owners:
+                    raise ValueError("别名重复或对应多个物理脚")
+                owners[alias] = pad
+            pads[pad] = tuple(sorted(aliases))
+        for row in self.functions:
+            if type(row) is not tuple or len(row) != 6:
+                raise ValueError("需要实例、角色、物理脚、GPIO、AF、驱动")
+            instance, role, pad, gpio, af, drive = row
+            key = (resources.named(instance), resources.named(role))
+            if (key in roles or owners.get(resources.named(gpio)) != resources.named(pad)
+                    or type(af) is not int or not 0 <= af <= 15
+                    or drive not in ("in", "out", "od", "turnaround")):
+                raise ValueError("复用断言重复、无效或与独立脚表不符")
+            roles.add(key)
+        object.__setattr__(self, "pads", tuple(sorted(pads.items())))
+        object.__setattr__(self, "functions", tuple(sorted(self.functions)))
+
+    @property
+    def fingerprint(self):
+        return digest(asdict(self))
+
+
+@dataclass(frozen=True)
+class LibraryReview:
+    """来自可信登记的原件、独立断言及外部固定摘要、抽取元数据与当前撤回状态。
+
+    同 PinTable，lineage 须列出除共同原件外全部祖先。层内不验证签名或隐瞒的祖先。
+    """
+    artifact: bytes | None
+    assertion: LibraryAssertion | None
+    reviewed_hash: str | None
+    extraction_version: str
+    lineage: tuple[str, ...]
+    withdrawn: bool
+    verifier: str = LIBRARY_VERIFIER
+
+    def __post_init__(self):
+        if (self.artifact is not None and type(self.artifact) is not bytes
+                or self.assertion is not None and type(self.assertion) is not LibraryAssertion
+                or self.reviewed_hash is not None and type(self.reviewed_hash) is not str
+                or type(self.withdrawn) is not bool):
+            raise ValueError("复核输入或撤回状态无效")
+        _text(self.extraction_version, self.verifier)
+        object.__setattr__(self, "lineage", _chain(self.lineage))
+
+
+@dataclass(frozen=True)
+class LibraryPinoutReview(LibraryReview):
+    """仅认证物理脚及脚别名，重新与当前求解库比对；不以独立的旧 PASS/FAIL 代替。"""
+    verifier: str = PINOUT_VERIFIER
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.assertion and self.assertion.functions:
+            raise ValueError("脚序证据不得包含功能复用断言")
+
+
+def _library_facts(library, *, pinout_only):
+    # 共用求解器的脚别名解析器；脚序核实不依赖另一份证据或复用表有效。
+    if pinout_only:
+        resources.pad_owners(library["pads"])
+        functions, gaps = {}, ()
+    else:
+        functions, gaps = resources.inspect_capabilities(library)
+    _text(library["device"], library["package"])
+    facts = dict(model=library["device"], package=library["package"])
+    for pad, aliases in sorted(library["pads"].items()):
+        facts["pad:" + pad] = tuple(sorted(aliases))
+    for instance, group in sorted(functions.items()):
+        for role, mux in group.items():
+            facts[f"mux:{instance}.{role}"] = mux
+    return facts, gaps
+
+
+def verify_library(revision, scope, *, library, review: LibraryReview | None):
+    """每次从当前求解库重建观察值。返回公共回执、来源登记及实际比较范围。"""
+    if review is not None and type(review) is not LibraryReview:
+        raise ValueError("不能用旧回执或脚序断言充当完整库复核输入")
+    return _verify_current(revision, scope, library=library, review=review, pinout_only=False)
+
+
+def verify_library_pinout(revision, scope, *, library, review: LibraryPinoutReview):
+    """把独立脚序断言与当前库重验。结果仅用于物理脚范围，不授权完整选型。"""
+    if type(review) is not LibraryPinoutReview:
+        raise ValueError("须用可重验的脚序断言而非旧回执")
+    return _verify_current(revision, scope, library=library, review=review, pinout_only=True)
+
+
+def _verify_current(revision, scope, *, library, review, pinout_only):
+    _text(revision, scope)
+    check_id, verifier, rule = (("source.pinout", PINOUT_VERIFIER, "SOURCE.PINOUT") if pinout_only
+                                else ("source.library", LIBRARY_VERIFIER, "SOURCE.LIBRARY"))
+    assertion = review.assertion if review else None
+    raw = sha256(review.artifact).hexdigest() if review and review.artifact else None
+    trace = dict(revision=revision, scope=scope, verifier=verifier, artifact=raw)
+    if review:
+        trace.update(extraction_version=review.extraction_version, lineage=review.lineage,
+                     review=review.reviewed_hash, reviewed_verifier=review.verifier,
+                     withdrawn=review.withdrawn)
+    expected, observed, checked, findings = {}, {}, [], []
+    if assertion:
+        trace.update(assertion=assertion.fingerprint, assertion_version=assertion.version,
+                     assertion_source=asdict(assertion.source), assertion_locator=assertion.locator,
+                     assertion_lineage=assertion.lineage, assertion_revision=assertion.revision,
+                     assertion_scope=assertion.scope, complete=assertion.complete)
+        expected.update(model=assertion.model, package=assertion.package)
+        for pad, aliases in assertion.pads:
+            expected["pad:" + pad] = aliases
+        for instance, role, pad, gpio, af, drive in assertion.functions:
+            expected[f"mux:{instance}.{role}"] = dict(pad=pad, gpio=gpio, af=af, drive=drive)
+
+    def done(gap="", *, stale=False):
+        missing = tuple(sorted(observed.keys() - expected.keys()))
+        extra = tuple(sorted(expected.keys() - observed.keys()))
+        coverage = dict(required=observed, asserted=expected, compared=tuple(checked),
+                        unasserted=missing, absent_from_library=extra)
+        verdict = "STALE" if stale else "FAIL" if findings else "UNKNOWN" if gap else "PASS"
+        refs = tuple(f"{key}:{trace[key]}" for key in
+                     ("artifact", "library", "assertion", "review", "verifier") if trace.get(key))
+        inputs = digest(trace)
+        outputs = digest([inputs, verdict, gap, coverage, [asdict(f) for f in findings]])
+        receipt = CheckResult(revision, check_id, scope, "COMPLETED", verdict,
+                              refs, tuple(findings), gap=gap, input_hash=inputs, output_hash=outputs)
+        return dict(receipt=receipt, provenance=trace, coverage=coverage)
+
+    try:
+        trace["library"] = digest(library)
+        source = library["source"]
+        current = Source(source["url"], source["revision"], source["sha256"])
+        _text(source["pinout"])
+        trace.update(source=asdict(current), locator=source["pinout"])
+        observed, gaps = _library_facts(library, pinout_only=pinout_only)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return done("当前库缺少有效的来源、物理脚或复用记录")
+    if not assertion or not raw or not review.reviewed_hash:
+        return done("缺少原件、独立库断言或复核摘要")
+    if review.withdrawn:
+        return done("独立来源已撤销")
+    if (set(assertion.lineage).intersection(review.lineage)
+            or trace["library"] in assertion.lineage or assertion.fingerprint in review.lineage):
+        return done("库与断言共用派生来源，不能自证")
+    if (assertion.revision != revision or assertion.scope != scope
+            or assertion.fingerprint != review.reviewed_hash or review.verifier != verifier
+            or assertion.source != current or raw != current.sha256 or assertion.locator != source["pinout"]):
+        return done("修订、范围、断言、核实器、原件或定位与复核登记不符", stale=True)
+
+    # 未列入独立断言的新增对象不推定正确，也不凭空认定违规。
+    for key, wanted in sorted(expected.items()):
+        checked.append(key)
+        actual = observed.get(key)
+        if actual != wanted:
+            cause = "pin:" + key[4:] if pinout_only and key.startswith("pad:") else key
+            objects = (scope,) if pinout_only else (scope, key)
+            findings.append(Finding(rule, objects, "all", cause, "blocking",
+                                    expected_ref=f"assertion:{review.reviewed_hash} {canonical(wanted)}",
+                                    observed=canonical(actual)))
+    incomplete = (not assertion.complete or observed.keys() - expected.keys()
+                  or not pinout_only and not assertion.functions)
+    if incomplete:
+        gaps += ("物理脚覆盖不全" if pinout_only else "物理脚或功能复用覆盖不全",)
+    return done("；".join(gaps))

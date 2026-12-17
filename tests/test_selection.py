@@ -10,12 +10,25 @@ from forgepcb import boundary as b, selection as sel, source_checks as s
 from forgepcb.project import digest
 
 
-RAW = b"Synthetic, X-A in P2: 1=SDA 2=SCL 3=TX"
+RAW = (b"Synthetic, X-A in P2: 1=x I2C.SDA AF0 od; 2=y I2C.SCL AF0 od; "
+       b"3=z UART.TX AF1 out")
 SOURCE = s.Source("fake-manual", "1", sha256(RAW).hexdigest())
 TABLE = s.PinTable(SOURCE, "group-A", "review-1", "p.1", ("independent",), "X-A", "P2",
                    (("1", "SDA"), ("2", "SCL"), ("3", "TX")), True)
 PINOUT = s.verify("r1", "group-A", artifact=RAW, assertion=TABLE, reviewed_hash=TABLE.fingerprint,
                   extraction=replace(TABLE, version="lib-1", lineage=("importer",)), withdrawn=False)
+# 独立人工转录及预先固定的摘要；不得根据 LIB 更新期望。
+ASSERTION = s.LibraryAssertion(
+    s.Source("https://example.invalid", "1", sha256(RAW).hexdigest()),
+    "r1", "group-A", "review-1", "p.1", ("manual-reader",), "X-A", "P2",
+    (("1", ("x",)), ("2", ("y",)), ("3", ("z",))),
+    (("I2C", "SDA", "1", "x", 0, "od"), ("I2C", "SCL", "2", "y", 0, "od"),
+     ("UART", "TX", "3", "z", 1, "out")), True)
+REVIEW = s.LibraryReview(RAW, ASSERTION, "78c98c0f2b2bed9961a0992827e08ba13b4f05654ae69161648468e5d87ad860",
+                          "lib-1", ("importer", "normalizer"), False)
+PIN_ASSERTION = replace(ASSERTION, functions=(), lineage=("manual-pin-reader",))
+PIN_REVIEW = s.LibraryPinoutReview(RAW, PIN_ASSERTION, "39dc55bb7eba692abe1c7939177f09472e3a785c8c1eb266dc5b08a10e3855ed",
+                                   "lib-1", ("importer", "normalizer"), False)
 LIB = dict(device="X-A", package="P2", source=dict(url="https://example.invalid", revision="1",
                                                   pinout="p.1", sha256=SOURCE.sha256),
            supply_mv=[2700, 3600], pads={"1":["x"], "2":["y"], "3":["z"]},
@@ -52,7 +65,7 @@ def limits(via="allowed", state="confirmed", hard=60):
 def assess(**changes):
     options = dict(candidate="group-A", limits=limits(), required=(("manufacturing","process:vip"),),
                    cost=COST, spec=SPEC, library=LIB, auxiliary=AUX, expected=EXPECTED,
-                   contract_version="contract-1", reviewed=sel.ReviewedHardware(digest([LIB,AUX]), PINOUT),
+                   contract_version="contract-1", reviewed=sel.ReviewedHardware(digest([LIB,AUX]), library_review=REVIEW),
                    firmware=None, now=20)
     return sel.assess(**(options | changes))
 
@@ -145,13 +158,16 @@ class SelectionTests(unittest.TestCase):
         for review in (None, wrong_rev, wrong_scope, replace(proof, fingerprint="b"*64)):
             self.assertEqual(assess(reviewed=review)["reason"], "independent_review")
             self.assertEqual(assess(reviewed=review)["status"], "HOLD")
-        swapped = replace(TABLE, lineage=("importer",), pins=(("1","SCL"),("2","SDA"),("3","TX")))
-        bad = s.verify("r1","group-A",artifact=RAW,assertion=TABLE,reviewed_hash=TABLE.fingerprint,
-                       extraction=swapped,withdrawn=False)
-        self.assertEqual(assess(reviewed=replace(proof,pinout=bad))["status"], "REJECT")
-        incomplete_failure = replace(bad, gap="其余引脚尚未复核")
-        report = assess(reviewed=replace(proof, pinout=incomplete_failure))
+        lib = deepcopy(LIB)
+        lib["pads"].update({"1": ["y"], "2": ["x"]})
+        bound = sel.ReviewedHardware(digest([lib, AUX]), PIN_REVIEW)
+        self.assertEqual(assess(library=lib, reviewed=bound)["status"], "REJECT")
+        partial_pinout = replace(PIN_ASSERTION, pads=PIN_ASSERTION.pads[:2], complete=False)
+        incomplete_failure = replace(PIN_REVIEW, assertion=partial_pinout,
+                                     reviewed_hash=partial_pinout.fingerprint)
+        report = assess(library=lib, reviewed=replace(bound, pinout=incomplete_failure))
         self.assertEqual((report["status"], report["hardware"]["status"]), ("REJECT", "FAIL"))
+        self.assertTrue(report["hardware"]["review"]["gap"])
         self.assertEqual(assess(solver_budget=1)["reason"], "search_budget")
 
     def test_r10a_incomplete_pinout_pass_does_not_authorize_selection(self):
@@ -162,13 +178,14 @@ class SelectionTests(unittest.TestCase):
         report = assess(reviewed=proof, firmware=firmware)
         self.assertEqual((report["status"], report["reason"]), ("HOLD", "independent_review"))
         self.assertEqual(report["hardware"]["status"], "UNKNOWN")
-        self.assertEqual(report["hardware"]["review"]["gap"], partial.gap)
+        self.assertIn(partial.gap, report["hardware"]["reviews"]["pinout"]["review"]["gap"])
+        self.assertEqual(report["hardware"]["reviews"]["pinout"]["archived"]["gap"], partial.gap)
         self.assertEqual(report["firmware"]["status"], "NOT_REQUESTED")
 
     def test_coverage_missing_never_infers_capacity(self):
         caps = deepcopy(AUX)
         caps["peripherals"].pop("UART")
-        proof = sel.ReviewedHardware(digest([LIB,caps]), PINOUT)
+        proof = sel.ReviewedHardware(digest([LIB,caps]), library_review=REVIEW)
         report = assess(auxiliary=caps, reviewed=proof)
         self.assertEqual((report["status"], report["reason"]), ("HOLD","capability_gap"))
         self.assertTrue(any(i["resource"] == "UART" for i in report["hardware"]["issues"]))

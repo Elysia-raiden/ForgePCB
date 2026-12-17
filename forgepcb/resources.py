@@ -28,31 +28,47 @@ def unique(values):
     return values
 
 
-def capabilities(lib):
+def pad_owners(pads):
+    pins = {}
+    for pad, aliases in pads.items():
+        for alias in unique(aliases):
+            if alias in pins:
+                raise ValueError(f"{alias} 对应多个焊盘，当前库不能唯一解析")
+            pins[alias] = named(pad)
+    return pins
+
+
+def inspect_capabilities(lib):
+    """同一份复用解析供核实与求解使用；保留可定位的错脚供比对，不放宽求解条件。"""
+    gaps = []
     exact(lib,"device package source supply_mv pads functions")
     source = lib["source"]
     if not source["url"].startswith("https://") or not source["revision"] or not source["pinout"]:
         raise ValueError("缺少器件资料或版本依据")
     if not re.fullmatch("[a-f0-9]{64}",source["sha256"]):
         raise ValueError("资料指纹无效")
-    pins = {}
-    for pad, aliases in lib["pads"].items():
-        for alias in unique(aliases):
-            if alias in pins:
-                raise ValueError(f"{alias} 对应多个焊盘，当前库不能唯一解析")
-            pins[alias] = named(pad)
+    pins = pad_owners(lib["pads"])
     functions = {}
     for instance, group in lib["functions"].items():
         roles = {}
         for role,(gpio,af,drive) in sorted(group.items()):
-            if gpio not in pins or type(af) is not int or not 0 <= af <= 15:
+            if gpio not in pins:
+                gaps.append(f"{instance}.{role} 不在当前封装中或缺少复用编号")
+            if type(af) is not int or not 0 <= af <= 15:
                 raise ValueError(f"{instance}.{role} 不在当前封装中或缺少复用编号")
             if drive not in ("in","out","od","turnaround"):
                 raise ValueError(f"{instance}.{role} 方向不明")
-            roles[named(role)] = dict(pad=pins[gpio], gpio=gpio, af=af, drive=drive)
+            roles[named(role)] = dict(pad=pins.get(gpio), gpio=gpio, af=af, drive=drive)
         if not roles or len({r["pad"] for r in roles.values()}) != len(roles):
-            raise ValueError(f"{instance} 组内物理脚复用冲突或缺少功能")
+            gaps.append(f"{instance} 组内物理脚复用冲突或缺少功能")
         functions[named(instance)] = roles
+    return functions, tuple(sorted(gaps))
+
+
+def capabilities(lib):
+    functions, gaps = inspect_capabilities(lib)
+    if gaps:
+        raise ValueError(gaps[0])
     return functions
 
 
