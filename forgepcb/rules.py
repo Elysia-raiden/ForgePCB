@@ -1,4 +1,7 @@
-"""R05a：显式规则的只读编译、激活与覆盖复核。不调度、不检查真实几何、不写板。"""
+"""R05a：显式规则的只读编译、激活与覆盖复核。不调度、不检查真实几何、不写板。
+
+规范工程入口见 rule_inputs；下列 View 接口保留给上游已验证的投影。
+"""
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 
@@ -7,7 +10,7 @@ from .project import digest
 from .receipts import CheckResult, assess_evidence
 
 
-VERSION = "r05a:1"
+VERSION = "r05a:2"
 UNITS = frozenset(("nm", "mdeg", "mV", "mA", "us", "count"))
 DOMAINS = ("logical", "native")
 
@@ -56,6 +59,7 @@ class Selector:
     objects: tuple[str, ...] = ()
     regions: tuple[str, ...] = ()
     layers: tuple[str, ...] = ()
+    nets: tuple[str, ...] = ()  # 持久网络 ID，不是显示名
 
     def __post_init__(self):
         for field in vars(self):
@@ -138,9 +142,14 @@ class Subject:
     endpoints: tuple[str, ...] | None
     fragments: tuple[Fragment, ...]
     length_nm: int | None = None
+    net: str | None = None
+    dependencies: tuple[str, ...] = ()  # 规范投影带入的额外依赖根
 
     def __post_init__(self):
         _text(self.object_id, *((self.role,) if self.role is not None else ()))
+        if self.net is not None:
+            _text(self.net)
+        object.__setattr__(self, "dependencies", _names(self.dependencies))
         if self.endpoints is not None:
             object.__setattr__(self, "endpoints", _names(self.endpoints))
         fragments = _table(self.fragments, Fragment, lambda s: s.fragment_id)
@@ -161,9 +170,11 @@ class View:
     facts: Snapshot
     mode: str
     subjects: tuple[Subject, ...]
+    missing_collections: tuple[str, ...] = ()  # 未知清单不是零命中
 
     def __post_init__(self):
         _text(self.mode)
+        object.__setattr__(self, "missing_collections", _names(self.missing_collections))
         subjects = _table(self.subjects, Subject, lambda s: s.object_id)
         if type(self.facts) is not Snapshot or not subjects.keys() <= self.facts.index().keys():
             raise ValueError("对象必须来自当前事实索引")
@@ -176,6 +187,7 @@ def _match(rule, subject, fragment):
     for field, wanted, current in (("role", select.roles, subject.role),
                                    ("object", select.objects, subject.object_id),
                                    ("endpoints", select.endpoints, subject.endpoints),
+                                   ("net", select.nets, subject.net),
                                    ("region", select.regions, fragment.region),
                                    ("layer", select.layers, fragment.layer)):
         if not wanted:
@@ -243,6 +255,7 @@ def _exception_rows(view, rule, grants, matches, issues):
             if length > g.max_length_nm:
                 why = "exception_length_exceeded"
         row = dict(grant_id=g.grant_id, source=g.source, revision=g.revision, mode=g.mode,
+                   rule_id=g.rule_id, rule_version=g.rule_version, interval=asdict(g.interval),
                    object_id=g.object_id, region=g.region, layer=g.layer,
                    max_length_nm=g.max_length_nm, length_nm=length, reason=why)
         rows.append(row)
@@ -291,6 +304,10 @@ def _compile(view, rules, exceptions):
         unmatched = sorted(set(rule.selector.objects) - {s.object_id for s, _, _ in matches})
         if not matches or (rule.require_match and unmatched):
             for obj in unmatched or [None]:
+                if view.missing_collections:
+                    activations.append(_entry(view, rule, obj, missing=view.missing_collections,
+                                              applicability="UNDETERMINED"))
+                    continue
                 row = _entry(view, rule, obj, applicability="NOT_APPLICABLE")
                 row["reason"] = "no_match"
                 activations.append(row)
@@ -299,7 +316,9 @@ def _compile(view, rules, exceptions):
         applied, exception_rows = _exception_rows(view, rule, grants[rule.rule_id], matches, issues)
         exceptions_used.extend(exception_rows)
         for s, p, unknown in matches:
-            missing = {*unknown, *(f"input:{k}" for k in rule.required_inputs if k not in facts)}
+            inputs = tuple(sorted(set(rule.required_inputs).union(s.dependencies)))
+            missing = {*unknown, *(f"input:{k}" for k in inputs
+                                   if k not in facts or facts[k].depends_on is None)}
             if s.length_nm is not None or len(s.fragments) > 1 or p.length_nm is not None:
                 gap = _length_gap(s)
                 if gap:
@@ -314,13 +333,16 @@ def _compile(view, rules, exceptions):
                 missing.add("overlapping_exceptions")
             binding = None
             if not missing:
-                roots = tuple(sorted({*rule.required_inputs, s.object_id}))
+                roots = tuple(sorted({*inputs, s.object_id}))
                 scope = _scope(view, rule, s.object_id, p.fragment_id)
                 binding = Binding(view.facts, rule.validator, scope, rule.validator_version, roots, 1)
                 if binding.dependency_digest is None:
                     missing.add("dependency_graph")
             row = _entry(view, rule, s.object_id, p.fragment_id, missing,
                          "UNDETERMINED" if unknown else "APPLICABLE")
+            row["required_inputs"] = inputs
+            row["net"] = s.net
+            row["fragment"] = asdict(p)
             row["interval"] = asdict(interval)
             row["exceptions"] = [g.grant_id for g in active_grants]
             if not missing:
@@ -363,7 +385,9 @@ def _compile(view, rules, exceptions):
     return dict(status=status, revision=view.facts.revision, project_id=view.facts.project_id,
                 mode=view.mode, snapshot_hash=view.facts.fingerprint, compiler_version=VERSION,
                 activations=activations, intersections=intersections, issues=issues,
-                exceptions=exceptions_used)
+                exceptions=exceptions_used,
+                catalog_hash=digest([[asdict(table[key]) for key in sorted(table)]
+                                     for table in (by_rule, by_grant)]))
 
 
 def precheck(candidate: View, rules: tuple[Rule, ...], *, exceptions: tuple[ExceptionGrant, ...] = ()):
@@ -375,14 +399,23 @@ def _active(plan):
     return {row["scope"]: row for row in plan["activations"] if row["applicability"] != "NOT_APPLICABLE"}
 
 
+def _catalog_changes(before, after, field):
+    old = {getattr(item, field): item for item in before}
+    new = {getattr(item, field): item for item in after}
+    return [{field: key, "before": asdict(old[key]) if key in old else None,
+             "after": asdict(new[key]) if key in new else None}
+            for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key)]
+
+
 def committed(event: EngineeringEvent, before: View, after: View, rules: tuple[Rule, ...], *,
               exceptions: tuple[ExceptionGrant, ...] = (), previous_rules: tuple[Rule, ...] | None = None,
               previous_exceptions: tuple[ExceptionGrant, ...] | None = None):
     """用已提交事件前后投影算规则差分；缺依赖时保守重查整个快照域。"""
     if type(event) is not EngineeringEvent or (before.facts, after.facts) != (event.before, event.after):
         raise ValueError("增量入口必须绑定同一已提交事件的前后事实")
-    old = _active(_compile(before, rules if previous_rules is None else previous_rules,
-                          exceptions if previous_exceptions is None else previous_exceptions))
+    prior_rules = rules if previous_rules is None else previous_rules
+    prior_grants = exceptions if previous_exceptions is None else previous_exceptions
+    old = _active(_compile(before, prior_rules, prior_grants))
     plan = _compile(after, rules, exceptions)
     current = _active(plan)
     delta = impact(event.before, event.after)
@@ -391,15 +424,22 @@ def committed(event: EngineeringEvent, before: View, after: View, rules: tuple[R
                   if current[key] != old.get(key) or current[key]["object_id"] in touched
                   or touched.intersection(current[key]["required_inputs"]) or delta.full_recheck]
     withdrawn = [old[key] for key in sorted(old.keys() - current.keys())]
+    # 同一 scope 也可能失去旧结论，例如版本、授权或间接依赖改变。
+    invalidated = [row for key, row in sorted(old.items()) if row["input_hash"] is not None
+                   and row["input_hash"] != current.get(key, {}).get("input_hash")]
     return plan | dict(entry="COMMITTED", event_id=event.event_id, observe_ids=delta.observe_ids,
+                       changed_ids=delta.changed_ids, invalidated=invalidated,
+                       rule_changes=_catalog_changes(prior_rules, rules, "rule_id"),
+                       exception_changes=_catalog_changes(prior_grants, exceptions, "grant_id"),
                        full_recheck=delta.full_recheck, reconsider=reconsider, withdrawn=withdrawn)
 
 
 def stage_full(view: View, rules: tuple[Rule, ...], *, exceptions: tuple[ExceptionGrant, ...] = (),
-               receipts: tuple[CheckResult, ...] = ()):
+               receipts: tuple[CheckResult, ...] = (), incremental=None):
     """独立重建完整规则集，仅接受绑定当前修订和输入摘要的完成证据。
 
-    gate 仅覆盖本快照域/工况/规则，不能替代项目冻结事务。
+    gate 仅覆盖本快照域/工况/规则，不能替代项目冻结事务。可另附增量结果
+    对账；不得用它生成应检项或替代回执。排队不是 CheckResult，仍是缺回执。
     """
     plan = _compile(view, rules, exceptions)
     if type(receipts) is not tuple or any(type(r) is not CheckResult for r in receipts):
@@ -432,9 +472,34 @@ def stage_full(view: View, rules: tuple[Rule, ...], *, exceptions: tuple[Excepti
                 else:
                     reason = "receipt_" + observed.effective_verdict.lower()
         gaps.append(dict(check_id=key[0], scope=key[1], reason=reason,
-                         rule_id=row["rule_id"], source=row["source"],
+                         rule_id=row["rule_id"], source=row["source"], version=row["version"],
+                         expected_input_hash=row["input_hash"], missing=row["missing"],
                          object_id=row["object_id"], fragment_id=row["fragment_id"]))
     gate = "BLOCKED"
-    if plan["status"] == "COMPILED" and not gaps:
+    drift = None if incremental is None else _reconcile(plan, incremental)
+    if plan["status"] == "COMPILED" and not gaps and not drift:
         gate = "READY" if required else "NOT_REQUESTED"
-    return plan | dict(entry="STAGE_FULL", gaps=gaps, gate=gate)
+    return plan | dict(entry="STAGE_FULL", gaps=gaps, gate=gate, drift=drift)
+
+
+def _reconcile(plan, incremental):
+    """全量事实为准；允许跨 JSON 往返后再比对，逐 scope 定位漏检/漏撤销。"""
+    if type(incremental) is not dict or incremental.get("entry") != "COMMITTED":
+        raise ValueError("需要增量编译结果")
+    rows = incremental.get("activations")
+    if (not isinstance(rows, list) or any(type(r) is not dict or type(r.get("scope")) is not str
+                                        for r in rows) or len({r["scope"] for r in rows}) != len(rows)):
+        raise ValueError("增量激活缺失或重复")
+    drift = [dict(reason="plan_mismatch", field=k) for k in plan if k != "activations"
+             and digest(plan[k]) != digest(incremental.get(k))]
+    expected = {r["scope"]: r for r in plan["activations"]}
+    supplied = {r["scope"]: r for r in rows}
+    for scope in sorted(expected.keys() | supplied.keys()):
+        if digest(expected.get(scope)) != digest(supplied.get(scope)):
+            row = expected.get(scope) or supplied[scope]
+            reason = ("missing_activation" if scope not in supplied else
+                      "extra_activation" if scope not in expected else "changed_activation")
+            drift.append(dict(reason=reason, scope=scope, rule_id=row.get("rule_id"),
+                              source=row.get("source"), object_id=row.get("object_id"),
+                              fragment_id=row.get("fragment_id")))
+    return drift
