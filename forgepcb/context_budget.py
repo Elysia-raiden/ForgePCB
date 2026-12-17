@@ -1,13 +1,15 @@
 """R10c 只读投影与调用预检；不读取来源、发起调用、验证授权签名或累计扣费。
 
+实际本地替身调用与跨请求预算见 context_calls、context_ledger。
 边界、来源分类、实际身份和预算上界由可信调用方提供。结果中的 payload 是唯一可交付
 的输入，不要把本地拒绝原因或任何未分类的提示词拼到外发请求。
 """
 from collections import Counter
 from dataclasses import asdict, dataclass
+import json
 import re
 
-from .events import Decision
+from .events import Binding, Decision
 from .project import canonical, digest
 from .receipts import SEVERITY, assess_evidence
 from .source_checks import Source
@@ -27,7 +29,7 @@ ORDER = ("task", "check", "fact", "change", "rule", "experience", "query", "docu
 
 
 def _label(*values):
-    if any(type(v) is not str or not v.strip() for v in values):
+    if any(type(v) is not str or not v.strip() or v != v.strip() for v in values):
         raise ValueError("缺少规范标识")
 
 
@@ -71,10 +73,20 @@ class Scope:
     revision: str
     fingerprint: str
     selector: str
+    binding_hash: str | None = None
+
+    @classmethod
+    def for_binding(cls, binding):
+        """绑定 R04a 的工程、域、快照、检查器、依赖根及代次。"""
+        if type(binding) is not Binding or not _hex(binding.dependency_digest):
+            raise ValueError("缺完整检查依赖")
+        snap = binding.snapshot
+        return cls(snap.project_id, snap.revision, snap.fingerprint, binding.scope,
+                   digest(asdict(binding)))
 
     def __post_init__(self):
         _label(self.project, self.revision, self.selector)
-        if not _hex(self.fingerprint):
+        if not _hex(self.fingerprint) or (self.binding_hash is not None and not _hex(self.binding_hash)):
             raise ValueError("缺少有效输入快照摘要")
 
 
@@ -145,10 +157,12 @@ class Assessment:
     scope: Scope | None = None
     target: Target | None = None
     source_hashes: tuple[str, ...] = ()
+    input_tokens: int | None = None
+    page_hash: str | None = None
 
 
 def _valid(fragment):
-    return (isinstance(fragment.source, Source) and type(fragment.locator) is str
+    return (type(fragment.source) is Source and type(fragment.locator) is str
             and bool(fragment.locator.strip()) and type(fragment.text) is str and bool(fragment.text.strip())
             and fragment.coverage in ("complete", "partial", "missing")
             and fragment.verdict in ("PASS", "FAIL", "UNKNOWN")
@@ -177,7 +191,8 @@ def assess(request, grant, fragments, *, token_count=None, limit=5, cursor=None)
     def deny(reason):
         return Assessment(False, reason)
 
-    if not isinstance(grant, Grant) or request.scope != grant.scope or request.target != grant.target:
+    if (type(request) is not Request or type(grant) is not Grant or type(request.scope) is not Scope
+            or type(request.target) is not Target or request.scope != grant.scope or request.target != grant.target):
         return deny("未授权此用途、版本或接收方")
     if request.available is not True:
         return deny("指定能力不可用")
@@ -205,6 +220,8 @@ def assess(request, grant, fragments, *, token_count=None, limit=5, cursor=None)
     external = channel.startswith("external_")
     indexed = {}
     for f in fragments:
+        if type(f) is not Fragment or type(f.fact_id) is not str:
+            return deny("片段类型无效")
         if f.fact_id not in ids:
             continue
         try:
@@ -232,7 +249,7 @@ def assess(request, grant, fragments, *, token_count=None, limit=5, cursor=None)
             worst[f.unit] = min(f.margin, worst.get(f.unit, f.margin))
     first_blocking = next((f for f in ordered if f.severity == "blocking"), None)
     # 最小上下文不允许在续页绕开当下授权；内容变动也使游标作废。
-    snapshot = digest([asdict(request), asdict(grant), limit, [f.view() for f in ordered]])
+    snapshot = digest([asdict(request), asdict(grant), limit, [asdict(f) for f in ordered]])
     offset = 0
     if cursor is not None:
         if (type(cursor) is not tuple or len(cursor) != 2 or cursor[0] != snapshot
@@ -251,14 +268,30 @@ def assess(request, grant, fragments, *, token_count=None, limit=5, cursor=None)
                     omitted=len(ordered)-end,
                     omitted_range=[end+1, len(ordered)] if end < len(ordered) else None),
                 fragments=[f.view() for f in ordered[offset:end]])
+    if role == "design":
+        # 即便首条 blocking 已在第一页，仍能直达后续被截断的严重项。
+        hidden = Counter(f.severity for f in ordered[end:])
+        entry = next((dict(page=i // limit + 1, id=f.fact_id, locator=f.locator,
+                           sha256=f.source.sha256, severity=f.severity)
+                      for i, f in enumerate(ordered[end:], end)
+                      if f.severity in ("blocking", "important")), None)
+        body["page"] = dict(number=offset // limit + 1, total=len(ordered),
+                            shown=[offset + 1, end], omitted_totals={s: hidden[s] for s in SEVERITY},
+                            next_severe=entry)
     if role in REVIEWS and not required <= {f.fact_id for f in ordered[offset:end]}:
         return deny("关键复核片段不可截断")
     # 本地用途及可信项目身份不与外部服务共享；scope 仅作本地授权和输入绑定。
-    if external:
+    if role != "design":
+        # 盲读、解析与查询都不附带本地选择器、预期判据或空余量等旁路字段。
+        keys = (("text",) if role == "api" else
+                ("id", "objects", "kind", "source", "locator", "text", "coverage"))
+        body = dict(role=role, fragments=[{k: row[k] for k in keys} for row in body["fragments"]])
+    elif external:
         del body["scope"]
     payload = canonical(body)
     if len(payload.encode("utf-8")) > grant.max_bytes:
         return deny("超载荷预算，缩小授权内选择器后重试")
+    counted = None
     if channel in MODEL:
         try:
             counted = token_count(request.target, payload)
@@ -270,7 +303,7 @@ def assess(request, grant, fragments, *, token_count=None, limit=5, cursor=None)
     return Assessment(True, "范围与预算有效", payload, fingerprint,
                       (snapshot, end) if end < len(ordered) else None,
                       request.scope, request.target,
-                      tuple(sorted({f.source.sha256 for f in ordered[offset:end]})))
+                      tuple(sorted({f.source.sha256 for f in ordered[offset:end]})), counted, snapshot)
 
 
 @dataclass(frozen=True)
@@ -284,6 +317,27 @@ class Review:
     evidence_ref: str
 
 
+def _originals(admission):
+    """复查回执与实际投影一致；不信任另行传入的摘要列表。"""
+    try:
+        if admission.input_hash != digest([asdict(admission.scope), asdict(admission.target),
+                                            admission.payload]):
+            return None
+        body = json.loads(admission.payload)
+        rows = body["fragments"]
+        if (body["role"] != admission.target.role or not rows
+                or any(f["kind"] not in ROLES[body["role"]][1] or f["coverage"] != "complete"
+                       for f in rows)):
+            return None
+        sources = [Source(**f["source"]) for f in rows]
+        hashes = {s.sha256 for s in sources}
+        if tuple(sorted(hashes)) == admission.source_hashes:
+            return {s.reference for s in sources}, hashes
+    except (TypeError, KeyError, ValueError):
+        pass
+    return None
+
+
 def reconcile(scope, *, proposer, document, native, mechanical=None):
     """将独立复核回执与预检身份和本轮输入绑定。矛盾退查来源，不作多数票。
 
@@ -291,10 +345,11 @@ def reconcile(scope, *, proposer, document, native, mechanical=None):
     事件层已签收的机械结果，且工程、版本、快照及检查范围须与本轮一致。
     """
     def seen(result_call, role):
-        if result_call is None:
+        if type(result_call) is not tuple or len(result_call) != 2:
             return None
         admission, result = result_call
-        if not isinstance(result, Review) or not admission.admitted or admission.scope != scope:
+        if (type(admission) is not Assessment or type(result) is not Review or admission.admitted is not True
+                or admission.scope != scope or type(proposer) is not Target or proposer.role != "design"):
             return None
         target = admission.target
         if (not isinstance(target, Target) or target.role != role
@@ -304,13 +359,13 @@ def reconcile(scope, *, proposer, document, native, mechanical=None):
                 or result.actor == proposer.actor or result.engine == proposer.engine
                 or type(result.evidence_ref) is not str or not result.evidence_ref.strip()):
             return None
-        return result
+        return result if _originals(admission) else None
 
     d = seen(document, "document_review")
     n = seen(native, "native_review")
     independent = bool(d and n and d.actor != n.actor and d.engine != n.engine
-                       and document[0].source_hashes and native[0].source_hashes
-                       and not set(document[0].source_hashes) & set(native[0].source_hashes))
+                       and d.evidence_ref != n.evidence_ref
+                       and all(not a & b for a, b in zip(_originals(document[0]), _originals(native[0]))))
     review = ("missing_or_shared" if not independent else
               "conflict" if d.assertion_digest != n.assertion_digest else "agree")
     m = "UNKNOWN"
@@ -320,6 +375,7 @@ def reconcile(scope, *, proposer, document, native, mechanical=None):
         snapshot = binding.snapshot
         if ((snapshot.project_id, snapshot.revision, snapshot.fingerprint, binding.scope)
                 == (scope.project, scope.revision, scope.fingerprint, scope.selector)
+                and (scope.binding_hash is None or scope.binding_hash == digest(asdict(binding)))
                 and _hex(binding.dependency_digest)):
             assessment = assess_evidence(result, revision=scope.revision,
                                          key=(binding.check_id, binding.scope),
