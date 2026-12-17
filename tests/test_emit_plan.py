@@ -32,6 +32,7 @@ def fragment(path, refs, *, wires=False):
             add("ATTR", dict(parentId=parent, key=key, value=value))
     if wires:
         for net in ("DIS", "TIME", "CTRL", "OUT"):
+            add("WIRE", {}, net)
             add("ATTR", dict(parentId=net, key="NET", value=net))
             add("LINE", dict(lineGroup=net, startX=1, endX=9, startY=4, endY=4))
     for device in devices:
