@@ -1,0 +1,449 @@
+"""Read-only preflight for the generated, not yet poured, two-sided PCB stage."""
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from decimal import Inexact, localcontext
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+import stat
+
+from . import board, build_routing, native_pour, native_poses, project
+
+
+_UNVERIFIED = (
+    "pour_geometry_and_contact", "actual_pad_contact_and_clearance",
+    "same_version_saved_reopen_and_export", "design_conformance_and_electrical_connectivity",
+    "write_authority_and_manufacturing",
+)
+_NATIVE_ERRORS = (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError)
+
+
+@dataclass(frozen=True)
+class _At:
+    path: str | None = None
+    line: int | None = None
+    domain: str | None = None
+    document: str | None = None
+    kind: str | None = None
+    object_id: str | None = None
+
+
+class _Unknown(ValueError):
+    def __init__(self, code, message, at=_At(), related=()):
+        self.issue = dict(code=code, reason=message, location=asdict(at))
+        if related:
+            self.issue["related"] = [asdict(row) for row in related]
+
+
+def _is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _ident(info):
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+def _read(root, key, identity):
+    """Open an enumerated in-stage file, never a path supplied by native data."""
+    relative = Path(key)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ValueError("源路径超出 stage")
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+        with ExitStack() as stack:
+            def open_fd(path, flags, **kw):
+                desc = os.open(path, flags, **kw)
+                stack.callback(os.close, desc)
+                return desc
+
+            dirs = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+            anchor = open_fd(root, dirs)
+            if _ident(os.fstat(anchor)) != identity:
+                raise ValueError("stage 目录身份已经变化")
+            for name in relative.parts[:-1]:
+                anchor = open_fd(name, dirs, dir_fd=anchor)
+            fd = open_fd(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=anchor)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("stage 原生源不是常规文件")
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                return source.read()
+
+    # Portable: reject reparse points at every component and compare the
+    # open handle to the observed regular file before consuming any content.
+    if _ident(root.lstat()) != identity:
+        raise ValueError("stage 目录身份已经变化")
+    path = root
+    for name in relative.parts:
+        path = path / name
+        info = path.lstat()
+        if _is_link(info):
+            raise ValueError("stage 原生源包含链接或目录联接")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("stage 原生源不是常规文件")
+    with path.open("rb") as source:
+        if (_ident(os.fstat(source.fileno())) != _ident(info) or _ident(path.lstat()) != _ident(info)
+                or _ident(root.lstat()) != identity):
+            raise ValueError("stage 原生源在打开期间变化")
+        return source.read()
+
+
+def _inputs(root):
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or _is_link(info):
+        raise _Unknown("STAGE_SCOPE", "stage 必须是实际目录，不能是链接或目录联接")
+    paths = [p.relative_to(root).as_posix() for p in project.native_files(root)]
+    pcbs = [p for p in paths if p.lower().endswith(".epcb2")]
+    entries = [p for p in paths if p.lower().endswith(".eprj3")]
+    if len(pcbs) != 1 or len(entries) != 1 or "/" in entries[0]:
+        raise _Unknown("STAGE_SCOPE", "需要唯一的板文件和唯一的根 .eprj3 入口")
+    return _ident(info), pcbs[0], entries[0]
+
+
+class _Origins:
+    """Physical-row locators; authoritative acceptance and replay stay in the native reader."""
+    def __init__(self, raw, path):
+        self.path = path
+        self.lines, self.headers, self.active = {}, {}, {}
+        scope = _At(path)
+        for number, text in enumerate(raw.decode("utf-8-sig").split("\n"), 1):
+            if not text.strip():
+                continue
+            header, _, payload = text.rstrip("\r").partition("||")
+            here = _At(path, number, scope.domain, scope.document)
+            try:
+                head = native_poses._object(header)
+                kind, key = head["type"], head.get("id")
+                if type(kind) is not str:
+                    continue
+                if kind == "DOCHEAD":
+                    doc = native_poses._object(payload.removesuffix("|"))
+                    domain, uuid = doc.get("docType"), doc.get("uuid")
+                    if type(domain) is str and type(uuid) is str:
+                        scope = here = _At(path, number, domain, uuid, kind, uuid)
+                        self.headers[uuid] = scope
+                elif type(key) is str:
+                    key = board.normalized(key)
+                    here = _At(path, number, scope.domain, scope.document, kind, key)
+                    ticket, index = head.get("ticket"), (scope.document, key)
+                    if type(ticket) is int and (index not in self.active or ticket > self.active[index][0]):
+                        self.active[index] = ticket, here
+            except _NATIVE_ERRORS:
+                pass  # still retain the line; this pass does not approve any record
+            finally:
+                self.lines[number] = here
+
+    def on(self, document, key=None):
+        header = self.headers.get(document, _At(self.path, document=document))
+        return self.active.get((document, key), (0, header))[1]
+
+
+def _check_records(records, libraries, origins, pcb):
+    def checked(check, rows, items, local_sample, document, code, message):
+        try:
+            check(rows)
+            return
+        except _NATIVE_ERRORS:
+            # Reuse the very same classifier on active rows to locate the
+            # blocker. Keep each document's own layers, never PCB fallback.
+            for key, sample in items:
+                try:
+                    check(local_sample(key, sample))
+                except _NATIVE_ERRORS:
+                    raise _Unknown(code, message, origins.on(document, key)) from None
+            raise _Unknown(code, message, origins.on(document)) from None
+
+    pcb_items = [(key, (kind, body)) for kind, group in records.items() for key, body in group.items()
+                 if kind != "LAYER"]
+
+    def main_sample(key, item):
+        kind, body = item
+        return {"LAYER": records["LAYER"], kind: {key: body}}
+
+    checked(build_routing._check_pcb_records, records, pcb_items, main_sample, pcb,
+            "PCB_OBJECT_UNKNOWN", "板面原生图元或指令未获现有判据支持")
+
+    for uid, definition in libraries.items():
+        layers = {key: pair for key, pair in definition.items() if pair[0] == "LAYER"}
+        for key, (_, layer) in layers.items():
+            try:
+                build_routing._layer_evidence({key: layer})
+            except _NATIVE_ERRORS:
+                raise _Unknown("FOOTPRINT_LAYER", "库内层身份或启用证据不符", origins.on(uid, key)) from None
+        checked(lambda subset: build_routing._check_footprint_records(subset, uid), definition, definition.items(),
+                lambda key, item: {**layers, key: item}, uid, "FOOTPRINT_OBJECT_UNKNOWN",
+                "嵌入封装图元未获现有判据支持；不使用主板层替代库内层证据")
+
+
+def _layer_and_frame(records, outline, origins, pcb):
+    for kind in ("LAYER", "LAYER_PHYS"):
+        for key, body in records[kind].items():
+            try:
+                layer = native_poses._layer_number(key, kind, body)
+                if kind == "LAYER":
+                    role, enabled = native_poses._text(body["layerType"]), body["use"]
+                    expected = native_poses._ROLES.get(layer)
+                    if (type(enabled) is not bool
+                            or (expected is not None and (not enabled or role != expected))
+                            or (enabled and role in native_poses._COPPER and role != expected)
+                            or (15 <= layer <= 46 and role not in ("SIGNAL", "PLANE"))):
+                        raise ValueError
+                elif type(body["zIndex"]) is not int or body.keys() - native_poses._LAYER_PHYS_FIELDS:
+                    raise ValueError
+            except _NATIVE_ERRORS:
+                raise _Unknown("LAYER_EVIDENCE", "原生层身份、角色或启用证据不符",
+                               origins.on(pcb, key)) from None
+    try:
+        native_poses._layers(records)
+    except _NATIVE_ERRORS:
+        related = [origins.on(pcb, k) for kind in ("LAYER_PHYS", "LAYER") for k in records[kind]]
+        raise _Unknown("LAYER_STACK", "不能证明 T=1、B=2 的两层物理层号及顺序",
+                       origins.on(pcb), related) from None
+
+    edges = [(key, row) for key, row in records["POLY"].items() if row.get("polyType") == "BOARD_OUTLINE"]
+    try:
+        frame = native_pour._board_rect(records, outline)
+        # The existing builder frame consumer also requires the native R form.
+        if not edges or edges[0][1]["path"][0] != "R":
+            raise ValueError
+        return frame
+    except _NATIVE_ERRORS:
+        related = [origins.on(pcb, key) for key, _ in edges]
+        at = related[0] if len(related) == 1 else origins.on(pcb)
+        raise _Unknown("BOARD_OUTLINE", "不能证明唯一的原生矩形板框及独立尺寸", at, related) from None
+
+
+def _native_shapes(records, origins, pcb, frame):
+    # Routed shapes in this scope are candidates, not proved clear copper.
+    for kind, coords, sizes in (
+        ("LINE", ("startX", "startY", "endX", "endY"), ("width",)),
+        ("VIA", ("centerX", "centerY"), ("holeDiameter", "viaDiameter")),
+    ):
+        for key, row in records[kind].items():
+            if kind == "LINE" and row.get("layerId") not in build_routing._COPPER:
+                continue  # the own-layer silk gate checked it
+            try:
+                location = tuple(build_routing._number(row[v]) for v in coords)
+                scale = tuple(build_routing._number(row[v]) for v in sizes)
+                if (min(scale) <= 0 or kind == "VIA" and scale[1] <= scale[0]
+                        or kind == "LINE" and location[:2] == location[2:]):
+                    raise ValueError
+            except _NATIVE_ERRORS:
+                raise _Unknown("COPPER_GEOMETRY", "现有走线或通孔没有受支持的原生几何",
+                               origins.on(pcb, key)) from None
+            try:
+                native_poses._text(row["netName"])
+            except _NATIVE_ERRORS:
+                raise _Unknown("COPPER_NET", "现有走线或通孔没有明确的原生网名；不能判定网归属",
+                               origins.on(pcb, key)) from None
+            if any(not (frame[0] <= x <= frame[2] and frame[1] <= y <= frame[3])
+                   for x, y in zip(location[::2], location[1::2])):
+                raise _Unknown("COPPER_BOUNDARY", "现有走线端点或通孔中心不属于该原生板框",
+                               origins.on(pcb, key))
+
+
+def _template(library, layer, uid, origins):
+    try:
+        pads = build_routing._template(library, layer)
+        if pads:
+            return pads
+    except _NATIVE_ERRORS:
+        pass
+    canvas = {k: v for k, v in library.items() if v[0] == "CANVAS"}
+    at = origins.on(uid, next(reversed(canvas), None))
+    if len(canvas) == 1:
+        try:
+            build_routing._template(canvas, layer)
+        except _NATIVE_ERRORS:
+            pass
+        else:
+            seen = set()
+            for key, (kind, body) in library.items():
+                if kind != "PAD":
+                    continue
+                try:
+                    single = build_routing._template({**canvas, key: (kind, body)}, layer)
+                    if not single or seen.intersection(single):
+                        raise ValueError
+                    seen.update(single)
+                except _NATIVE_ERRORS:
+                    at = origins.on(uid, key)
+                    break
+    raise _Unknown("FOOTPRINT_PAD", "封装原点、脚号或同面矩形焊盘不受支持", at)
+
+
+def _associations(records, libraries, origins, pcb, frame):
+    components = records["COMPONENT"]
+    if not components:
+        raise _Unknown("COMPONENT_SCOPE", "没有可核对关联的原生实例", origins.on(pcb))
+    scoped = {"Footprint", "Device", "Unique ID", "Designator"}
+    keys = {key for rows in records.values() for key in rows}
+    attrs = {key: {} for key in components}
+    for key, row in records["ATTR"].items():
+        parent, field = row.get("parentId"), row.get("key")
+        try:
+            if not isinstance(field, str) or not field:
+                raise ValueError
+            if parent in (None, "", "$$root") and field not in scoped:
+                continue
+            owner = board.normalized(native_poses._text(parent))
+            if owner not in keys or field in scoped and owner not in components:
+                raise ValueError
+            if field in ("Footprint", "Device"):
+                if field in attrs[owner]:
+                    raise ValueError
+                attrs[owner][field] = row["value"], key
+        except _NATIVE_ERRORS:
+            raise _Unknown("ATTR_OWNER", "外置属性未唯一绑定到本板文档中的原生宿主",
+                           origins.on(pcb, key)) from None
+
+    owners = {}
+    devices = {uid for uid, loc in origins.headers.items() if loc.domain == "DEVICE"}
+    for key, body in components.items():
+        fields = attrs[key]
+        try:
+            native, layer = body["attrs"], body["layerId"]
+            if (type(native) is not dict or type(layer) is not int or layer not in native_poses._ROLES
+                    or body.get("pinSwap") or body.get("layerIdReplacements") or body.get("partitionId")
+                    or native.get("Footprints") or native.get("Reuse Block")
+                    or any(body.get(k, False) is not False for k in ("mirror", "isMirror"))):
+                raise ValueError
+            for axis in ("x", "y"):
+                build_routing._number(body[axis])
+            build_routing._quarter(body["angle"])
+        except _NATIVE_ERRORS:
+            raise _Unknown("COMPONENT_SCOPE", "实例缺少同面坐标/层证据或含未支持覆写",
+                           origins.on(pcb, key)) from None
+        supplied = {k: v[0] for k, v in fields.items()}
+        for field, known in (("Footprint", libraries), ("Device", devices)):
+            if field == "Device" and field not in native and field not in supplied:
+                continue  # do not make DEVICE a new requirement for every instance
+            try:
+                uid = native_poses._saved_field(native, supplied, field)
+                if uid not in known:
+                    raise ValueError
+            except _NATIVE_ERRORS:
+                source_key = fields[field][1] if field in fields else key
+                raise _Unknown("COMPONENT_LIBRARY", f"实例的 {field} 未唯一绑定本文件对应库域",
+                               origins.on(pcb, source_key)) from None
+            if field == "Footprint":
+                pads = _template(libraries[uid], layer, uid, origins)
+                with localcontext() as context:
+                    context.prec = 48
+                    context.traps[Inexact] = True
+                    for local_id, geometry in pads.values():
+                        try:
+                            x, y, w, h = build_routing._placed(body, geometry)
+                            if not native_pour._inside((x-w/2, y-h/2, x+w/2, y+h/2), frame):
+                                raise ValueError
+                        except _NATIVE_ERRORS:
+                            raise _Unknown("PAD_BOUNDARY", "按本板实例位姿关联的矩形焊盘不能确认为板框内",
+                                           origins.on(pcb, key), (origins.on(uid, local_id),)) from None
+                owners[key] = pads
+    actual = set()
+    for key, row in records["PAD_NET"].items():
+        try:
+            tag, owner, pin, local = board.decode(key)
+            if (tag != "PAD_NET" or any(type(v) is not str for v in (owner, pin, local))
+                    or row.get("partitionId") or row.keys() - {
+                        "padNet", "padLen", "propagationDelay", "partitionId", "attrsMap"}
+                    or type(row.get("padNet")) is not str or (owner, pin) in actual
+                    or owners[owner][pin][0] != local):
+                raise ValueError
+        except _NATIVE_ERRORS:
+            raise _Unknown("PAD_NET_OWNER", "PAD_NET 未唯一绑定本板组件及其封装中的精确字符串脚号、局部焊盘",
+                           origins.on(pcb, key)) from None
+        actual.add((owner, pin))
+    for owner, items in owners.items():
+        if any((owner, pin) not in actual for pin in items):
+            raise _Unknown("PAD_NET_COVERAGE", "本板 PAD_NET 未覆盖当前封装的物理端点；不能从设计补齐",
+                           origins.on(pcb, owner))
+    return len(owners), len(actual)
+
+
+def _inspect(raw, entry, board_path, entry_path, outline, report):
+    try:
+        document = native_poses._object(entry)
+        pcbs = document["profile"]["pcbs"]
+        if document["format"] != "folder" or type(pcbs) not in (list, dict) or len(pcbs) != 1:
+            raise ValueError
+        pcb = native_poses._text(next(iter(pcbs)))
+    except _NATIVE_ERRORS:
+        raise _Unknown("PROJECT_ENTRY", "入口未声明唯一的原生 PCB 身份", _At(entry_path)) from None
+    try:
+        origins = _Origins(raw, board_path)
+    except UnicodeError:
+        raise _Unknown("NATIVE_RECORD", "板文件不是受支持的 UTF-8", _At(board_path)) from None
+    try:
+        saved = native_poses._read_saved(raw, pcb)
+        records = saved.project(poses=False)
+    except _NATIVE_ERRORS as exc:
+        match = re.match(r"PCB 第 (\d+) 行", str(exc))
+        at = origins.lines.get(int(match[1]), _At(board_path)) if match else _At(board_path)
+        raise _Unknown("NATIVE_RECORD", "原生记录、文档域或版本归属不受现有保存解析器支持", at) from None
+
+    boundaries, filled = len(records["POUR"]), len(records["POURED"])
+    if boundaries or filled:
+        kind = "POURED" if filled else "POUR"
+        report["ground"] = dict(status="EXISTING_UNVERIFIED", boundaries=boundaries, filled=filled)
+        raise _Unknown("EXISTING_FILL" if filled else "EXISTING_BOUNDARY",
+                       "已存在实铺记录，不能以待生成地铜代替同版保存/重开实证" if filled else
+                       "已存在覆铜边界或指令，不是本次尚未生成的实铺",
+                       origins.on(pcb, next(iter(records[kind]))))
+    report["ground"] = dict(status="NOT_GENERATED_IN_STAGE", boundaries=0, filled=0)
+    frame = _layer_and_frame(records, outline, origins, pcb)
+    try:
+        libraries = build_routing._footprints(raw)
+    except _NATIVE_ERRORS:
+        raise _Unknown("FOOTPRINT_DOMAIN", "独立封装解析没有得到受支持的同版原生记录", origins.on(pcb)) from None
+    _check_records(records, libraries, origins, pcb)
+    _native_shapes(records, origins, pcb, frame)
+    components, pads = _associations(records, libraries, origins, pcb, frame)
+    report["coverage"] = dict(components=components, linked_pads=pads, library_footprints=len(libraries))
+
+
+def preflight(stage, *, outline):
+    """Inspect only the explicit stage directory and its caller-held outline.
+
+    The outline supplies independent width/height in mil. SUPPORTED only
+    recognizes this native representation and its local associations; it
+    neither grants writes nor accepts the physical board. UNKNOWN reports a
+    first blocker, not exhaustive diagnostics.
+    """
+    report = dict(status="UNKNOWN", scope="native_pcb_stage", unverified=list(_UNVERIFIED))
+    try:
+        root = Path(stage)
+        try:
+            outline = {k: outline[k] for k in ("width", "height")}
+            if min(map(native_pour._number, outline.values())) <= 0:
+                raise ValueError
+        except _NATIVE_ERRORS:
+            raise _Unknown("OUTLINE_INPUT", "需要独立声明的正板宽与高（mil）") from None
+        shape = _inputs(root)
+        identity, pcb_path, entry_path = shape
+        raw, entry = _read(root, pcb_path, identity), _read(root, entry_path, identity)
+        report["sources"] = {key: sha256(data).hexdigest() for key, data in ((pcb_path, raw), (entry_path, entry))}
+        issue = None
+        try:
+            _inspect(raw, entry, pcb_path, entry_path, outline, report)
+        except _Unknown as exc:
+            issue = exc.issue
+        try:
+            if (_inputs(root) != shape or _read(root, pcb_path, identity) != raw
+                    or _read(root, entry_path, identity) != entry
+                    or _inputs(root) != shape):
+                raise ValueError
+        except (OSError, ValueError):
+            report.pop("coverage", None)
+            report.pop("ground", None)
+            raise _Unknown("STAGE_DRIFT", "读取前后的 stage 路径、入口或板文件原字节不一致",
+                           _At(pcb_path)) from None
+        if issue is None:
+            report["status"] = "SUPPORTED"
+        else:
+            report["issue"] = issue
+    except _Unknown as exc:
+        report["issue"] = exc.issue
+    except (OSError, ValueError, TypeError, RecursionError):
+        report["issue"] = _Unknown("STAGE_READ", "stage 输入不可读或不在受支持的文件作用域内").issue
+    return report
