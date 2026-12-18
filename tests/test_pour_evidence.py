@@ -51,7 +51,9 @@ class PourEvidenceTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.pin_path = Path(tmp.name)/"independent-metrology.json"
+        self.root = Path(tmp.name)/"project"
+        self.root.mkdir()
         self.path = self.root/"assembly.epcb2"
         (self.root/"assembly.eprj3").write_bytes(json_bytes(dict(
             name="cu-check", format="folder", profile=dict(pcbs={PCB_ID: {}}, sheets={"pg": {}}))))
@@ -117,22 +119,29 @@ class PourEvidenceTests(unittest.TestCase):
         raw["forgepcb"] = nets.seal(raw,revision,editor)
         return json_bytes(raw)
 
-    def external_basis(self, observation):
-        # A distinct synthetic authority. Its world coordinates are fixed above;
-        # only its identity binding names the observed original receipt.
-        return dict(format=pour_evidence.WORLD_RECEIPT,pcb_id=PCB_ID,fingerprint=self.fp,
-                    observation_sha256=digest(observation),
-                    source=dict(locator="independently measured world fixture",sha256="b"*64),
+    def external_basis(self):
+        # A distinct synthetic metrology file; none of its values come from the observation.
+        return dict(format=pour_evidence.WORLD_METROLOGY,pcb_id=PCB_ID,
                     editor=dict(saved=EDITOR,reopened=EDITOR), units=dict.fromkeys(DOMAIN_NAMES,"mil"),
                     coordinates=dict.fromkeys(POINTS_DOMAINS,"native_top"),
                     world_layer=2,rectangles_mil=deepcopy(RECTANGLES),world_pads=deepcopy(PADS))
 
-    def audit(self, observation=None, basis=None, **override):
+    def audit(self, observation=None, basis=None, *, binding_change=None, **override):
         observed = self.observation() if observation is None else observation
-        data = json_bytes(basis) if basis is not None else None
+        metrology = checkpoint = None
+        if basis is not None:
+            # Project files are separate from the metrology holder.
+            data = json_bytes(basis)
+            path = self.pin_path
+            path.write_bytes(data)
+            metrology = pour_evidence.pin_metrology(pour_evidence.GroundTrust(path, digest(data)))
+            bind = dict(format=pour_evidence.WORLD_CHECKPOINT, pcb_id=PCB_ID, fingerprint_before=self.fp,
+                        fingerprint_after=self.fp, observation_sha256=digest(observed), metrology_sha256=digest(data))
+            if binding_change:
+                binding_change(bind)
+            checkpoint = json_bytes(bind)
         args = dict(fingerprint=self.fp, observations=observed, observations_sha256=digest(observed),
-                    authority=data, authority_sha256=digest(data) if data is not None else None,
-                    outline=BOARD, rules=grid.Rules())
+                    metrology=metrology, checkpoint=checkpoint, outline=BOARD, rules=grid.Rules())
         args.update(override)
         before = self.path.read_bytes()
         r = pour_evidence.audit(self.root, **args)
@@ -141,7 +150,7 @@ class PourEvidenceTests(unittest.TestCase):
 
     def test_trusted_full_rectangle_and_real_bottom_pad_with_same_xy_top_pad(self):
         observation = self.observation()
-        result = self.audit(observation, self.external_basis(observation))
+        result = self.audit(observation, self.external_basis())
         self.assertEqual(result["raw"]["status"], "MATCH")
         self.assertEqual(result["raw"]["scope"], "full_export")
         self.assertTrue(all(s["status"] == "PASS" for s in result["evidence"].values()), result)
@@ -156,7 +165,7 @@ class PourEvidenceTests(unittest.TestCase):
         self.assertEqual(no_basis["raw"]["status"], "MISMATCH")
         self.assertEqual(no_basis["equivalence"]["status"], "UNKNOWN")
         self.assertEqual(no_basis["physical"]["status"], "UNKNOWN")
-        verified = self.audit(obs, self.external_basis(obs))
+        verified = self.audit(obs, self.external_basis())
         self.assertEqual(verified["raw"]["status"], "MISMATCH")
         self.assertEqual(verified["equivalence"]["status"], "EQUIVALENT")
         self.assertEqual(verified["physical"]["status"], "PASS")
@@ -168,7 +177,7 @@ class PourEvidenceTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.runtime["fills"][0]["path"] = path
                 obs = self.observation()
-                actual = self.audit(obs, self.external_basis(obs))
+                actual = self.audit(obs, self.external_basis())
                 self.assertEqual(actual["raw"]["status"], "MISMATCH")
                 self.assertEqual(actual["equivalence"]["status"], wanted)
                 self.assertEqual(actual["physical"]["status"], "UNKNOWN")
@@ -190,17 +199,17 @@ class PourEvidenceTests(unittest.TestCase):
         self.assertEqual(result["physical"]["status"], "UNKNOWN")
         self.assertEqual(result["evidence"]["units"]["status"], "UNKNOWN")
         # Even when source/versions/units/frame and layer can be established, no ARC solver is used.
-        result = self.audit(observation, self.external_basis(observation))
+        result = self.audit(observation, self.external_basis())
         self.assertEqual(result["evidence"]["world_layer"]["status"], "PASS")
         self.assertEqual(result["evidence"]["registration"]["location"], "saved.POURED")
         self.assertEqual(result["physical"]["status"], "UNKNOWN")
-        result = self.audit(self.observation(), self.external_basis(self.observation()))
+        result = self.audit(self.observation(), self.external_basis())
         self.assertEqual(result["evidence"]["pad_world"]["status"], "PASS")
         self.assertEqual(result["physical"]["status"], "UNKNOWN")
 
     def test_pcb_only_matching_rectangle_can_never_report_contact(self):
         observed = self.observation(pcb_only=True)
-        result = self.audit(observed, self.external_basis(observed))
+        result = self.audit(observed, self.external_basis())
         self.assertEqual(result["raw"]["status"], "MATCH")
         self.assertEqual(result["evidence"]["registration"]["status"], "PASS")
         self.assertEqual(result["physical"]["status"], "UNKNOWN")
@@ -209,7 +218,7 @@ class PourEvidenceTests(unittest.TestCase):
     def test_full_export_netlist_or_drc_issue_is_not_offset_by_zero_ratlines(self):
         for obs, where in ((self.observation(drc_ok=False), "reopened.drc"),
                            (self.observation(device_match=False), "reopened.netlists")):
-            result = self.audit(obs, self.external_basis(obs))
+            result = self.audit(obs, self.external_basis())
             self.assertEqual(result["raw"]["status"], "MATCH")
             self.assertEqual(result["evidence"]["registration"]["status"], "PASS")
             self.assertEqual((result["physical"]["status"], result["physical"]["location"]), ("UNKNOWN",where))
@@ -219,7 +228,7 @@ class PourEvidenceTests(unittest.TestCase):
         self.runtime["fills"][0]["path"] = ["R",8.2,22.6,4.2,2.7,0,0]
         self.fp = self.write()
         observation = self.observation()
-        result = self.audit(observation, self.external_basis(observation))
+        result = self.audit(observation, self.external_basis())
         self.assertEqual(result["raw"]["status"], "MATCH")
         self.assertEqual(result["evidence"]["units"]["status"], "PASS")
         self.assertEqual(result["physical"]["status"], "UNKNOWN")
@@ -254,7 +263,7 @@ class PourEvidenceTests(unittest.TestCase):
 
     def test_missing_trust_version_layer_units_and_misbound_revisions(self):
         obs = self.observation()
-        basis = self.external_basis(obs)
+        basis = self.external_basis()
         for where, other in (
             ("reopened.receipt",{"observations_sha256":None}),
             ("reopened.receipt",{"observations_sha256":"0"*64}),
@@ -266,12 +275,18 @@ class PourEvidenceTests(unittest.TestCase):
             self.assertEqual(self.audit(other)["raw"]["location"], "reopened.revision")
         self.assertEqual(self.audit(self.observation(ground=False))["raw"]["location"], "reopened.groundGeometry")
         self.assertEqual(self.audit(self.observation(count=True))["raw"]["status"], "MISMATCH")
-        self.assertEqual(self.audit(obs, basis, authority_sha256=None)["physical"]["location"], "basis.receipt")
+        self.assertEqual(self.audit(obs, basis, metrology=None)["physical"]["location"], "basis.receipt")
+
+        for edit, where in (
+            (lambda b:b.update(metrology_sha256=digest(obs)), "basis.source.sha256"),
+            (lambda b:b.update(metrology_sha256=digest(self.path.read_bytes())), "basis.source.sha256"),
+            (lambda b:b.update(fingerprint_before="f"*64), "basis.binding"),
+        ):
+            r = self.audit(obs, basis, binding_change=edit)
+            self.assertEqual(r["raw"]["status"], "MATCH")
+            self.assertEqual((r["evidence"]["source"]["status"], r["physical"]["location"]), ("UNKNOWN", where))
 
         for key, change, where in (
-            ("source", lambda b:b["source"].update(sha256=digest(obs)), "basis.source.sha256"),
-            ("source", lambda b:b["source"].update(sha256=digest(self.path.read_bytes())), "basis.source.sha256"),
-            ("source", lambda b:b.update(fingerprint="f"*64), "basis.binding"),
             ("version", lambda b:b["editor"].update(saved="4.1.129"), "basis.editor"),
             ("units", lambda b:b["units"].pop("saved_stroke_width"), "basis.units"),
             ("units", lambda b:b["units"].update(reopened_fill="10mil"), "basis.units.reopened_fill"),
@@ -295,7 +310,7 @@ class PourEvidenceTests(unittest.TestCase):
         self.template_layer = 1
         self.fp = self.write()
         observed = self.observation()
-        result = self.audit(observed, self.external_basis(observed))
+        result = self.audit(observed, self.external_basis())
         self.assertEqual(result["raw"]["status"], "MATCH")
         self.assertEqual(result["evidence"]["pad_world"]["status"], "UNKNOWN")
         self.assertEqual(result["physical"]["status"], "UNKNOWN")
@@ -304,7 +319,7 @@ class PourEvidenceTests(unittest.TestCase):
         self.extra.append(("FILL", "unexpected-copper", dict(layerId=2, netName="SENSE")))
         self.fp = self.write()
         observed = self.observation()
-        result = self.audit(observed, self.external_basis(observed))
+        result = self.audit(observed, self.external_basis())
         self.assertEqual(result["raw"]["status"], "MATCH")
         self.assertEqual(result["physical"]["status"], "UNKNOWN")
         self.assertIn("未核验图元", result["physical"]["reason"])
@@ -315,7 +330,7 @@ class PourEvidenceTests(unittest.TestCase):
         self.runtime["fills"][0]["path"] = ["R",150,226,42,27,0,0]
         self.fp = self.write()
         observation = self.observation()
-        basis = self.external_basis(observation)
+        basis = self.external_basis()
         basis["rectangles_mil"]["solid"] = [150,199,192,226]
         result = self.audit(observation,basis)
         self.assertTrue(all(s["status"] == "PASS" for s in result["evidence"].values()))
@@ -341,7 +356,7 @@ class PourEvidenceTests(unittest.TestCase):
         self.bottom_role = "SIGNAL"
         self.fp = self.write()
         obs = self.observation()
-        result = self.audit(obs, self.external_basis(obs))
+        result = self.audit(obs, self.external_basis())
         self.assertEqual(result["raw"]["status"], "MATCH")
         self.assertEqual(result["evidence"]["world_layer"]["status"], "UNKNOWN")
         self.assertEqual(result["physical"]["location"], "saved.layers")

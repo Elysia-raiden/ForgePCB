@@ -1,9 +1,9 @@
 """CU-02: audit same-revision raw pour data independently of physical authority.
 
-The caller must independently pin the original observation receipt and, for
-physical use, an independent, versioned world-evidence receipt. A digest is a
-binding, not provenance or a signature. This module never makes either receipt
-or their expected digests from a readback request, design, or the saved file.
+Physical use requires metrology pinned by the accepting caller before
+candidate generation, plus a late binding to the saved version and original
+observation. A digest is a binding, not provenance or a signature. This module
+does not make either original or expected digest from a request or design.
 
 A matching or geometrically equivalent observation is not a physical pass.
 The sole physical subset is the existing exact, single, no-stroke solid
@@ -21,7 +21,8 @@ from . import board, build_routing, native_poses, native_pour, nets, project
 
 
 PCB_RECEIPT = "forgepcb-pcb-pour-observation-v1"
-WORLD_RECEIPT = "forgepcb-pour-world-evidence-v1"
+WORLD_METROLOGY = "forgepcb-pour-metrology-v1"
+WORLD_CHECKPOINT = "forgepcb-pour-checkpoint-v1"
 _DOMAINS = ("saved_boundary", "saved_fill", "saved_stroke_width",
             "reopened_boundary", "reopened_fill", "reopened_stroke_width", "board_world", "pad_world")
 _COORDINATES = tuple(d for d in _DOMAINS if not d.endswith("stroke_width"))
@@ -30,12 +31,26 @@ _STAGES = (*_BASIS, "full_export", "pad_world", "registration")
 
 
 @dataclass(frozen=True)
+class GroundTrust:
+    """Original metrology file and SHA-256 held by the accepting caller."""
+
+    path: Path
+    sha256: str
+
+
+@dataclass(frozen=True)
+class _PinnedMetrology:
+    path: Path
+    data: bytes
+    sha256: str
+
+
+@dataclass(frozen=True)
 class GroundEvidence:
-    """Caller-held out-of-band receipts; no derivation from a build request."""
+    """Late original observation and checkpoint; no power to set metrology."""
 
     observations_sha256: str | None = None
-    authority: bytes | None = None
-    authority_sha256: str | None = None
+    checkpoint: bytes | None = None
 
 
 class UnprovenGround(native_pour.UnknownPour):
@@ -242,21 +257,78 @@ def _attempt(report, key, fn, *, ok="PASS", contradiction="UNKNOWN"):
     return None
 
 
-def _authority(data, digest, observation_digest, fingerprint, pcb_id, saved_hashes):
-    _pin(data, digest, "basis.receipt")
-    receipt = _json(data, "basis.receipt")
-    _require(receipt.get("format") == WORLD_RECEIPT, "basis.format", "unsupported independent world-evidence format")
-    source = receipt.get("source")
-    _keys(source, ("locator", "sha256"), "basis.source")
-    _text(source["locator"], "basis.source.locator")
-    compared = {observation_digest, fingerprint, *saved_hashes}
-    _require(_hex(source["sha256"]) and source["sha256"] not in compared | {digest}
-             and digest not in compared, "basis.source.sha256",
-             "world authority must not be its own receipt, saved project or reopen observation")
-    _require(receipt.get("pcb_id") == pcb_id and receipt.get("fingerprint") == fingerprint
-             and receipt.get("observation_sha256") == observation_digest, "basis.binding",
-             "independent authority is not for this board, saved version and original observation")
-    return receipt
+def _original(path):
+    meta = path.lstat()
+    _require(stat.S_ISREG(meta.st_mode) and not (
+        getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+        "basis.source", "metrology original must be a plain file")
+    return path.read_bytes()
+
+
+def _metrology(data):
+    basis = _json(data, "basis.source")
+    _require(basis.get("format") == WORLD_METROLOGY
+             and not basis.keys() - {"format", "pcb_id", "editor", "units", "coordinates",
+                                     "world_layer", "rectangles_mil", "world_pads"},
+             "basis.source.format", "expected an independent original metrology file")
+    _text(basis.get("pcb_id"), "basis.source.pcb_id")
+    return basis
+
+
+def pin_metrology(trust, *, candidate_dir=None):
+    """Check the accepting party's pinned original before producing any candidate."""
+    try:
+        _require(type(trust) is GroundTrust, "basis.source", "an explicit accepting-party pin is required")
+        original = Path(trust.path)
+        _require(not original.is_symlink(), "basis.source", "metrology original cannot be a symlink")
+        path = original.resolve(strict=True)
+        _require(candidate_dir is None or not path.is_relative_to(Path(candidate_dir).resolve()),
+                 "basis.source", "metrology original must be outside candidate outputs")
+        data = _original(path)
+        _pin(data, trust.sha256, "basis.source.sha256")
+        _metrology(data)
+        return _PinnedMetrology(path, data, trust.sha256)
+    except (_Gap, OSError, TypeError, ValueError) as exc:
+        where = exc.location if isinstance(exc, _Gap) else "basis.source"
+        why = exc.reason if isinstance(exc, _Gap) else str(exc)
+        raise ValueError(f"底面地铜 UNKNOWN [{where}]：{why}") from exc
+
+
+def _still_pinned(metrology):
+    try:
+        _require(_original(metrology.path) == metrology.data,
+                 "basis.source", "metrology original changed since admission")
+    except OSError as exc:
+        raise _Gap("basis.source", "metrology original is no longer accessible") from exc
+    return True
+
+
+def keep_metrology(metrology):
+    """Final check immediately before contract publication."""
+    try:
+        _still_pinned(metrology)
+    except _Gap as exc:
+        raise ValueError(f"底面地铜 UNKNOWN [{exc.location}]：{exc.reason}") from exc
+
+
+def _authority(metrology, checkpoint, observation_digest, fingerprint, pcb_id, saved_hashes):
+    _require(type(metrology) is _PinnedMetrology, "basis.receipt",
+             "the accepting party did not pin original metrology before build")
+    _still_pinned(metrology)
+    _pin(metrology.data, metrology.sha256, "basis.source.sha256")
+    basis = _metrology(metrology.data)
+    bind = _json(checkpoint, "basis.receipt")
+    _keys(bind, ("format", "metrology_sha256", "pcb_id", "fingerprint_before",
+                 "fingerprint_after", "observation_sha256"), "basis.receipt")
+    _require(bind["format"] == WORLD_CHECKPOINT, "basis.receipt", "unsupported checkpoint format")
+    _require(bind["metrology_sha256"] == metrology.sha256
+             and metrology.sha256 not in {observation_digest, fingerprint, *saved_hashes},
+             "basis.source.sha256", "checkpoint does not name the accepting party's original metrology")
+    _require(basis["pcb_id"] == bind["pcb_id"] == pcb_id
+             and bind["fingerprint_before"] == bind["fingerprint_after"] == fingerprint
+             and bind["observation_sha256"] == observation_digest, "basis.binding",
+             "checkpoint or metrology is not for this board, saved version and original observation")
+    return basis
 
 
 def _version(basis, editor):
@@ -400,7 +472,7 @@ def _pads(basis, saved_pads):
 
 
 def audit(root, *, fingerprint, observations, observations_sha256=None,
-          authority=None, authority_sha256=None, outline=None, rules=None):
+          metrology=None, checkpoint=None, outline=None, rules=None):
     """Report raw equality, exact rectangle equivalence, and physical scope.
 
     For a PCB-only receipt, the original independent producer records its
@@ -408,12 +480,12 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
     Full export uses the existing sealed envelope. Supply the original
     out-of-band SHA-256 for either; the embedded revision does not attest origin.
 
-    Authority is a separate original WORLD_RECEIPT with its own pretrusted
-    digest and independent source locator+digest. It binds this revision, PCB
-    and original observation, editor build(s), per-domain units/frame, actual
-    world layer, absolute outline/boundary/solid measurements, and complete
-    world-pad samples. Get it outside both compared producers, not by reading
-    a request, design, or one side of the comparison and filling the fields.
+    For physical checks the accepting caller must pre-pin the metrology original
+    with pin_metrology. It declares editor builds, board, units/frame, world
+    layer, absolute outline/boundary/solid and complete world pads. The late
+    checkpoint can only bind that immutable pin to the actual board, observed
+    before/after save fingerprint and original receipt; it cannot supply the
+    metrology. Neither checksum nor this in-process API authenticates a producer.
     Current supported map is native-top mil identity, no conversion. A caller
     requesting physical checks must additionally supply the independent outline
     and rules; actual pad coverage is re-read and matched to the separate world
@@ -460,8 +532,10 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
         report["raw"].update(scope=scope, fill_records=len(saved.fills), fingerprint=fingerprint)
         ev = report["evidence"]
         basis = _attempt(ev, "source", lambda: _authority(
-            authority, authority_sha256, observations_sha256, fingerprint, pcb_id, before.values()))
+            metrology, checkpoint, observations_sha256, fingerprint, pcb_id, before.values()))
         if basis is not None:
+            ev["source"].update(metrology_sha256=metrology.sha256, pcb_id=pcb_id,
+                                fingerprint=fingerprint, observation_sha256=observations_sha256)
             _attempt(ev, "version", lambda: _version(basis, editor))
             _attempt(ev, "units", lambda: _domains(basis, "units", _DOMAINS, "mil"))
             _attempt(ev, "coordinates", lambda: _domains(basis, "coordinates", _COORDINATES, "native_top"))
@@ -515,4 +589,12 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
         report["equivalence"] = report["raw"].copy()
         report["evidence"] = {key: _unknown("saved.revision", "saved project changed") for key in _STAGES}
         report["physical"] = _unknown("saved.revision", "saved project changed")
+    elif report["evidence"]["source"]["status"] == "PASS":
+        try:
+            _still_pinned(metrology)
+        except _Gap as exc:
+            reason = _unknown(exc.location, exc.reason)
+            report["evidence"]["source"] = reason
+            report["equivalence"] = reason.copy()
+            report["physical"] = reason.copy()
     return report

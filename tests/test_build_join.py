@@ -155,9 +155,11 @@ class BuildJoinTests(unittest.TestCase):
         self.world_pads = list(WORLD_PADS)
         self.producer_payload = None
         self.original_receipt = None
-        self.authority_receipt = None
+        self.checkpoint = None
         self.evidence_reads = 0
-        self.authority_change = None
+        self.checkpoint_change = None
+        self.metrology_digest = None
+        self.metrology_path = self.root/f"{self.out.name}.independent-metrology.json"
         self.after_pour = None
 
     def binding(self, i):
@@ -314,19 +316,30 @@ class BuildJoinTests(unittest.TestCase):
         produced = json.loads(self.producer_payload)
         produced["forgepcb"] = nets.seal(produced, revision, "synthetic")
         self.original_receipt = project.canonical(produced).encode()
-        receipt = dict(format=pour_evidence.WORLD_RECEIPT, pcb_id="p-b", fingerprint=revision,
+        receipt = dict(format=pour_evidence.WORLD_CHECKPOINT, pcb_id="p-b",
+                       fingerprint_before=revision, fingerprint_after=project.digest(project.snapshot(args.project)),
                        observation_sha256=sha256(self.original_receipt).hexdigest(),
-                       source=dict(locator="synthetic independent world metrology", sha256="b"*64),
-                       editor=dict(saved="synthetic", reopened="synthetic"),
-                       units=dict.fromkeys(WORLD_UNITS, "mil"),
-                       coordinates=dict.fromkeys(WORLD_FRAMES, "native_top"), world_layer=2,
-                       rectangles_mil=deepcopy(self.world_rectangles), world_pads=[
-                           dict(object_id=uid, pin=pin, net=net, world_layer=side, rect_mil=list(rect))
-                           for uid,pin,net,side,*rect in self.world_pads])
-        if self.authority_change:
-            self.authority_change(receipt)
-        self.authority_receipt = project.canonical(receipt).encode()
+                       metrology_sha256=self.metrology_digest)
+        if self.checkpoint_change:
+            self.checkpoint_change(receipt)
+        self.checkpoint = project.canonical(receipt).encode()
         return report
+
+    def metrology_original(self, *, pcb_id="p-b", editor="synthetic"):
+        data = dict(format=pour_evidence.WORLD_METROLOGY, pcb_id=pcb_id,
+                    editor=dict(saved=editor, reopened=editor),
+                    units=dict.fromkeys(WORLD_UNITS, "mil"),
+                    coordinates=dict.fromkeys(WORLD_FRAMES, "native_top"), world_layer=2,
+                    rectangles_mil=deepcopy(self.world_rectangles), world_pads=[
+                        dict(object_id=uid, pin=pin, net=net, world_layer=side, rect_mil=list(rect))
+                        for uid,pin,net,side,*rect in self.world_pads])
+        return project.canonical(data).encode()
+
+    def admit_metrology(self, **scope):
+        original = self.metrology_original(**scope)
+        self.metrology_path.write_bytes(original)
+        self.metrology_digest = sha256(original).hexdigest()
+        return pour_evidence.GroundTrust(self.metrology_path, self.metrology_digest)
 
     def independent_ground(self, *, world=True):
         self.evidence_reads += 1
@@ -335,25 +348,25 @@ class BuildJoinTests(unittest.TestCase):
         self.assertTrue((self.out/"nets.json").is_file())
         self.assertIsNotNone(self.original_receipt)
         observed = sha256(self.original_receipt).hexdigest()
-        if not world:
-            return pour_evidence.GroundEvidence(observations_sha256=observed)
-        return pour_evidence.GroundEvidence(observed, self.authority_receipt,
-                                            sha256(self.authority_receipt).hexdigest())
+        return pour_evidence.GroundEvidence(observed, self.checkpoint if world else None)
 
     def run_join(self, *, escape=(ESCAPE,), via_cost=280000, two_sided_smd=True, with_intent=True,
-                 pose_reader=None, export=None, wire=lambda d, g: {}, ground_reader=DEFAULT_EVIDENCE):
+                 pose_reader=None, export=None, wire=lambda d, g: {}, ground_reader=DEFAULT_EVIDENCE,
+                 trust=DEFAULT_EVIDENCE):
         args = Namespace(out=self.out, scripts=self.root, format_dir=self.root, node="unused")
         decl = self.intent if with_intent else None
         before = deepcopy((self.design, self.circuit, self.intent, self.geodata))
         if ground_reader is DEFAULT_EVIDENCE:
             ground_reader = self.independent_ground if two_sided_smd is True else None
+        if trust is DEFAULT_EVIDENCE:
+            trust = self.admit_metrology() if two_sided_smd is True else None
         with patch.object(builder, "run", self.generator), patch.object(cli, "run", self.client):
             try:
                 return builder.build(args, export or self.export, self.circuit, self.design, WIDTHS, RULES,
                                      wire, lambda a,b,_: nets.check(a,b), emit_plan=self.plan,
                                      assembly_intent=decl, escape=escape, via_cost=via_cost,
                                      two_sided_smd=two_sided_smd, pose_reader=pose_reader,
-                                     ground_evidence_reader=ground_reader)
+                                     ground_evidence_reader=ground_reader, ground_trust=trust)
             finally:
                 self.assertEqual(before, (self.design, self.circuit, self.intent, self.geodata))
 
@@ -528,7 +541,7 @@ class BuildJoinTests(unittest.TestCase):
                     self.assertEqual(self.evidence_reads, 0)
                     self.assertNotIn("observations", self.exported)
                     self.assertIsNone(self.original_receipt)
-                    self.assertIsNone(self.authority_receipt)
+                    self.assertIsNone(self.checkpoint)
                     self.assertFalse((self.out/"project").exists())
                     captured = json.loads(self.producer_payload)["value"]
                     self.assertEqual(captured["groundFills"], 1)
@@ -601,11 +614,11 @@ class BuildJoinTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.set_case()
                 if mode == "stale":
-                    self.authority_change = lambda basis: basis.update(fingerprint="a"*64)
+                    self.checkpoint_change = lambda checkpoint: checkpoint.update(fingerprint_after="a"*64)
                 elif mode == "wrong-board":
-                    self.authority_change = lambda basis: basis.update(pcb_id="wrong-board")
+                    self.checkpoint_change = lambda checkpoint: checkpoint.update(pcb_id="wrong-board")
                 elif mode == "self-sourced":
-                    self.authority_change = lambda basis: basis["source"].update(sha256=basis["observation_sha256"])
+                    self.checkpoint_change = lambda checkpoint: checkpoint.update(metrology_sha256=checkpoint["observation_sha256"])
                 elif mode == "same-wrong-scale":
                     self.ground_rows[1][2]["pourFill"][0]["path"] = [["R", 7.2, 26.8, 2.7, 1.6, 0, 0]]
                     self.reopened_ground["fills"][0]["path"] = ["R", 7.2, 26.8, 2.7, 1.6, 0, 0]
@@ -643,8 +656,7 @@ class BuildJoinTests(unittest.TestCase):
         # when the saved document order changes, even though copper did not.
         self.set_case(library_first=True)
         passed = self.run_join(escape=None)
-        old = pour_evidence.GroundEvidence(sha256(self.original_receipt).hexdigest(), self.authority_receipt,
-                                          sha256(self.authority_receipt).hexdigest())
+        old = pour_evidence.GroundEvidence(sha256(self.original_receipt).hexdigest(), self.checkpoint)
         self.set_case(library_first=False)
 
         def carry_previous_world():
@@ -679,6 +691,105 @@ class BuildJoinTests(unittest.TestCase):
         self.assertEqual(self.evidence_reads, 1)
         self.assertEqual(self.final.read_bytes(), previous)
         self.assertFalse(list(self.out.rglob("delivery.json")))
+
+    def test_accepting_party_must_admit_original_before_any_candidate_producer(self):
+        for substitute in ("request", "candidate-output", "stale-pin", "absent-original"):
+            with self.subTest(substitute=substitute):
+                self.set_case()
+                raw = self.metrology_original()
+                path = (self.out/"claimed-original.json" if substitute == "candidate-output"
+                        else self.metrology_path)
+                if substitute == "request":
+                    raw = project.canonical(self.design).encode()
+                if substitute != "absent-original":
+                    path.write_bytes(raw)
+                pin = pour_evidence.GroundTrust(path, sha256(raw).hexdigest())
+                if substitute == "stale-pin":
+                    path.write_bytes(self.metrology_original(editor="other-build"))
+                diagnostic = {
+                    "request": r"basis\.source\.format", "candidate-output": "outside candidate outputs",
+                    "stale-pin": r"basis\.source\.sha256", "absent-original": r"basis\.source",
+                }[substitute]
+                never_generate = lambda _: self.fail("candidate generation preceded metrology admission")
+                with patch.object(self, "generator", side_effect=never_generate):
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        self.run_join(escape=None, trust=pin)
+                self.assertFalse(self.final.exists())
+                self.assertFalse((self.out/"nets.json").exists())
+                self.assertEqual(self.evidence_reads, 0)
+                if path.exists():
+                    self.assertEqual(path.read_bytes(), self.metrology_original(editor="other-build")
+                                     if substitute == "stale-pin" else raw)
+
+    def test_original_and_late_checkpoint_have_independent_scope_controls(self):
+        for fault, location in (("no-admission", "basis.receipt"), ("wrong-board", "basis.binding"),
+                                ("wrong-editor", "basis.editor"), ("incomplete-pads", "basis.world_pads"),
+                                ("different-observation", "basis.binding"),
+                                ("late-metrology", "basis.receipt")):
+            with self.subTest(fault=fault):
+                self.set_case()
+                if fault == "incomplete-pads":
+                    self.world_pads.pop()
+                pin = self.admit_metrology(pcb_id="foreign-board" if fault == "wrong-board" else "p-b",
+                                           editor="other-build" if fault == "wrong-editor" else "synthetic")
+                original = pin.path.read_bytes()
+                if fault == "different-observation":
+                    self.checkpoint_change = lambda bind: bind.update(observation_sha256="f"*64)
+                if fault == "late-metrology":
+                    self.checkpoint_change = lambda bind: bind.update(rectangles_mil=WORLD_RECTANGLES)
+                # The late reader operates normally and names a real metrology file;
+                # without accepting-party admission it still has no trust authority.
+                with self.assertRaises(pour_evidence.UnprovenGround) as error:
+                    self.run_join(escape=None, trust=None if fault == "no-admission" else pin)
+                audit = error.exception.report
+                self.assertEqual(audit["raw"]["status"], "MISMATCH")  # original R vs closed L
+                self.assertEqual(audit["physical"]["location"], location)
+                self.assertEqual(audit["physical"]["status"], "UNKNOWN")
+                self.assertEqual(self.evidence_reads, 1)
+                self.assertEqual(pin.path.read_bytes(), original)
+                self.assertEqual((self.out/"nets.json").read_bytes(), self.original_receipt)
+                self.assertFalse(self.final.exists())
+
+    def test_independent_original_is_fixed_before_callback_and_rechecked_before_publish(self):
+        self.set_case()
+        pin = self.admit_metrology()
+        original = pin.path.read_bytes()
+        self.assertIsNone(self.original_receipt)
+        result = self.run_join(escape=None, trust=pin)
+        self.assertEqual(result["ground_audit"]["physical"]["status"], "PASS")
+        self.assertEqual(pin.path.read_bytes(), original)
+        self.assertEqual(json.loads(self.checkpoint)["metrology_sha256"], pin.sha256)
+        self.assertEqual(json.loads(self.checkpoint)["fingerprint_before"], result["fingerprint"])
+        self.assertEqual(json.loads(self.checkpoint)["fingerprint_after"], result["fingerprint"])
+        self.assertEqual(result["ground_audit"]["evidence"]["source"], dict(
+            status="PASS", pcb_id="p-b", metrology_sha256=pin.sha256, fingerprint=result["fingerprint"],
+            observation_sha256=sha256(self.original_receipt).hexdigest()))
+
+        for phase in ("reopen", "publication"):
+            with self.subTest(phase=phase):
+                self.set_case()
+                pin = self.admit_metrology()
+                changed = self.metrology_original(editor="different-original")
+
+                def late_reader():
+                    evidence = self.independent_ground()
+                    if phase == "reopen":
+                        pin.path.write_bytes(changed)
+                    return evidence
+
+                real_save = builder.save
+
+                def save(path, data):
+                    real_save(path, data)
+                    if phase == "publication" and path.name == "delivery.json":
+                        pin.path.write_bytes(changed)
+
+                with patch.object(builder, "save", side_effect=save):
+                    with self.assertRaisesRegex(ValueError, r"basis\.source.*changed since admission"):
+                        self.run_join(escape=None, trust=pin, ground_reader=late_reader)
+                self.assertEqual(pin.path.read_bytes(), changed)
+                self.assertEqual((self.out/"nets.json").read_bytes(), self.original_receipt)
+                self.assertFalse(self.final.exists())
 
     def test_real_search_obeys_corridors_and_through_via_is_necessary(self):
         self.set_case()
