@@ -85,7 +85,10 @@ class ExportSnapshotTests(unittest.TestCase):
         if opts.get("ground"):
             result["groundFills"] = 1
         if opts.get("ground_geometry"):
-            result["groundGeometry"] = {"schema": 1, "fixture_observation": "unchanged"}
+            result["groundGeometry"] = dict(
+                schema=1, pour_id="ground", parent_id="ground", net="GND", layer=2,
+                boundary=["R", 22, 50, 48, 28, 0, 0],
+                fills=[dict(id="solid", fill=True, strokeWidth=0, path=["R", 25, 45, 30, 20, 0, 0])])
         if change:
             change(copy)
         return json.dumps({"ok": True, "value": result})
