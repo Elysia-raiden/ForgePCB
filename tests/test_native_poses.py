@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from forgepcb import mechanical, native_poses, nets, project
+from forgepcb import build_routing, mechanical, native_poses, nets, project
 
 
 TOP = dict(ref="X9", object_id="uid-01", x=125, y=-40.5, angle=270, layer=1, locked=False)
@@ -221,6 +221,149 @@ class NativePoseTests(unittest.TestCase):
             self.assertEqual(self.fingerprint(), fp)
             fingerprints.append(fp)
         self.assertEqual(len(set(fingerprints)), len(fingerprints))
+
+    def test_symbol_display_is_locatable_but_not_pcb_pose_evidence(self):
+        # 4.1.128 保存形态的最小模型，不拷贝真实标题、标识或绘图内容。
+        symbol, footprint, device = libraries()
+        table = record("TABLE", "local-table", dict(partId="local-part", startX=1, startY=2,
+                       rowSizes=[10], colSizes=[10], tableCell={}), ticket=2)
+        placeholder = record("ELE_PLACEHOLDER", "placeholder1", dict(dataType="TABLE", max=4), ticket=3)
+        library = symbol+table+placeholder+footprint+device
+        fingerprints = []
+        for first, last, expected_line in ((library, "", 4), ("", library, 15)):
+            fp = self.write_board(first=first, last=last)
+            raw = self.board.read_bytes()
+            saved = native_poses._read_saved(raw, "p-b")
+            shape, source = saved.symbol_display
+            self.assertEqual((shape.document, shape.key, shape.kind, shape.body["startX"]),
+                             ("symbol", "local-table", "TABLE", 1))
+            self.assertEqual((source.document, source.key, source.kind, source.ticket, source.line, source.body),
+                             ("symbol", "placeholder1", "ELE_PLACEHOLDER", 3, expected_line,
+                              {"dataType": "TABLE", "max": 4}))
+            self.assertNotIn("TABLE", saved.project(poses=True))
+            self.assertNotIn("ELE_PLACEHOLDER", native_poses._records(raw, "p-b"))
+            self.assertEqual(self.read(expected=fp), [BOTTOM, TOP])
+            self.assertEqual(self.board.read_bytes(), raw)
+            fingerprints.append(fp)
+        self.assertNotEqual(*fingerprints)
+
+    def test_symbols_do_not_smuggle_unsupported_bindings_or_delete_state(self):
+        symbol, footprint, device = libraries()
+        clean = dict(dataType="ATTR", max=3)
+        def marker(key="placeholder1", body=clean, **head):
+            return record("ELE_PLACEHOLDER", key, body, ticket=2, **head)
+        invalid = (
+            marker(key="board-b"),
+            marker(body=clean | {"x": 300}),
+            marker(body=clean | {"dataType": "PAD_NET"}),
+            marker(body=clean | {"max": True}),
+            marker(body=clean | {"max": -1}),
+            marker(body=None),
+            marker(revoke=True),
+            marker()+marker(body=clean | {"max": 4}),
+            record("TABLE", "other", {"layerId": 2, "netName": "N"}, ticket=4),
+            record("POSE_OVERRIDE", "other", {"x": 100}, ticket=4),
+            record("COMPONENT", "other", {"x": 100}, ticket=4),
+        )
+        for bad in invalid:
+            for prefix in (True, False):
+                library = symbol+bad+footprint+device
+                self.write_board(first=library if prefix else "", last="" if prefix else library)
+                with self.subTest(before=prefix, raw=bad), self.assertRaisesRegex(ValueError, "PCB 第 [0-9]+ 行"):
+                    self.read()
+
+    def test_real_board_non_pose_records_remain_available_for_their_own_action(self):
+        first = "".join(libraries())
+        connected = record("PAD_NET", ["PAD_NET", "board-b", "01", "e6"], dict(padNet="N"))
+        copper = record("FILL", "not-a-pose", dict(layerId=2, netName="N"))
+        pose_change = record("POSE_OVERRIDE", "new-directive", dict(target="board-b", x=50))
+        self.write_board(rows()+[connected, copper], first=first)
+        raw = self.board.read_bytes()
+        saved = native_poses._read_saved(raw, "p-b")
+        self.assertNotIn("PAD_NET", saved.project(poses=True))
+        self.assertEqual(len(native_poses._records(raw, "p-b")["PAD_NET"]), 1)
+        self.assertEqual(native_poses._records(raw, "p-b")["FILL"]["not-a-pose"]["layerId"], 2)
+        self.assertEqual(self.read(), [BOTTOM, TOP])
+        self.write_board(rows()+[connected, copper, pose_change], first=first)
+        with self.assertRaisesRegex(ValueError, "未核验图元或指令"):
+            self.read()
+
+    def test_footprint_net_metadata_stays_local_and_copper_guard_still_rejects(self):
+        symbol, footprint, device = libraries()
+        meta = dict(netType=None, specialColor=None, retLine=True, differentialName=None,
+                    isPositiveNet=False, equalLengthGroupName=None)
+        local = record("NET", ["NET", ""], meta, ticket=2)
+        named = record("NET", ["NET", "one"], meta | {"retLine": False}, ticket=3)
+        board_net = record("NET", ["NET", "one"], meta | {"specialColor": "#0000aa"})
+        lib = symbol+footprint+local+named+device
+        for prefix, suffix in ((lib, ""), ("", lib)):
+            self.write_board(rows()+[board_net], first=prefix, last=suffix)
+            raw = self.board.read_bytes()
+            saved = native_poses._read_saved(raw, "p-b")
+            self.assertEqual(len(saved.footprint_nets), 2)
+            self.assertTrue(all(r.document == "footprint" and r.line > 0 for r in saved.footprint_nets))
+            self.assertEqual(len(saved.project(poses=False)["NET"]), 1)
+            self.assertEqual(self.read(), [BOTTOM, TOP])
+            independent = build_routing._footprints(raw)
+            self.assertEqual(sum(kind == "NET" for kind, _ in independent["footprint"].values()), 2)
+            with self.assertRaisesRegex(ValueError, "封装含未核验图元"):
+                build_routing._check_footprint_records(independent["footprint"], "footprint")
+
+    def test_footprint_net_cannot_supply_binding_or_unknown_directives(self):
+        symbol, footprint, device = libraries()
+        local = dict(retLine=True, isPositiveNet=False)
+        for wrong in (
+            record("NET", ["NET", "one"], local | {"componentId": "board-b"}),
+            record("NET", ["NET", "one"], local | {"primitiveId": "e6", "net": "GND"}),
+            record("NET", ["NET", "one"], local | {"padNet": "GND"}),
+            record("NET", ["NET", "one"], local | {"differentialName": "pair-from-outside"}),
+            record("NET", ["NET", "one"], local | {"retLine": 1}),
+            record("NET", ["NET", "one"], local | {"specialColor": 1}),
+            record("NET", ["PAD_NET", "board-b", "01", "e6"], local),
+            record("FOOTPRINT_NET", ["NET", "one"], local),
+            record("NET", ["NET", "one"], None),
+        ):
+            self.write_board(first=symbol+footprint+wrong+device)
+            # FOOTPRINT_NET is a PCB action only and invalid inside a template.
+            with self.subTest(record=wrong), self.assertRaises(ValueError):
+                self.read()
+        self.write_board(first=symbol+record("NET", ["NET", ""], local)+footprint+device)
+        with self.assertRaises(ValueError):
+            self.read()
+        self.write_board(first=symbol+footprint+device+record("NET", ["NET", ""], local))
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_layers_admit_proven_non_copper_stack_without_an_extra_copper_role(self):
+        base = rows()
+        # Distances are not material claims. zIndex independently orders the saved stack.
+        top = record("LAYER_PHYS", ["LAYER_PHYS", 1], dict(zIndex=10), 2)
+        bottom = record("LAYER_PHYS", ["LAYER_PHYS", 2], dict(zIndex=20), 2)
+        def layer(layer_id, role, z, use=True):
+            return [record("LAYER", ["LAYER", layer_id], dict(layerType=role, use=use), 2),
+                    record("LAYER_PHYS", ["LAYER_PHYS", layer_id], dict(zIndex=z), 2)]
+        top_silk = layer(3, "TOP_SILK", -2)
+        top_mask = layer(5, "TOP_SOLDER_MASK", 1)
+        bottom_paste = layer(8, "BOT_PASTE_MASK", 40)
+        core = layer(361, "SUBSTRATE", 15, False)
+        valid = base+[top, bottom]+top_silk+top_mask+bottom_paste+core
+        self.write_board(valid[::-1], first="".join(libraries()))
+        self.assertEqual(self.read(), [BOTTOM, TOP])
+        for extra in (
+            layer(3, "SIGNAL", -2),
+            layer(3, "TOP_SILK", 12),
+            layer(9, "TOP_SILK", 4),
+            layer(8, "BOT_PASTE_MASK", 19),
+            layer(361, "SUBSTRATE", 35, False),
+            layer(361, "SUBSTRATE", 10, False),
+            layer(16, "SIGNAL", 13),
+            layer(16, "TOP_SILK", 4, False),
+            layer(17, "PLANE", 13, False),
+            [record("LAYER_PHYS", ["LAYER_PHYS", 3], dict(zIndex=-2))],
+        ):
+            self.write_board(base+[top, bottom]+extra, first="".join(libraries()))
+            with self.subTest(rows=extra), self.assertRaises(ValueError):
+                self.read()
 
     def test_library_order_cannot_hide_conflicting_identity_or_replace_board_data(self):
         library = "".join(libraries())

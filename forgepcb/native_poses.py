@@ -1,5 +1,6 @@
 """从单块 PCB 的保存字节独立读取板上位姿；只读，不解释编辑器显示坐标。"""
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal, Inexact, localcontext
 from hashlib import sha256
 import json
@@ -12,15 +13,72 @@ from .constraints import scaled_integer
 
 _ROLES = {1: "TOP", 2: "BOTTOM"}
 _COPPER = {"TOP", "BOTTOM", "SIGNAL", "PLANE"}
+# 官方层代码与本文件 LAYER 的角色两者一致，才可排除在安装铜面之外。
+# https://prodocs.lceda.cn/en/format/primitives/reference/e-layer-code/
+_OUTER_STACK = {
+    3: ("TOP_SILK", -1), 5: ("TOP_SOLDER_MASK", -1), 7: ("TOP_PASTE_MASK", -1),
+    4: ("BOT_SILK", 1), 6: ("BOT_SOLDER_MASK", 1), 8: ("BOT_PASTE_MASK", 1),
+    361: ("SUBSTRATE", 0),
+}
+_LAYER_PHYS_FIELDS = {"layerId", "material", "thickness", "permittivity", "lossTangent",
+                      "isKeepIsland", "zIndex"}
+
 _FIELDS = {"ref", "layer", "locked", "x", "y", "angle"}
 
 
 # .epcb2 的嵌入库是独立文档，通常先于 PCB，不与板上对象共享记录 ID。
 # https://prodocs.lceda.cn/en/api/guide/cli.html#vi-writing-pcb-files
 _LIBRARY_DOCS = {"SYMBOL", "FOOTPRINT", "DEVICE"}
-_SYMBOL_KINDS = {"META", "CANVAS", "PART", "PIN", "LINE", "POLY", "ATTR", "ARC",
-                 "CIRCLE", "ELLIPSE", "RECT", "BEZIER", "STRING", "TEXT", "OBJ"}
-_BOARD_ONLY = {"COMPONENT", "PAD_NET", "LAYER_PHYS", "NET"}
+# 符号定义与板上记录是不同文档域。图形保留来源，不具备板上的位姿或铜语义。
+_SYMBOL_DEFINITION = {"META", "CANVAS", "PART", "PIN", "ATTR"}
+_SYMBOL_DISPLAY = {"LINE", "POLY", "ARC", "CIRCLE", "ELLIPSE", "RECT",
+                   "BEZIER", "STRING", "TEXT", "OBJ", "TABLE"}
+_BOARD_ONLY = {"COMPONENT", "PAD_NET", "FOOTPRINT_NET", "LAYER_PHYS", "NET"}
+_FOOTPRINT_NET_OPTIONALS = {"netType", "specialColor", "differentialName", "equalLengthGroupName"}
+_FOOTPRINT_NET_FLAGS = {"retLine", "isPositiveNet"}
+_FOOTPRINT_NET_LEGACY = {"componentId", "primitiveId", "net"}
+
+_POSE_KINDS = {"COMPONENT", "ATTR", "LAYER", "LAYER_PHYS"}
+# 这些类型是其他动作的证据。本卡不把它们判成有效铜、连接或制造数据。
+# 库中的转换占位只在 SYMBOL 容器有实测；不把它当作板或封装的通用授权。
+_PCB_NON_POSE = {
+    "META", "CANVAS", "D3_ATTRIBUTE", "LAYER_3D", "ACTIVE_LAYER", "NET", "PRIMITIVE",
+    "GROUP", "SILK_OPTS", "PREFERENCE", "VIA", "PAD", "LINE", "ARC", "OBJ", "EQLEN_GRP",
+    "POLY", "FILL", "LAYER_FILL", "REGION", "POUR", "POURED", "IMAGE", "TEARDROP",
+    "FPC_FILL", "SHELL", "CREASE", "SHELLCUT", "SHELL_ENTITY", "BOSS", "STRING",
+    "DIMENSION", "PAD_NET", "FOOTPRINT_NET", "RULE_TEMPLATE", "RULE", "RULE_SELECTOR",
+    "PANELIZE", "BOARD", "X_NET_GROUP", "X_NET",
+}
+
+
+@dataclass(frozen=True)
+class _SourceRow:
+    document: str
+    key: str
+    kind: str
+    ticket: int
+    line: int
+    body: dict | None
+
+
+@dataclass(frozen=True)
+class _Saved:
+    board: dict[str, _SourceRow]
+    symbol_display: tuple[_SourceRow, ...]
+    footprint_nets: tuple[_SourceRow, ...]
+
+    def project(self, *, poses):
+        """板上事实独立投影。联合消费者仍得到所有板记录，以核对铜和 PAD_NET。"""
+        result = defaultdict(dict)
+        for row in self.board.values():
+            if row.body is None:
+                continue
+            if poses and row.kind not in _POSE_KINDS:
+                if row.kind not in _PCB_NON_POSE:
+                    raise ValueError(f"保存的 PCB 含未核验图元或指令：{row.kind}（第 {row.line} 行）")
+                continue
+            result[row.kind][row.key] = row.body
+        return result
 
 
 def _text(value):
@@ -43,21 +101,65 @@ def _saved_bytes(root, files, key):
     return raw
 
 
-def _check_library(domain, live):
+def _symbol_role(row):
+    if row.kind in _SYMBOL_DEFINITION:
+        return "definition"
+    if row.kind in _SYMBOL_DISPLAY:
+        # 符号图元不应承载板层、铜网或跨容器端点。不是按名字猜测板图元无影响。
+        if row.body is not None and row.body.keys() & {
+                "layerId", "layerIdReplacements", "netName", "padNet",
+                "partitionId", "componentId", "lineGroup"}:
+            raise ValueError("SYMBOL 显示图元含板层或电气绑定字段")
+        return "display"
+    if row.kind == "ELE_PLACEHOLDER":
+        # ESchDataType 的迁移记数；实际保存使用 placeholderN 与 {dataType,max}。
+        # https://prodocs.lceda.cn/en/format/primitives/reference/e-sch-data-type/
+        body = row.body
+        if (not re.fullmatch(r"placeholder[0-9]+", row.key)
+                or body is None or body.keys() != {"dataType", "max"}
+                or type(body["dataType"]) is not str
+                or body["dataType"] not in _SYMBOL_DEFINITION | _SYMBOL_DISPLAY
+                or type(body["max"]) is not int or body["max"] < 0):
+            raise ValueError("SYMBOL 转换占位的身份或负载无效")
+        return "display"
+    raise ValueError(f"SYMBOL 嵌入库文档含不支持的记录：{row.kind}")
+
+
+def _local_net(row):
+    # TNet 是本容器网络设置；不等于 PCB PAD_NET 或 FOOTPRINT_NET 的连接事实。
+    # https://prodocs.lceda.cn/en/format/primitives/footprint/net/
+    key, body = board.decode(row.key), row.body
+    if (type(key) is not list or len(key) != 2 or key[0] != "NET"
+            or body is None or not _FOOTPRINT_NET_FLAGS <= body.keys()
+            or body.keys() - (_FOOTPRINT_NET_OPTIONALS | _FOOTPRINT_NET_FLAGS | _FOOTPRINT_NET_LEGACY)
+            or any(body.get(k) is not None for k in _FOOTPRINT_NET_OPTIONALS - {"specialColor"})
+            or any(body.get(k) not in ("", None) for k in _FOOTPRINT_NET_LEGACY)
+            or any(type(body[k]) is not bool for k in _FOOTPRINT_NET_FLAGS)
+            or body["isPositiveNet"] is not False):
+        raise ValueError("封装 NET 不是独立的局部显示设置")
+    if key[1] != "":  # 空名称是局部默认网络设置，不是已连接的网络。
+        _text(key[1])
+    color = body.get("specialColor")
+    if color is not None and (type(color) is not str or not re.fullmatch(r"(?:#[0-9A-Fa-f]{6})?", color)):
+        raise ValueError("封装 NET 显示颜色无效")
+
+
+def _check_library(domain, live, display, footprint_nets):
     if domain not in _LIBRARY_DOCS:
         return
-    count = sum(body is not None for _, _, body in live.values())
-    if not count or (domain == "DEVICE" and count != 1):
+    rows = [row for row in live.values() if row.body is not None]
+    if not rows or (domain == "DEVICE" and len(rows) != 1):
         raise ValueError(f"{domain} 嵌入库文档不完整")
+    if domain == "SYMBOL":
+        display.extend(row for row in rows if row.kind not in _SYMBOL_DEFINITION)
+    if domain == "FOOTPRINT":
+        footprint_nets.extend(row for row in rows if row.kind == "NET")
 
 
-def _records(raw, pcb_id):
-    """原位解析库前置/后置顺序，仅投影唯一 PCB 的当前记录。
-
-    库记录核对容器、边界、票据与局部 ID；不投影库几何或替代封装独立读回。
-    """
-    pcb, domain, live = None, None, {}
-    doc_ids, seen = set(), set()
+def _read_saved(raw, pcb_id):
+    """读原字节、按文档重放，保存活跃符号显示证据的本域位置；不解释绘制细节。"""
+    pcb, domain, uid, live = None, None, None, {}
+    doc_ids, seen, display, footprint_nets = set(), set(), [], []
     lines = raw.decode("utf-8-sig").split("\n")
     for number, line in enumerate(lines, 1):
         line = line.removesuffix("\r")
@@ -73,7 +175,7 @@ def _records(raw, pcb_id):
             if "pend" in head or "revoke" in head or kind == "DELETE_DOC":
                 raise ValueError("不支持协同编辑或删除文档")
             if kind == "DOCHEAD":
-                _check_library(domain, live)
+                _check_library(domain, live, display, footprint_nets)
                 body = _object(payload.removesuffix("|"))
                 domain, uid = _text(body["docType"]), _text(body["uuid"])
                 if domain == "PCB":
@@ -101,48 +203,67 @@ def _records(raw, pcb_id):
                 raise ValueError("同一原生对象和票据重复或冲突")
             seen.add(version)
             body = _object(payload.removesuffix("|")) if payload != "|" else None
+            row = _SourceRow(uid, key, kind, ticket, number, body)
             if domain in _LIBRARY_DOCS:
-                if (kind in _BOARD_ONLY or (domain == "DEVICE" and kind != "META")
-                        or (domain == "SYMBOL" and kind not in _SYMBOL_KINDS)):
+                if domain == "FOOTPRINT" and kind == "NET":
+                    _local_net(row)
+                elif kind in _BOARD_ONLY or (domain == "DEVICE" and kind != "META"):
                     raise ValueError(f"{domain} 嵌入库文档含不支持的记录：{kind}")
-                if key in live and live[key][1] != kind:
+                if domain == "SYMBOL":
+                    _symbol_role(row)
+                if key in live and live[key].kind != kind:
                     raise ValueError(f"{domain} 嵌入库文档记录 ID 冲突：{key}")
-            if key not in live or ticket > live[key][0]:
-                live[key] = ticket, kind, body
+            if key not in live or ticket > live[key].ticket:
+                live[key] = row
         except (KeyError, ValueError, TypeError) as exc:
             raise ValueError(f"PCB 第 {number} 行：{exc}") from exc
-    _check_library(domain, live)
+    _check_library(domain, live, display, footprint_nets)
     if pcb is None:
         raise ValueError("未找到唯一支持的 PCB 文档")
-    result = defaultdict(dict)
-    for key, (_, kind, body) in pcb.items():
-        if body is not None:
-            result[kind][key] = body
-    return result
+    return _Saved(pcb, tuple(display), tuple(footprint_nets))
+
+
+def _records(raw, pcb_id):
+    return _read_saved(raw, pcb_id).project(poses=False)
+
+
+def _layer_number(key, kind, body):
+    tag, layer = board.decode(key)
+    linked = body.get("layerId", layer)
+    if tag != kind or type(layer) is not int or type(linked) is not int or linked != layer:
+        raise ValueError("原生层标识冲突")
+    return layer
 
 
 def _layers(records):
-    roles, order = {}, {}
-    for kind in ("LAYER", "LAYER_PHYS"):
-        for key, body in records[kind].items():
-            tag, layer = board.decode(key)
-            linked = body.get("layerId", layer)
-            if tag != kind or type(layer) is not int or type(linked) is not int or linked != layer:
-                raise ValueError("原生层标识冲突")
-            if kind == "LAYER":
-                role = _text(body["layerType"])
-                if role in _COPPER:
-                    if type(body["use"]) is not bool:
-                        raise ValueError("铜层启用状态未明确")
-                    if body["use"]:
-                        roles[layer] = role
-            else:
-                z = body["zIndex"]
-                if type(z) is not int:
-                    raise ValueError("原生铜层缺少有效物理顺序")
-                order[layer] = z
-    if roles != _ROLES or order.keys() != _ROLES.keys() or order[1] >= order[2]:
+    roles, copper, order = {}, {}, {}
+    for key, body in records["LAYER"].items():
+        layer = _layer_number(key, "LAYER", body)
+        role, use = _text(body["layerType"]), body["use"]
+        if type(use) is not bool:
+            raise ValueError("原生层启用状态未明确")
+        if 15 <= layer <= 46 and role not in ("SIGNAL", "PLANE"):
+            raise ValueError("原生内铜层角色不符")
+        roles[layer] = role
+        if role in _COPPER and use:
+            copper[layer] = role
+    for key, body in records["LAYER_PHYS"].items():
+        layer = _layer_number(key, "LAYER_PHYS", body)
+        z = body["zIndex"]
+        if type(z) is not int or body.keys() - _LAYER_PHYS_FIELDS:
+            raise ValueError("原生物理层顺序或字段未明确")
+        order[layer] = z
+    if (copper != _ROLES or _ROLES.keys() - order.keys() or order[1] >= order[2]
+            or len(set(order.values())) != len(order)):
         raise ValueError("仅支持已证明的双层映射 T=1、B=2")
+    for layer in order.keys() - _ROLES.keys():
+        expected = _OUTER_STACK.get(layer)
+        if expected is None or roles.get(layer) != expected[0]:
+            raise ValueError("原生物理层的非铜角色未获独立确认")
+        side, z = expected[1], order[layer]
+        if ((side == -1 and z >= order[1]) or (side == 1 and z <= order[2])
+                or (side == 0 and not order[1] < z < order[2])):
+            raise ValueError("原生非铜物理层顺序与声明角色冲突")
 
 
 def _saved_field(embedded, attrs, field):
@@ -241,7 +362,8 @@ def read_poses(root, *, fingerprint, observations) -> list[dict]:
 
     仅支持 UTF-8 文件夹单 PCB；可含前置或后置的 SYMBOL、FOOTPRINT、DEVICE。
     T/1、B/2 共用原生顶视坐标，单位 mil 和度。
-    不应用画布显示原点、单位或镜像；不验证设计、DRC 或编辑器现场。
+    不应用画布显示原点、单位或镜像；符号显示形状和迁移占位不充当板上事实。
+    不验证设计、DRC、导体几何或编辑器现场。
     """
     if type(fingerprint) is not str or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
         raise ValueError("需要独立预期的工程 SHA-256 指纹")
@@ -262,7 +384,7 @@ def read_poses(root, *, fingerprint, observations) -> list[dict]:
         if type(pcbs) not in (dict, list):
             raise ValueError("工程入口缺少明确的 PCB 文档身份")
         pcb_id, = pcbs
-        records = _records(_saved_bytes(root, before, board_path), _text(pcb_id))
+        records = _read_saved(_saved_bytes(root, before, board_path), _text(pcb_id)).project(poses=True)
         _layers(records)
         saved = _saved(records)
         _, pcb, evidence = nets.decode(observations)
