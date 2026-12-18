@@ -4,15 +4,17 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import json
+import math
 import os
 import stat
+from subprocess import TimeoutExpired
 from pathlib import Path
 import tempfile
 from threading import Lock
 from typing import Callable
 
 from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing
-from .probe import read, run
+from .probe import run
 
 
 def save(path, data):
@@ -60,19 +62,438 @@ def _check_ground_input(design):
             raise ValueError(f"覆铜构建保留选项：{field}.{reserved[0]}；不能由设计声明")
 
 
+def _generator_number(token, convert):
+    number = convert(token)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite generator number")
+    return number
+
+
+def _generator_json(raw, stage):
+    # The runner decodes stdout as UTF-8 with an optional BOM. Use the same
+    # decoding for report bytes rather than accepting JSON's UTF-16 inference.
+    try:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8-sig")
+        value = json.loads(raw, object_pairs_hook=nets.unique_object,
+                           parse_int=lambda token: _generator_number(token, int),
+                           parse_float=lambda token: _generator_number(token, float),
+                           parse_constant=lambda token: _generator_number(token, float))
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        # Duplicate names, decoder details, and input fragments are untrusted.
+        raise ValueError(f"生成器 {stage} 证据 UNKNOWN：需要键唯一且数值有限的合法 UTF-8 JSON") from None
+    if type(value) is not dict:
+        raise ValueError(f"生成器 {stage} 证据 UNKNOWN：顶层必须是对象")
+    return value
+
+
+def _generator_run(command, stage):
+    try:
+        return run(command)
+    except (OSError, UnicodeError, RuntimeError, TimeoutExpired):
+        # The generic runner can quote raw stdout/stderr on failure.
+        raise ValueError(f"生成器 {stage} 证据 UNKNOWN：未取得可读取的生成结果") from None
+
+
+def _generator_unknown(stage, path, reason):
+    raise ValueError(f"生成器 {stage} 证据 UNKNOWN：{path} {reason}")
+
+
+def _sheet_id(value):
+    return (type(value) is int and value > 0) or (type(value) is str and bool(value.strip()))
+
+
+def _same_sheet(left, right):
+    return type(left) is type(right) and left == right
+
+
+def _js_round(value):
+    """Math.round for finite binary64, with half ties toward +infinity."""
+    below = math.floor(value)
+    return below + (value - below >= 0.5)
+
+
+def _schematic_tip(pose, at):
+    """Exact cardinal rotation and the producer's per-axis millistep projection."""
+    ox, oy, angle = map(float, pose)
+    x, y = map(float, at)
+    cardinal = angle % 360
+    if cardinal == 90:
+        x, y = -y, x
+    elif cardinal == 180:
+        x, y = -x, -y
+    elif cardinal == 270:
+        x, y = y, -x
+    elif cardinal != 0:
+        radians = angle * math.pi / 180
+        if not math.isfinite(radians):
+            return None
+        c, sin = math.cos(radians), math.sin(radians)
+        x, y = x*c - y*sin, x*sin + y*c
+    scaled = (x + ox)*1000, (y + oy)*1000
+    if not all(map(math.isfinite, scaled)):
+        return None
+    return [_js_round(value) / 1000 for value in scaled]
+
+
+def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan):
+    geometry = _generator_json(raw, "geometry")
+
+    def require(condition, path, reason):
+        if not condition:
+            _generator_unknown("geometry", path, reason)
+
+    sch = design.get("sch")
+    placed = sch.get("place", {}) if type(sch) is dict else {}
+    require(type(placed) is dict, "design.sch.place", "必须是独立的原理图放置映射")
+    # Without declared schematic placement the older compact projection does
+    # not claim wire-ready coordinates. Route/clearance remain independent.
+    if not placed and not two_sided_smd and not any(k in geometry for k in ("units", "parts", "footprints")):
+        return geometry
+
+    units = geometry.get("units")
+    require(type(units) is dict, "units", "必须是对象")
+    require(units.get("pcb") == "mil", "units.pcb", "必须是 mil")
+    if "schematic" in units:
+        require(units["schematic"] == "sheet units", "units.schematic", "必须是 sheet units")
+
+    def rows(parent, key, path):
+        values = parent.get(key)
+        require(type(values) is list, path, "必须是数组")
+        for i, row in enumerate(values):
+            place = f"{path}[{i}]"
+            require(type(row) is dict, place, "必须是对象")
+            yield place, row
+
+    def coordinate(value, path):
+        require(type(value) is list and len(value) == 2 and all(clearance.finite(x) for x in value),
+                path, "必须是有限数值坐标对")
+
+    # Wire endpoints are identified by the independent design and Plan, not
+    # by existing rows in the observation or by callback/sample identity.
+    expected = {}
+    if placed:
+        page_of = {b.ref: page.sheet for page in emit_plan.pages for b in page.bindings}
+        inputs = circuit["parts"]
+        parts = design.get("parts")
+        require(type(parts) is list, "design.parts", "缺少独立原理图器件清单")
+        pin_maps = {}
+        for part in parts:
+            require(type(part) is dict and type(part.get("id")) is str and part["id"] not in pin_maps,
+                    "design.parts", "独立原理图位号无效或重复")
+            pin_maps[part["id"]] = part.get("pins")
+        for ref in placed:
+            require(ref in page_of and ref in pin_maps and ref in inputs,
+                    "design.sch.place", "定位器件缺少独立清单、页或引脚")
+            pins = pin_maps[ref]
+            require(type(pins) is dict and pins == inputs[ref].get("pins") and all(
+                    type(num) is str and bool(num.strip()) and (net is None or type(net) is str)
+                    for num, net in pins.items()),
+                    "design.parts.pins", "定位器件缺少一致的独立字符串脚号或网络")
+            # Explicit page declarations consume the sheet. Placement
+            # without such a declaration still needs world pin coordinates.
+            page_required = "sheet" in inputs[ref] or "sheets" in design or "blocks" in design
+            if "sheet" in inputs[ref]:
+                require(_same_sheet(inputs[ref]["sheet"], page_of[ref]), "design.parts.sheet",
+                        "独立电路与计划页不一致")
+            pose = placed[ref]
+            require(type(pose) in (list, tuple) and len(pose) == 3 and all(map(clearance.finite, pose)),
+                    "design.sch.place", "原理图原点及角度必须是独立的有限数值")
+            expected[ref] = (page_of[ref], page_required, pins, tuple(pose))
+
+    observed = {ref: set() for ref in expected}
+    seen_refs = set()
+    pending_tips = []
+    if expected or "parts" in geometry:
+        for loc, row in rows(geometry, "parts", "parts"):
+            ref = row.get("ref")
+            if expected or "ref" in row:
+                require(type(ref) is str and bool(ref.strip()), f"{loc}.ref", "必须是非空位号")
+            if "sheet" in row:
+                require(_sheet_id(row["sheet"]), f"{loc}.sheet", "必须是明确页标识")
+            if expected:
+                require(ref in expected, f"{loc}.ref", "不是独立定位清单中的器件")
+                page, page_required, pins, pose = expected[ref]
+                if page_required or "sheet" in row:
+                    require(_same_sheet(row.get("sheet"), page), f"{loc}.sheet", "与独立计划页不符")
+                require(type(row.get("pins")) is list and
+                        (bool(row["pins"]) if pins else ref not in seen_refs),
+                        f"{loc}.pins", "定位器件需要实际引脚记录")
+                seen_refs.add(ref)
+            for path, pin in rows(row, "pins", f"{loc}.pins"):
+                coordinate(pin.get("at"), f"{path}.at")
+                if expected or ("sheetAt" in pin and pin["sheetAt"] is not None):
+                    coordinate(pin.get("sheetAt"), f"{path}.sheetAt")
+                if "net" in pin:
+                    require(pin["net"] is None or type(pin["net"]) is str, f"{path}.net", "必须是网络名或 null")
+                if expected:
+                    num = pin.get("num")
+                    require(type(num) is str and num in pins and num not in observed[ref],
+                            f"{path}.num", "原字符串脚号缺失、未知或重复")
+                    observed[ref].add(num)
+                    pending_tips.append((path, pin, pins[num], pose))
+    # Distinct units of one ref may partition pins on its planned page. The
+    # complete endpoint inventory is exact irrespective of row/part order.
+    require(seen_refs == expected.keys() and all(observed[ref] == pins.keys() for ref, (_, _, pins, _) in expected.items()),
+            "parts.pins", "未齐套覆盖独立定位器件和逐脚清单")
+    for path, pin, net, pose in pending_tips:
+        observed_net = pin.get("net")
+        if net not in (None, ""):
+            require(observed_net == net, f"{path}.net", "已连网引脚缺少或不符独立网络声明")
+        else:
+            require(observed_net in (None, ""), f"{path}.net", "未连引脚与独立网络声明不符")
+        # Derive from the independent pose, not the observation's place.
+        # This checks coordinate consistency, not the authority of local
+        # library geometry when the same producer can rewrite both views.
+        require(pin["sheetAt"] == _schematic_tip(pose, pin["at"]), f"{path}.sheetAt",
+                "与独立原点、角度及局部引脚变换不符")
+
+    for loc, row in rows(geometry, "footprints", "footprints"):
+        for path, pad in rows(row, "pads", f"{loc}.pads"):
+            # A compact observation can have just world coordinates; an
+            # unplaced footprint can report just local coordinates.
+            if "at" in pad:
+                coordinate(pad["at"], f"{path}.at")
+            if two_sided_smd or pad.get("boardAt") is not None or "at" not in pad:
+                coordinate(pad.get("boardAt"), f"{path}.boardAt")
+            for key in ("width", "height"):
+                value = pad.get(key)
+                require(clearance.finite(value) and value > 0, f"{path}.{key}", "必须是有限正数")
+            layer = pad.get("layer")
+            require(type(layer) is int and layer in (1, 2), f"{path}.layer", "必须是受支持的焊盘整数铜层")
+            if pad.get("hole") is not None:
+                hole = pad["hole"]
+                require(clearance.finite(hole) and hole >= 0, f"{path}.hole", "必须是有限非负数或 null")
+            if "net" in pad:
+                require(pad["net"] is None or type(pad["net"]) is str, f"{path}.net", "必须是网络名或 null")
+    return geometry
+
+
+def _generator_report(path):
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise ValueError("生成器 report 证据 UNKNOWN：未取得可读取的报告文件") from None
+    report = _generator_json(raw, "report")
+    failed = []
+
+    def bad(path, reason):
+        _generator_unknown("report", path, reason)
+
+    def field(parent, key, kind, path):
+        value = parent.get(key)
+        if type(value) is not kind or (kind is int and value < 0):
+            label = {dict: "对象", list: "数组", bool: "布尔值", int: "非负整数"}[kind]
+            bad(path, f"必须是{label}")
+        return value
+
+    def diagnostics(parent, key, path, *, text=False):
+        values = field(parent, key, list, path)
+        for i, row in enumerate(values):
+            if not ((type(row) is dict and row) or (text and type(row) is str and row.strip())):
+                bad(f"{path}[{i}]", "不是有效诊断")
+        return values
+
+    def conflict(path):
+        bad(path, "声明与同一报告的事实矛盾")
+
+    def mark(path, failed_check):
+        if failed_check:
+            failed.append(path)
+
+    sections = {name: field(report, name, dict, name)
+                for name in ("audit", "netcheck", "validate", "drc", "lint", "erc", "pcb")}
+    audit, netcheck = sections["audit"], sections["netcheck"]
+
+    def matched(record, path, *, required):
+        match = field(record, "match", bool, f"{path}.match") if required or "match" in record else None
+        if "issues" in record:
+            clean = not diagnostics(record, "issues", f"{path}.issues", text=True)
+            if match is not None and match != clean:
+                conflict(f"{path}.match / issues")
+            return clean
+        return match
+
+    match = matched(netcheck, "netcheck", required=True)
+    audit_ok = field(audit, "ok", bool, "audit.ok")
+    audit_failed = []
+    if "netcheck" in audit:
+        inner = matched(field(audit, "netcheck", dict, "audit.netcheck"), "audit.netcheck", required=False)
+        if inner is not None:
+            if inner != match:
+                conflict("audit.netcheck / netcheck")
+            if not inner:
+                audit_failed.append("audit.netcheck")
+    if "diff" in audit and not field(field(audit, "diff", dict, "audit.diff"), "ok", bool, "audit.diff.ok"):
+        audit_failed.append("audit.diff.ok")
+    for key in ("missingPins", "ncViolations"):
+        if key in audit and field(audit, key, list, f"audit.{key}"):
+            audit_failed.append(f"audit.{key}")
+    if "pinTwice" in audit:
+        twins = field(audit, "pinTwice", dict, "audit.pinTwice")
+        for key in ("spec", "built"):
+            if key in twins and field(twins, key, list, f"audit.pinTwice.{key}"):
+                audit_failed.append(f"audit.pinTwice.{key}")
+    if audit_ok and audit_failed:
+        conflict("audit.ok / " + ", ".join(audit_failed))
+    mark("audit.ok", not audit_ok)
+    mark("netcheck.match", not match)
+    mark("pcb.rats", field(sections["pcb"], "rats", int, "pcb.rats") != 0)
+
+    # Validate the complete format, not an independent union at every field.
+    # Array errors denote the record-emitter report; counters are the explicit
+    # legacy profile whose DRC/LINT warnings are arrays rather than counters.
+    profiles = (("validate", "errors"), ("erc", "errors"), ("drc", "warnings"), ("lint", "warnings"))
+    types = tuple(type(sections[area].get(key)) for area, key in profiles)
+    for (area, key), kind in zip(profiles, types, strict=True):
+        if kind not in (int, list):
+            bad(f"{area}.{key}", "必须是该格式的整数计数或诊断数组")
+    if types == (list, list, int, int):
+        native = True
+    elif types == (int, int, list, list):
+        native = False
+    else:
+        names = ", ".join(f"{area}.{key}" for area, key in profiles)
+        bad(names, "需要完整的 record-emitter 或旧计数格式，不能混用")
+
+    for area in ("validate", "erc"):
+        section = sections[area]
+        where = f"{area}.errors"
+        errors = (diagnostics(section, "errors", where, text=area == "validate") if native
+                  else field(section, "errors", int, where))
+        diagnostics(section, "warnings", f"{area}.warnings", text=area == "validate")
+        mark(where, bool(errors))
+
+    for area in ("drc", "lint"):
+        section = sections[area]
+        where = f"{area}.errors"
+        errors = field(section, "errors", int, where)
+        def levels(findings, path, *, complete):
+            counted = Counter()
+            for i, row in enumerate(findings):
+                if complete or "level" in row:
+                    level = row.get("level")
+                    if level not in ("error", "warn"):
+                        bad(f"{path}[{i}].level", "必须是 error 或 warn")
+                    counted[level] += 1
+            return counted
+
+        location = f"{area}.findings"
+        findings = diagnostics(section, "findings", location)
+        has_sheets = area == "lint" and "sheets" in section
+        finding_levels = levels(findings, location, complete=native or has_sheets)
+        if native:
+            warnings = field(section, "warnings", int, f"{area}.warnings")
+        else:
+            old_warnings = diagnostics(section, "warnings", f"{area}.warnings")
+            if any("level" in row and row["level"] != "warn" for row in old_warnings):
+                conflict(f"{area}.warnings / level")
+            warnings = len(old_warnings)
+        if has_sheets:
+            flattened = []
+            seen = set()
+            for i, sheet in enumerate(field(section, "sheets", list, "lint.sheets")):
+                loc = f"lint.sheets[{i}]"
+                if type(sheet) is not dict:
+                    bad(loc, "必须是对象")
+                if "sheet" in sheet:
+                    label = sheet["sheet"]
+                    if not _sheet_id(label) or label in seen:
+                        bad(f"{loc}.sheet", "页标识无效或重复")
+                    seen.add(label)
+                entries = diagnostics(sheet, "findings", f"{loc}.findings")
+                child = levels(entries, f"{loc}.findings", complete=True)
+                for j, row in enumerate(entries):
+                    if "sheet" in row and (not _sheet_id(row["sheet"]) or
+                                           ("sheet" in sheet and not _same_sheet(row["sheet"], sheet["sheet"]))):
+                        conflict(f"{loc}.findings[{j}].sheet")
+                for key, level in (("errors", "error"), ("warnings", "warn")):
+                    if key in sheet and field(sheet, key, int, f"{loc}.{key}") != child[level]:
+                        conflict(f"{loc}.{key} / findings")
+                flattened.extend(entries)
+            if project.canonical(flattened) != project.canonical(findings):
+                conflict("lint.findings / sheets.findings")
+        if native or has_sheets:
+            if finding_levels["error"] != errors or finding_levels["warn"] != warnings:
+                conflict(f"{area}.errors / warnings / findings")
+        elif finding_levels["error"] > errors:
+            conflict(f"{area}.errors / findings")
+        mark(where, errors != 0)
+
+    if "schDrc" in report:
+        sch = field(report, "schDrc", dict, "schDrc")
+        passed = field(sch, "passed", bool, "schDrc.passed") if "passed" in sch else None
+        total = field(sch, "total", int, "schDrc.total") if "total" in sch else None
+        counts = None
+        if "counts" in sch:
+            counts = field(sch, "counts", dict, "schDrc.counts")
+            for key, value in counts.items():
+                if not key.strip() or type(value) is not int or value < 0:
+                    loc = f"schDrc.counts.{key}" if key in ("fatalError", "error", "warn") else "schDrc.counts"
+                    bad(loc, "各类别必须有真实的非负整数计数")
+            if total is not None and sum(counts.values()) != total:
+                conflict("schDrc.total / counts")
+        severe = {key: counts[key] for key in ("fatalError", "error") if counts is not None and key in counts}
+        if passed is True and any(severe.values()):
+            conflict("schDrc.passed / counts")
+        if passed is False and len(severe) == 2 and not any(severe.values()):
+            conflict("schDrc.passed / counts")
+        if "violations" in sch:
+            items = diagnostics(sch, "violations", "schDrc.violations")
+            # The producer retains precisely the first 80 rows. Omission
+            # of the whole legacy field is distinct from a shorter claim.
+            if len(items) > 80 or (total is not None and len(items) != min(total, 80)):
+                conflict("schDrc.violations / total")
+            sample = Counter()
+            for i, item in enumerate(items):
+                kind = item.get("type")
+                if type(kind) is not str or not kind.strip():
+                    bad(f"schDrc.violations[{i}].type", "缺少有效类别")
+                if passed is True and kind in ("fatalError", "error"):
+                    conflict("schDrc.passed / violations")
+                if counts is None or kind not in counts:
+                    bad(f"schDrc.violations[{i}].type", "缺少与可见类别相符的完整计数")
+                sample[kind] += 1
+            if counts is not None and (any(n > counts[key] for key, n in sample.items())
+                                       or (total is not None and len(items) == total
+                                           and any(sample[key] != n for key, n in counts.items()))):
+                conflict("schDrc.violations / counts")
+        if passed is None and not severe:
+            bad("schDrc", "缺少 passed 或已声明的 fatalError/error 计数")
+        mark("schDrc.passed", passed is False)
+        for key, value in severe.items():
+            mark(f"schDrc.counts.{key}", value != 0)
+    if "intent" in report:
+        intent = field(report, "intent", dict, "intent")
+        mark("intent.errors", bool(diagnostics(intent, "errors", "intent.errors", text=True)))
+    if failed:
+        # Preserve the old primary path for explicitly reported failures while
+        # keeping malformed/contradictory reports distinct from a valid FAIL.
+        raise ValueError(f"生成器审查、连接或静态规则检查失败：{', '.join(failed)}")
+    return report
+
+
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
              *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
-    geometry = json.loads(run([*build, str(tmp/"shape.json"), "--geometry"]))
+    geometry = _generator_geometry(_generator_run([*build, str(tmp/"shape.json"), "--geometry"], "geometry"),
+                                   two_sided_smd=two_sided_smd, design=design, circuit=circuit, emit_plan=emit_plan)
+    capability = {}
+    if two_sided_smd:
+        # Reconcile actual world pads against independently frozen design
+        # before exposing them to callbacks. The callback only sees a copy;
+        # check_inputs still protects the independent design after it returns.
+        try:
+            routed_pads = build_routing.check_geometry(design, geometry, route_options.get("escape"))
+        except ValueError:
+            raise ValueError("生成器 geometry 证据 UNKNOWN：footprints 稳定身份、镜像、"
+                             "焊盘脚号、实际层或位置与独立声明不符") from None
+        capability["two_sided_smd"] = True
     design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd else geometry)
     _check_ground_input(design)
     build_binding.check_inputs(design, constraints)
-    capability = {}
-    if two_sided_smd:
-        routed_pads = build_routing.check_geometry(design, geometry, route_options.get("escape"))
-        capability["two_sided_smd"] = True
     tracks, vias, expanded = grid.route(design["board"], geometry, widths, list(widths), rules,
                                         **capability, **route_options)
     physical = clearance.verify(design["board"], geometry, tracks, vias, rules, **capability)
@@ -90,12 +511,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     save(tmp/"design.json", design)
     build.append(str(tmp/"design.json"))
     run([*build, "--plan"])
-    run([*build, "--report", str(tmp/"report.json"), "--quiet"])
-    review = read(tmp/"report.json")
-    if (not review["audit"]["ok"] or not review["netcheck"]["match"] or review["validate"]["errors"]
-            or review["drc"]["errors"] or review["lint"]["errors"] or review["erc"]["errors"]
-            or review["pcb"]["rats"] != 0):
-        raise ValueError("生成器审查、连接或静态规则检查失败")
+    review_path = tmp/"report.json"
+    _generator_run([*build, "--report", str(review_path), "--quiet"], "report")
+    review = _generator_report(review_path)
     files, landings = emit.materialize_with_pages(stage, dest, circuit, plan=emit_plan)
     if _page_landings is not None:
         _page_landings.extend(landings)
