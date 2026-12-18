@@ -50,6 +50,16 @@ def verify_board(path, design, widths):
     return {"lines": len(traces), "vias": len(vias), "outline_mil": [w,h]}
 
 
+_GROUND_CONTROLS = frozenset(("ground_target", "require_bottom_gnd", "groundMarginMil"))
+
+
+def _check_ground_input(design):
+    for field, values in (("design", design), ("design.board", design.get("board", {}))):
+        reserved = sorted(_GROUND_CONTROLS.intersection(values))
+        if reserved:
+            raise ValueError(f"覆铜构建保留选项：{field}.{reserved[0]}；不能由设计声明")
+
+
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
              *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None):
     stage, dest = tmp / "raw", tmp / "project"
@@ -57,6 +67,7 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     save(tmp/"shape.json", design)
     geometry = json.loads(run([*build, str(tmp/"shape.json"), "--geometry"]))
     design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd else geometry)
+    _check_ground_input(design)
     build_binding.check_inputs(design, constraints)
     capability = {}
     if two_sided_smd:
@@ -67,6 +78,15 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     physical = clearance.verify(design["board"], geometry, tracks, vias, rules, **capability)
     design["pcb"].update(tracks=tracks, vias=vias)
     build_binding.check_inputs(design, constraints)
+    _check_ground_input(design)
+    # Only outline dimensions cross into the script; design metadata is not an option channel.
+    outline = design["board"]
+    pour_args = {name: outline[name] for name in ("width", "height") if name in outline}
+    pour_args["groundMarginMil"] = native_pour.MARGIN_MIL
+    if ground_target is not None:
+        pour_args["ground_target"] = ground_target.wire()
+    elif two_sided_smd:
+        pour_args["require_bottom_gnd"] = True
     save(tmp/"design.json", design)
     build.append(str(tmp/"design.json"))
     run([*build, "--plan"])
@@ -78,11 +98,6 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
         raise ValueError("生成器审查、连接或静态规则检查失败")
     files = emit.materialize(stage, dest, circuit, plan=emit_plan)
     script = Path(__file__).with_name("ground-pour.js")
-    pour_args = dict(design["board"], groundMarginMil=native_pour.MARGIN_MIL)
-    if ground_target is not None:
-        pour_args["ground_target"] = ground_target.wire()
-    elif two_sided_smd:
-        pour_args["require_bottom_gnd"] = True
     result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(dest),
                              "--file", str(script), "--args", json.dumps(pour_args),
                              "--timeout", "150000"]), object_pairs_hook=nets.unique_object)
@@ -261,6 +276,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     该模式不接受覆铜回调或早期依据；由验收方另行 pin_metrology 后以 complete 只读核对。
     显式 ground_target={net, object_id, pin} 仅用于双面，按独立设计中的原名、稳定身份、
     字符串脚号和底层提前冻结；省略只使用精确 GND 默认，不猜近似名称。
+    覆铜控制参数不得放入设计或板框；板框只提供脚本所需的宽和高。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
@@ -277,6 +293,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         if not two_sided_smd:
             raise ValueError("明确覆铜目标仅用于显式双面构建")
         ground_target = ground_role.parse(ground_target)
+    design = deepcopy(design)
+    _check_ground_input(design)
     ground_metrology = (pour_evidence.pin_metrology(ground_trust, candidate_dir=args.out)
                         if ground_trust is not None else None)
     out = args.out.resolve(strict=True) if defer_ground else args.out
@@ -286,7 +304,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     for entry in (target, path, output):
         if entry.exists() or entry.is_symlink():
             raise FileExistsError(f"拒绝覆盖输出：{entry.name}")
-    design, circuit, intent = deepcopy(design), deepcopy(circuit), deepcopy(assembly_intent)
+    circuit, intent = deepcopy(circuit), deepcopy(assembly_intent)
     indexed = emit_plan.index(circuit)
     expected = {ref: item.uid for ref, item in indexed.items()}
     locks = deepcopy(emit_plan.locked_mm)
@@ -304,6 +322,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
         if project.canonical(generated) != project.canonical(design):
             raise ValueError("生成中设计文件发生变化")
+        _check_ground_input(generated)
         build_binding.check_inputs(generated, constraints)
         design = generated
         native_project = tmp/"project"

@@ -13,9 +13,11 @@ from forgepcb import assembly_plan, build_binding, builder, emit, fabrication, g
 if __package__:
     from .test_assembly_export import MIXED, fragment, refs
     from .test_emit_plan import fragment as document, read
+    from .test_ground_pour import NODE, observe_ground_command
 else:
     from test_assembly_export import MIXED, fragment, refs
     from test_emit_plan import fragment as document, read
+    from test_ground_pour import NODE, observe_ground_command
 
 
 _MISSING = object()
@@ -629,6 +631,111 @@ class BuildBindingTests(unittest.TestCase):
                 self.build(export, legacy=legacy)
             self.assert_unpublished(diagnostic=True)
             self.assertEqual((self.out/"nets.json").read_bytes(), record["receipt"])
+
+    @unittest.skipUnless(NODE, "需要 Node.js 验证实际覆铜下发")
+    def test_ground_script_only_gets_outline_and_builder_controls_for_both_top_paths(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                self.legacy_case(legacy)
+                annotation = {"job": "extra board metadata"}
+                self.design["board"].update(width=250, height=200, outline_notes=annotation)
+                observed = []
+                original = self.generator
+
+                def dispatch(cmd):
+                    if "--args" in cmd:
+                        got = observe_ground_command(cmd, fills="one")
+                        observed.append((json.loads(cmd[cmd.index("--args")+1]), got))
+                        return emit.encode({"ok": "error" not in got, "value": got.get("value")})
+                    return original(cmd)
+
+                with patch.object(self, "generator", side_effect=dispatch):
+                    result = self.build(legacy=legacy)
+                self.assertEqual(len(observed), 1)
+                args, got = observed[0]
+                self.assertEqual(args, {"width": 250, "height": 200, "groundMarginMil": 22})
+                self.assertEqual(got["value"], {"fills": 1})
+                self.assertEqual([op for op, _ in got["calls"]].count("save"), 1)
+                self.assertEqual([values for op, values in got["calls"] if op == "create"],
+                                 [["GND", 2, "synthetic-polygon", "solid", False, "GND", 1, 10, False]])
+                self.assertEqual(dict(got["calls"])["polygon"], [["R", 22, 178, 206, 156, 0, 0]])
+                self.assertEqual(result["ground_fills"], 1)
+                delivered = json.loads(self.final.read_bytes())
+                self.assertEqual(delivered["board"]["outline_notes"], annotation)
+                self.assertEqual("assembly" in delivered, not legacy)
+
+    def test_design_cannot_declare_ground_script_controls_before_either_top_path(self):
+        for legacy in (True, False):
+            for field, value in (
+                    ("ground_target", {"net": "RTN_A", "object_id": "native-b", "pin": "01"}),
+                    ("require_bottom_gnd", True), ("groundMarginMil", 22)):
+                for at_board in (True, False):
+                    with self.subTest(legacy=legacy, field=field, at_board=at_board):
+                        self.legacy_case(legacy)
+                        self.design["board"].update(width=250, height=200)
+                        (self.design["board"] if at_board else self.design)[field] = deepcopy(value)
+                        sentinel = self.out/"keep.txt"
+                        sentinel.write_bytes(b"unchanged")
+                        with patch.object(self, "generator") as edge, patch.object(self, "client") as client:
+                            with self.assertRaisesRegex(ValueError, rf"覆铜构建保留选项.*{field}"):
+                                self.build(legacy=legacy)
+                        edge.assert_not_called()
+                        client.assert_not_called()
+                        self.assert_unpublished(diagnostic=False)
+                        self.assertEqual(list(self.out.iterdir()), [sentinel])
+                        self.assertEqual(sentinel.read_bytes(), b"unchanged")
+
+    def test_wire_cannot_add_ground_control_to_legacy_board(self):
+        for field, value in (
+                ("ground_target", {"net": "RTN_A", "object_id": "native-b", "pin": "01"}),
+                ("require_bottom_gnd", True), ("groundMarginMil", None)):
+            with self.subTest(field=field):
+                self.legacy_case(True)
+                self.design["board"].update(width=250, height=200)
+
+                def inject(design, shape):
+                    design["board"][field] = value
+                    return {"wires": ["stub"]}
+
+                with patch.object(self, "generator", wraps=self.generator) as edge, patch.object(
+                        self, "client") as client:
+                    with self.assertRaisesRegex(ValueError, rf"覆铜构建保留选项.*board\.{field}"):
+                        self.build(legacy=True, wire=inject)
+                self.assertEqual(edge.call_count, 1)
+                self.assertIn("--geometry", edge.call_args.args[0])
+                client.assert_not_called()
+                self.assert_unpublished(diagnostic=False)
+
+    @unittest.skipUnless(NODE, "需要 Node.js 验证实际覆铜下发")
+    def test_late_legacy_wire_alias_cannot_change_dispatched_target_or_delivery(self):
+        self.legacy_case(True)
+        self.design["board"].update(width=250, height=200)
+        original = self.generator
+        seen_board, native = [], []
+
+        def retain_wire_input(design, shape):
+            seen_board.append(design["board"])
+            return {"wires": ["stub"]}
+
+        def dispatch(cmd):
+            if "--report" in cmd:
+                # A retained reference is altered after script parameters and design bytes were prepared.
+                seen_board[0]["ground_target"] = {"net": "RTN_A", "object_id": "native-b", "pin": "01"}
+            if "--args" in cmd:
+                got = observe_ground_command(cmd, fills="one")
+                native.append(got)
+                return emit.encode({"ok": "error" not in got, "value": got.get("value")})
+            return original(cmd)
+
+        with patch.object(self, "generator", side_effect=dispatch), patch.object(self, "client") as client:
+            with self.assertRaisesRegex(ValueError, "生成中设计文件发生变化"):
+                self.build(legacy=True, wire=retain_wire_input)
+        self.assertEqual(len(native), 1)
+        self.assertEqual([args[0] for name, args in native[0]["calls"] if name == "create"], ["GND"])
+        self.assertEqual([name for name, _ in native[0]["calls"]].count("save"), 1)
+        client.assert_not_called()
+        self.assert_unpublished(diagnostic=False)
+        self.assertNotIn("ground_target", self.design["board"])
 
     def test_matching_positive_counts_preserve_bound_top_and_legacy_delivery(self):
         for legacy, count in ((False, 2), (True, 1)):

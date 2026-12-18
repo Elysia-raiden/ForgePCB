@@ -6,7 +6,7 @@ import subprocess
 from unittest import TestCase, skipUnless
 
 
-_NODE = shutil.which("node")
+NODE = shutil.which("node")
 _SCRIPT = Path(__file__).resolve().parents[1] / "forgepcb" / "ground-pour.js"
 _HARNESS = r"""
 const fs = require("node:fs");
@@ -51,7 +51,7 @@ const eda = {
   },
   pcb_ManufactureData: {getNetlistFile: async (...args) => {
     trace("netlist", args);
-    const netlist = {version:"2.0.0",components:{
+    const netlist = {version:"2.0.0",components:scenario.nativeRows ?? {
       exact:{props:{"Unique ID":"native-b",Designator:"U9"},pinInfoMap:{
         "01":{number:"01",net:scenario.actualNet ?? "RTN_A"},
         "1":{number:"1",net:scenario.otherNet ?? "GND"}
@@ -64,8 +64,8 @@ const eda = {
   }},
   pcb_PrimitiveComponent: {getAll: async () => {
     trace("components", []);
-    return [{getState_Designator:()=>"U9",getState_Layer:()=>scenario.layer ?? 2},
-            {getState_Designator:()=>"U1",getState_Layer:()=>2}];
+    const faces = scenario.faces ?? [["U9", scenario.layer ?? 2], ["U1", 2]];
+    return faces.map(([ref, layer]) => ({getState_Designator:()=>ref,getState_Layer:()=>layer}));
   }},
   pcb_PrimitivePour: {
     getAll: async (...args) => {
@@ -105,16 +105,27 @@ _BEFORE_READ = ["getAll", "polygon", "create", "rebuild"]
 _VALIDATED = _BEFORE_READ + ["read"]
 
 
-@skipUnless(_NODE, "需要 Node.js 才能运行隔离的合成覆铜 API")
+def observe_ground(args, *, script=_SCRIPT, **scenario):
+    result = subprocess.run(
+        [NODE, "-e", _HARNESS, str(script), json.dumps(dict(scenario, args=args))],
+        text=True, encoding="utf-8", capture_output=True, check=True, timeout=10,
+    )
+    if result.stderr:
+        raise AssertionError(result.stderr)
+    return json.loads(result.stdout)
+
+
+def observe_ground_command(cmd, **scenario):
+    """Run the actual file with exactly the arguments the Python consumer dispatched."""
+    return observe_ground(json.loads(cmd[cmd.index("--args")+1]),
+                          script=cmd[cmd.index("--file")+1], **scenario)
+
+
+@skipUnless(NODE, "需要 Node.js 才能运行隔离的合成覆铜 API")
 class GroundPourScriptTests(TestCase):
     def observe(self, **scenario):
         args = {"width": 150, "height": 120, "groundMarginMil": 18} | scenario.pop("options", {})
-        result = subprocess.run(
-            [_NODE, "-e", _HARNESS, str(_SCRIPT), json.dumps(dict(scenario, args=args))],
-            text=True, encoding="utf-8", capture_output=True, check=True, timeout=10,
-        )
-        self.assertEqual(result.stderr, "")
-        return json.loads(result.stdout)
+        return observe_ground(args, **scenario)
 
     def rejected(self, calls, reason, **scenario):
         result = self.observe(**scenario)

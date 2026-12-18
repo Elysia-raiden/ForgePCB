@@ -1,5 +1,5 @@
 """Exact role through real Python build/join (synthetic generator and native client only)."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import unittest
 from unittest.mock import patch
@@ -8,8 +8,10 @@ from forgepcb import builder, fabrication, grid, nets, pour_evidence, project
 
 if __package__:
     from . import test_build_join as fixture
+    from .test_ground_pour import NODE, observe_ground_command
 else:
     import test_build_join as fixture
+    from test_ground_pour import NODE, observe_ground_command
 
 
 class GroundNetRoleTests(unittest.TestCase):
@@ -84,6 +86,76 @@ class GroundNetRoleTests(unittest.TestCase):
                 case.tables()
                 self.assertEqual(set(fabrication.assembly(case.out, case.result())),
                                  {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    @unittest.skipUnless(NODE, "需要 Node.js 验证实际覆铜下发")
+    def test_only_formal_or_default_target_reaches_actual_dual_script_and_delivery(self):
+        for net, deferred in ((None, False), ("RTN_A", False), ("GND_ISO", True)):
+            if net is None:
+                self.case.set_case()
+            with self.subTest(net=net, deferred=deferred), (
+                    self.board(net) if net is not None else nullcontext((self.case, None))) as (case, target):
+                case.design["board"]["outline_notes"] = "retained in design, not script options"
+                values = []
+                producer = case.generator
+                # Independent native API fixture: reports exact designators, pins and layers; it does not follow args.
+                components = {
+                    uid: {"props": {"Unique ID": uid, "Designator": case.ref[uid]},
+                          "pinInfoMap": {pin: {"number": pin, "net": net_name} for pin, net_name in pins.items()}}
+                    for uid, pins in zip(fixture.UIDS, fixture.PINS)
+                }
+                faces = [(case.ref[uid], pose[3]) for uid, pose in zip(fixture.UIDS, fixture.SAVED)]
+
+                def dispatch(cmd):
+                    if "--file" in cmd and cmd[cmd.index("--file")+1].endswith("ground-pour.js"):
+                        got = observe_ground_command(cmd, nativeRows=components, faces=faces, fills="one")
+                        self.assertNotIn("error", got)
+                        self.assertEqual(got["value"], {"fills": 1})
+                        values.append((json.loads(cmd[cmd.index("--args")+1]), got["calls"]))
+                    return producer(cmd)
+
+                with patch.object(case, "generator", side_effect=dispatch), patch.object(
+                        case, "client", wraps=case.client) as reopen:
+                    if deferred:
+                        pending, fill_id = case.prepare_late_fill(ground_target=target)
+                        before = project.snapshot(case.out/"project"), (case.out/"nets.json").read_bytes()
+                        reopen_count = reopen.call_count
+                        self.assertFalse(case.final.exists())
+                        pinned, receipt = case.late_ground(fill_id)
+                        result = pending.complete(metrology=pinned, ground_evidence=receipt)
+                        self.assertEqual(reopen.call_count, reopen_count)
+                        self.assertEqual((project.snapshot(case.out/"project"),
+                                          (case.out/"nets.json").read_bytes()), before)
+                    else:
+                        result = case.run_join(escape=None, ground_target=target)
+                self.assertEqual(len(values), 1)
+                sent, calls = values[0]
+                expected = {"width": 600, "height": 450, "groundMarginMil": 22}
+                expected.update({"ground_target": target} if target else {"require_bottom_gnd": True})
+                self.assertEqual(sent, expected)
+                self.assertEqual([name for name, _ in calls],
+                                 ["netlist", "components", "getAll", "polygon", "create", "rebuild", "read", "save"])
+                selected = net or "GND"
+                self.assertEqual(dict(calls)["create"],
+                                 [selected, 2, "synthetic-polygon", "solid", False, selected, 1, 10, False])
+                self.assertEqual(result["ground_geometry"]["net"], selected)
+                self.assertEqual(case.result()["board"]["outline_notes"], case.design["board"]["outline_notes"])
+                self.assertNotIn("ground_target", case.result()["board"])
+                case.tables()
+                self.assertEqual(set(fabrication.assembly(case.out, case.result())),
+                                 {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    def test_named_dual_build_rejects_conflicting_or_even_identical_board_declaration(self):
+        for deferred in (False, True):
+            for conflict in (False, True):
+                with self.subTest(deferred=deferred, conflict=conflict), self.board("RTN_A") as (case, target):
+                    case.design["board"]["ground_target"] = (
+                        {"net": "GND", "object_id": "uid-b", "pin": "1"} if conflict else dict(target))
+                    with patch.object(case, "generator") as edge, patch.object(case, "client") as client:
+                        with self.assertRaisesRegex(ValueError, r"覆铜构建保留选项.*board\.ground_target"):
+                            case.run_join(escape=None, ground_target=target, defer_ground=deferred)
+                    edge.assert_not_called()
+                    client.assert_not_called()
+                    self.assertEqual(list(case.out.iterdir()), [])
 
     def test_invalid_role_is_not_sent_to_generator_and_no_approximation_supplies_default(self):
         for label, change in (
