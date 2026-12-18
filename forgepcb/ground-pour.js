@@ -1,11 +1,16 @@
 // 仅供新生成的双层单板草稿。矩形源数组用左上角，Y 轴向上。
 const boards = await pcbsOf();
-if (boards.length !== 1) throw Error("要求单板");
+if (!Array.isArray(boards) || boards.length !== 1 ||
+    !Object.prototype.hasOwnProperty.call(boards, 0)) throw Error("准备：要求唯一 PCB 原生记录");
+const pcb = boards[0];
+const uuid = pcb && typeof pcb === "object" && !Array.isArray(pcb) &&
+  Object.prototype.hasOwnProperty.call(pcb, "uuid") ? pcb.uuid : undefined;
+if (typeof uuid !== "string" || !uuid || uuid.trim() !== uuid) throw Error("准备：PCB 缺少明确的文档 UUID");
 const editor = eda.dmt_EditorControl;
-const tab = await editor.openDocument(boards[0].uuid);
-if (!tab || !await editor.activateDocument(tab) || !await editor.waitForDocumentReady(tab)) {
-  throw Error("PCB 未就绪");
-}
+const tab = await editor.openDocument(uuid);
+if (typeof tab !== "string" || !tab.trim()) throw Error("打开 PCB 未获得标签 ID");
+if ((await editor.activateDocument(tab)) !== true) throw Error("PCB 激活未确认");
+if ((await editor.waitForDocumentReady(tab)) !== true) throw Error("PCB 就绪未确认");
 const {width, height} = __args;
 if (![width,height].every(v => Number.isFinite(v) && v > 100)) throw Error("板框尺寸无效");
 const api = eda.pcb_PrimitivePour;
@@ -32,5 +37,12 @@ for (let i = 0; i < count; i++) {
   if (!row || typeof row !== "object" || Array.isArray(row)) throw Error("底面地铜记录含非记录项");
 }
 // 只回报保存前这次原生读取核验的数量；不是几何或连通性证据。
-if (!await eda.pcb_Document.save()) throw Error("保存失败");
+let saved;
+try {
+  saved = await eda.pcb_Document.save();
+} catch {
+  throw Error("PCB 保存异常：未确认保存结果");
+}
+if (saved === false) throw Error("PCB 保存失败：客户端未确认成功");
+if (saved !== true) throw Error("PCB 保存应答无效：未确认保存结果");
 return {fills:count};

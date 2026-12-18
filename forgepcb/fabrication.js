@@ -1,11 +1,16 @@
 // 仅从已打开的 PCB 获取本地文件，不调用云端分析或下单接口。
 const boards = await pcbsOf();
-if (boards.length !== 1) throw Error("要求单板");
+if (!Array.isArray(boards) || boards.length !== 1 ||
+    !Object.prototype.hasOwnProperty.call(boards, 0)) throw Error("准备：要求唯一 PCB 原生记录");
+const pcb = boards[0];
+const uuid = pcb && typeof pcb === "object" && !Array.isArray(pcb) &&
+  Object.prototype.hasOwnProperty.call(pcb, "uuid") ? pcb.uuid : undefined;
+if (typeof uuid !== "string" || !uuid || uuid.trim() !== uuid) throw Error("准备：PCB 缺少明确的文档 UUID");
 const editor = eda.dmt_EditorControl;
-const id = await editor.openDocument(boards[0].uuid);
-if (!id || !await editor.activateDocument(id) || !await editor.waitForDocumentReady(id)) {
-  throw Error("未就绪，取消导出");
-}
+const tab = await editor.openDocument(uuid);
+if (typeof tab !== "string" || !tab.trim()) throw Error("打开 PCB 未获得标签 ID");
+if ((await editor.activateDocument(tab)) !== true) throw Error("PCB 激活未确认");
+if ((await editor.waitForDocumentReady(tab)) !== true) throw Error("PCB 就绪未确认");
 const api = eda.pcb_ManufactureData;
 async function bytes(file) {
   if (!file || !file.size) throw Error("制造文件为空");

@@ -1,15 +1,34 @@
 // 作为 eda.js run 的异步函数体执行。不保存，不选取多块 PCB 中的任意一块。
 const sheets = await pagesOf();
 const boards = await pcbsOf();
-if (!sheets.length || boards.length !== 1) {
-  throw new Error("要求至少一页原理图且恰好一块 PCB");
+if (!Array.isArray(sheets) || !sheets.length || !Array.isArray(boards) || boards.length !== 1) {
+  throw Error("准备：要求原生页列表中的至少一页原理图和唯一 PCB");
+}
+function uuidAt(list, i, label) {
+  const where = "准备：" + label + "[" + i + "]";
+  if (!Object.prototype.hasOwnProperty.call(list, i)) throw Error(where + " 缺少原生文档条目");
+  const row = list[i];
+  const uuid = row && typeof row === "object" && !Array.isArray(row) &&
+    Object.prototype.hasOwnProperty.call(row, "uuid") ? row.uuid : undefined;
+  if (typeof uuid !== "string" || !uuid || uuid.trim() !== uuid) throw Error(where + " 缺少明确的文档 UUID");
+  return uuid;
+}
+// 首个打开动作前核对全量目标，仅保留这次观察到的原生文档身份。
+const board = uuidAt(boards, 0, "PCB");
+const seen = new Set([board]);
+const pageIds = [];
+for (let i = 0, count = sheets.length; i < count; i++) {
+  const uuid = uuidAt(sheets, i, "原理图");
+  if (seen.has(uuid)) throw Error("准备：原理图和 PCB 文档 UUID 不能重复");
+  seen.add(uuid);
+  pageIds.push(uuid);
 }
 const editor = eda.dmt_EditorControl;
-async function activate(doc) {
-  const id = await editor.openDocument(doc.uuid);
-  if (!id || !await editor.activateDocument(id) || !await editor.waitForDocumentReady(id)) {
-    throw new Error("未能激活并确认文档就绪：" + doc.uuid);
-  }
+async function activate(uuid, label) {
+  const tab = await editor.openDocument(uuid);
+  if (typeof tab !== "string" || !tab.trim()) throw Error("打开" + label + "未获得标签 ID");
+  if ((await editor.activateDocument(tab)) !== true) throw Error(label + "激活未确认");
+  if ((await editor.waitForDocumentReady(tab)) !== true) throw Error(label + "就绪未确认");
 }
 async function exportFile(api, label) {
   const file = await api.getNetlistFile(label, "JLCEDA");
@@ -22,12 +41,15 @@ async function review(api) {
   if (typeof pass !== "boolean" || !Array.isArray(issues)) throw Error("DRC 结果格式不明");
   return {pass, issues};
 }
-for (const page of sheets) await activate(page);
+for (const uuid of pageIds) await activate(uuid, "原理图");
 const stable = await eda.sch_Document.waitForAllDocsConsistent({timeoutMs: 60000});
-if (!stable.ok) throw new Error(stable.timeout ? "原理图同步超时" : "原理图同步不可用");
+if (!stable || typeof stable !== "object" || Array.isArray(stable) ||
+    !Object.prototype.hasOwnProperty.call(stable, "ok") || stable.ok !== true || stable.timeout === true) {
+  throw Error(stable?.timeout === true ? "原理图同步超时" : "原理图一致性未确认");
+}
 const sch = await exportFile(eda.sch_ManufactureData, "schematic");
 const schematic = __args.drc ? await review(eda.sch_Drc) : null;
-await activate(boards[0]);
+await activate(board, "PCB");
 const pcb = await exportFile(eda.pcb_ManufactureData, "board");
 if (!__args.drc) return {sch, pcb};
 const doc = eda.pcb_Document;
