@@ -1,7 +1,9 @@
 """Compare two already-admitted static PCB geometry observations, not layouts to write."""
 from collections import Counter
+from dataclasses import dataclass
+from hashlib import sha256
 
-from . import adapters, jlc_adapter
+from . import adapters, frame_audit, jlc_adapter, original_index, source_locator
 
 
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, ArithmeticError, RecursionError)
@@ -39,7 +41,7 @@ def _thicknesses(values):
     return result
 
 
-def _read(observation):
+def _read(observation, *, strict_document_scope=False):
     if (type(observation) is not adapters.Observation or type(observation.artifact) is not adapters.Artifact
             or type(observation.profile) is not adapters.Profile or type(observation.scope) is not adapters.Scope):
         raise _Unknown("invalid_observation")
@@ -68,6 +70,16 @@ def _read(observation):
             or type(observation.records) is not tuple or any(type(r) is not adapters.RecordSource for r in observation.records)):
         raise _Unknown("incomplete_exact_projection", locator=observation.artifact.location)
 
+    board_id, pcb, evidence = _native_scope(observation, strict_document_scope=strict_document_scope)
+    stack = _checked_stack(observation, pcb, evidence)
+    outline = _checked_outline(observation, pcb, stack["roles"])
+    return {"board_id": board_id, "revision": observation.revision,
+            "entry_sha256": observation.artifact.sha256,
+            "related_sha256": [item.sha256 for item in observation.related],
+            "stack": stack, "outline": outline, "_pcb": pcb}
+
+
+def _native_scope(observation, *, strict_document_scope=False):
     # Reuse the admitted reader on retained, in-memory native originals, not
     # a new interpretation of layer IDs, PCB versus library, or outline units.
     evidence = jlc_adapter._Evidence()
@@ -76,7 +88,7 @@ def _read(observation):
         if len({a.location for a in all_originals}) != len(all_originals):
             raise ValueError
         native = jlc_adapter._index(observation.artifact, observation.related, evidence, read_pad_nets=False,
-                 composite=observation.profile == jlc_adapter.CompositeJLC.profile)
+                 composite=strict_document_scope or observation.profile == jlc_adapter.CompositeJLC.profile)
         if (native is None or evidence.gaps or any(item.affects(observation.scope) for item in evidence.opaque)
                 or Counter(evidence.records) != Counter(observation.records)):
             raise ValueError
@@ -86,12 +98,7 @@ def _read(observation):
         raise _Unknown("unverified_native_scope_or_sources", locator=why.locator if why else observation.artifact.location,
                        upstream_reason=why.reason if why else None) from None
 
-    stack = _checked_stack(observation, pcb, evidence)
-    outline = _checked_outline(observation, pcb, stack["roles"])
-    return {"board_id": board_id, "revision": observation.revision,
-            "entry_sha256": observation.artifact.sha256,
-            "related_sha256": [item.sha256 for item in observation.related],
-            "stack": stack, "outline": outline}
+    return board_id, pcb, evidence
 
 
 def _checked_stack(observation, pcb, evidence):
@@ -212,6 +219,12 @@ def _outline_delta(first, last):
             "before": first, "after": last, "issues": issues}
 
 
+def _report(scope):
+    return {"status": "UNKNOWN", "scope": scope, "unverified": list(_UNVERIFIED),
+            "stack": {"status": "UNKNOWN", "numeric_status": "UNKNOWN", "physical_order_status": "UNKNOWN"},
+            "outline": {"status": "UNKNOWN"}, "issues": []}
+
+
 def compare(before: adapters.Observation, after: adapters.Observation) -> dict:
     """Compare admitted, same-board ordered roles/thicknesses and canonical outline.
 
@@ -222,9 +235,7 @@ def compare(before: adapters.Observation, after: adapters.Observation) -> dict:
     known rectangle. No board registration, signing, stack design, general
     outline recovery, editor access or impedance calculation is performed.
     """
-    result = {"status": "UNKNOWN", "scope": "static_board_stack_and_outline_delta", "unverified": list(_UNVERIFIED),
-              "stack": {"status": "UNKNOWN", "numeric_status": "UNKNOWN", "physical_order_status": "UNKNOWN"},
-              "outline": {"status": "UNKNOWN"}, "issues": []}
+    result = _report("static_board_stack_and_outline_delta")
     captures = {}
     for side, supplied in (("before", before), ("after", after)):
         try:
@@ -246,3 +257,265 @@ def compare(before: adapters.Observation, after: adapters.Observation) -> dict:
                   captures={side: {key: capture[key] for key in ("revision", "entry_sha256", "related_sha256")}
                             for side, capture in captures.items()})
     return result
+
+
+@dataclass(frozen=True)
+class SourceReview:
+    """Caller-reviewed canonical frame and authority to inspect retained originals.
+
+    binding/frame_scope and whole_read must come from the independently
+    authorized source, not be made from the Observation under test. whole_read
+    is the current scope for local inspection of the supplied complete bytes;
+    manifest/grants are the separate current permission for releasing line
+    evidence. This object does not issue, extend or authenticate either.
+    """
+    binding: jlc_adapter.Binding
+    frame_scope: str
+    whole_read: tuple[source_locator.Entry, ...]
+    manifest: source_locator.Manifest | None = None
+    grants: dict[str, original_index.OriginalGrant] | None = None
+
+
+def _admit_originals(observation, review):
+    if (type(review) is not SourceReview or type(review.binding) is not jlc_adapter.Binding
+            or type(review.frame_scope) is not str or not review.frame_scope.strip()
+            or type(observation) is not adapters.Observation or type(observation.related) is not tuple):
+        raise _Unknown("independent_source_review_required")
+    binding = review.binding
+    if (observation.project_id, observation.revision) != (binding.project_id, binding.revision):
+        raise _Unknown("review_version_mismatch")
+    if observation.frame != binding.frame:
+        raise _Unknown("review_frame_mismatch")
+    if (type(review.whole_read) is not tuple
+            or any(type(row) is not source_locator.Entry for row in review.whole_read)):
+        raise _Unknown("original_read_not_authorized")
+    approved = {row.location: row.binding for row in review.whole_read}
+    expected = dict(binding.hashes)
+    artifacts = (observation.artifact, *observation.related)
+    if any(type(item) is not adapters.Artifact for item in artifacts):
+        raise _Unknown("unbound_originals")
+    labels = {item.location for item in artifacts}
+    if (len(approved) != len(review.whole_read) or labels != approved.keys()
+            or len({b.artifact_id for b in approved.values()}) != len(approved)
+            or any((b.project_id, b.revision, b.sha256) !=
+                   (binding.project_id, binding.revision, expected.get(label))
+                   for label, b in approved.items())):
+        raise _Unknown("original_read_not_authorized")
+    if (len(labels) != len(artifacts) or labels != expected.keys()
+            or any(item.sha256 != expected[item.location] for item in artifacts)):
+        raise _Unknown("original_digest_or_scope_mismatch")
+    return approved
+
+
+def _physical_only_gap(row, roles, outline_layer, physical_rows):
+    # Only the formats whose independence from the outline is known here:
+    # a nonpositive numeric thickness on a real copper layer, or a plain
+    # orphan physical descriptor with no declared layer. An unknown payload,
+    # conflicting order, or an outline-layer claim is not a local witness.
+    layer, = jlc_adapter._tuple_id(row, 1)
+    body = row.body
+    z = body["zIndex"]
+    if (type(layer) is not int or layer == outline_layer or type(z) is not int
+            or type(body.get("layerId", layer)) is not int or body.get("layerId", layer) != layer
+            or body.keys() - {"layerId", "zIndex", "thickness"}
+            or any(other is not row and other.body.get("zIndex") == z for other in physical_rows)):
+        return False
+    # LAYER_PHYS thickness follows _stack's native 0.1 mm contract, not PCB coordinate mil.
+    thickness = (adapters._integer(jlc_adapter._quantity(body["thickness"], "0.1mm").exact("length"))
+                 if "thickness" in body else None)
+    if layer not in roles:
+        return thickness is None or thickness > 0
+    return roles[layer] in ("TOP", "BOTTOM", "SIGNAL", "PLANE") and thickness is not None and thickness <= 0
+
+
+def _admitted_local_outline(observation, raw):
+    if (raw != observation or raw.status != "UNKNOWN" or
+            raw.reason != ("incomplete_view", "native_evidence_gaps", "unsupported_native_objects")):
+        raise _Unknown("unproven_local_outline")
+    board_id, pcb, _ = _native_scope(observation, strict_document_scope=True)
+    evidence = jlc_adapter._Evidence()
+    try:
+        roles, _, _ = jlc_adapter._stack(pcb, evidence)
+        edge, = pcb["POLY"]
+        physical = pcb["LAYER_PHYS"]
+        live = {(row.source.locator, row.source.native_id): row for row in physical}
+        blocking_opaque = tuple(row for row in observation.opaque if row.affects(observation.scope))
+        if (not observation.gaps or Counter(observation.gaps) != Counter(evidence.gaps)
+                or Counter(blocking_opaque) != Counter(evidence.opaque)
+                or len(live) != len(physical)):
+            raise ValueError
+        for gap in observation.gaps:
+            row = live.get((gap.locator, gap.native_id))
+            if (gap.reason != "invalid_layer" or row is None
+                    or not _physical_only_gap(row, roles, edge.body["layerId"], physical)):
+                raise ValueError
+        outline = _checked_outline(observation, pcb, roles)
+        if "issue" in outline:
+            raise ValueError
+        # Use A01's exact numerical outline predicate, not a rewritten
+        # observation with the missing global layer coverage marked READ.
+        frame_audit._outline(observation.frame, observation.outline)
+    except _INVALID:
+        raise _Unknown("unproven_local_outline") from None
+    return {"board_id": board_id, "revision": observation.revision, "_pcb": pcb, "outline": outline,
+            "stack": {"rows": [], "issues": [{"code": "isolated_physical_stack_gap",
+                                             "upstream_reason": "invalid_layer"}]}}
+
+
+def _admitted_capture(observation, review):
+    approved = _admit_originals(observation, review)
+    numeric = frame_audit.audit(observation)
+    numerical_gap = numeric["status"] != "MATCH"
+    if numerical_gap:
+        reason = numeric.get("issue", {}).get("code")
+        if observation.status != "UNKNOWN" or reason != "unsupported_observed_influence":
+            raise _Unknown("unverified_coordinate_projection", upstream_reason=reason)
+    if observation.profile == jlc_adapter.StaticJLC.profile:
+        Reader = jlc_adapter.StaticJLC
+    elif observation.profile == jlc_adapter.CompositeJLC.profile:
+        Reader = jlc_adapter.CompositeJLC
+    else:
+        raise _Unknown("unverified_geometry_profile_or_scope")
+    raw = adapters.read(Reader(review.binding, observation.related), observation.artifact,
+                        jlc_adapter.GEOMETRY, project_id=review.binding.project_id,
+                        revision=review.binding.revision)
+    if numerical_gap:
+        return _admitted_local_outline(observation, raw), approved
+    # The frame audit checks numerics, not whether an original line really
+    # bears a particular stable UID. Require the actual adapter replay to
+    # produce each matching native placement, not merely the same poses.
+    origin_ids = [p.source.locator for p in observation.placements]
+    if (raw.status != "READ" or len(set(origin_ids)) != len(origin_ids)
+            or raw.outline != observation.outline
+            or Counter(raw.placements) != Counter(observation.placements)
+            or Counter(raw.records) != Counter(observation.records)):
+        raise _Unknown("unproven_native_record_ownership")
+    return _read(observation, strict_document_scope=True), approved
+
+
+def _scrub(value):
+    if isinstance(value, dict):
+        # Strict output never reuses the old nominal source stubs, even as
+        # a fallback when releasing a verified line was not authorized.
+        legacy = {"locator", "source", "sources", "layer_source", "physical_source"}
+        return {k: _scrub(v) for k, v in value.items() if k not in legacy}
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    return value
+
+
+def _line_proof(observation, capture, approved, review, source, fields, usage):
+    # Only a live PCB row from _read is eligible, never a label on a bare
+    # Observation/diagnostic. Explicit fields are independently distinguishable
+    # within the same line (e.g. /zIndex and /thickness on a LAYER_PHYS).
+    rows = [row for row in capture["_pcb"][source["kind"]] if _original(row) == source]
+    if len(rows) != 1 or any(key not in rows[0].body for key in fields):
+        return {"status": "UNKNOWN", "reason": "unproved_original_subobject"}
+    original = rows[0].source
+    line = source_locator.locate(observation, original, manifest=review.manifest, grants=review.grants,
+                                 include_bytes=False)
+    if line.location is None:
+        return {"status": "UNKNOWN", "reason": line.gap}
+    own = approved.get(original.locator.rpartition(":")[0])
+    if line.location.binding != own:
+        return {"status": "UNKNOWN", "reason": "original_artifact_binding_mismatch"}
+    grant = review.grants[own.artifact_id]
+    # A bulk comparison must not multiply a single current grant's budget by
+    # sending separate single-line lookups. Distinct verified subkeys of one
+    # line can share its one authorized disclosure.
+    translated = line.location.first_line
+    used_lines = usage.setdefault(grant, {})
+    if (translated not in used_lines and
+            (len(used_lines) >= grant.max_lines or sum(used_lines.values()) + line.location.length > grant.max_bytes)):
+        return {"status": "UNKNOWN", "reason": "response_budget"}
+    used_lines[translated] = line.location.length
+    return {"status": "BOUND", "artifact_id_sha256": sha256(own.artifact_id.encode("utf-8", "surrogatepass")).hexdigest(),
+            "artifact_sha256": own.sha256, "revision": own.revision, "line": line.location.first_line,
+            "fragment_sha256": line.location.fragment_sha256, "domain": "PCB",
+            "kind": original.kind, "native_id": original.native_id,
+            "subkeys": ["/" + key for key in fields]}
+
+
+def _changed_sources(outline, stack, prove):
+    all_proofs = []
+    if outline["status"] == "CHANGED":
+        outline["evidence"] = {}
+        for side in ("before", "after"):
+            # The rectangle's authoring path is one field. Do not invent
+            # separately stored corner rows for a parametric R rectangle.
+            line = prove(side, outline[side]["source"], ("path",))
+            outline["evidence"][side] = line
+            all_proofs.append(line)
+    for change in stack["changes"]:
+        change["evidence"] = {}
+        for side in ("before", "after"):
+            row = change[side]
+            if row is None:
+                change["evidence"][side] = {"status": "NOT_APPLICABLE"}
+                continue
+            bits = []
+            fields = change["fields"]
+            physical = ["zIndex"]  # locates the row participating in ordered depth
+            if "thickness_nm" in fields or (any(f.startswith("physical_layer_") for f in fields)
+                                            and row["thickness_nm"] is not None):
+                physical.append("thickness")
+            bits.append(prove(side, row["physical_source"], tuple(physical)))
+            if "role" in fields or any(f.startswith("physical_layer_") for f in fields):
+                bits.append(prove(side, row["layer_source"], ("layerType",)))
+            change["evidence"][side] = bits
+            all_proofs.extend(bits)
+    return ("NOT_APPLICABLE" if not all_proofs else
+            "BOUND" if all(p["status"] == "BOUND" for p in all_proofs) else "UNKNOWN")
+
+
+def compare_with_sources(before: adapters.Observation, after: adapters.Observation, *,
+                         before_review: SourceReview | None, after_review: SourceReview | None) -> dict:
+    """A06: compare reviewed frames and release only the granted original evidence.
+
+    A04's default compare() is unchanged and is not a source/permission
+    assertion. Here the exact whole-original read authority must precede
+    parsing/hashing; no path is opened. A separately confirmed physical-
+    stack-only gap leaves stack UNKNOWN without discarding an independently
+    verified rectangle. An independently reviewed frame_scope
+    names the common canonical coordinate domain, not a fit inferred from
+    matching numbers. Equality of layer descriptors is not durable layer
+    identity. A denied line or an unknown field does not erase an independently
+    established numerical difference. The result never includes original bytes
+    or source path labels, and never authorizes release outside the grants.
+    """
+    report = _report("static_board_stack_outline_original_evidence")
+    report.update(evidence_status="UNKNOWN", write_authorized=False)
+    inputs = {"before": (before, before_review), "after": (after, after_review)}
+    captures = {}
+    for side, (observation, review) in inputs.items():
+        try:
+            captures[side] = _admitted_capture(observation, review)
+        except _Unknown as issue:
+            report["issues"].append({"side": side, **_scrub(issue.issue)})
+        except _INVALID:
+            report["issues"].append({"side": side, "code": "unverified_source_or_projection"})
+    if report["issues"]:
+        return report
+    a, b = (captures[side][0] for side in inputs)
+    if before.project_id != after.project_id or a["board_id"] != b["board_id"]:
+        report["issues"].append({"code": "project_or_board_identity_mismatch"})
+        return report
+    if before_review.frame_scope != after_review.frame_scope:
+        report["issues"].append({"code": "canonical_frame_scope_mismatch"})
+        return report
+
+    usage = {}
+
+    def prove(side, source, fields):
+        observation, review = inputs[side]
+        capture, authorized = captures[side]
+        return _line_proof(observation, capture, authorized, review, source, fields, usage)
+
+    outline, stack = _outline_delta(a["outline"], b["outline"]), _layer_delta(a["stack"], b["stack"])
+    evidence_status = _changed_sources(outline, stack, prove)
+    changed = outline["status"] == "CHANGED" or stack["numeric_status"] == "CHANGED"
+    status = "CHANGED" if changed else "MATCH" if stack["status"] == outline["status"] == "MATCH" else "UNKNOWN"
+    report.update(status=status, evidence_status=evidence_status, project_id=before.project_id,
+                  board_id=a["board_id"], stack=_scrub(stack), outline=_scrub(outline),
+                  captures={side: {"revision": captures[side][0]["revision"]} for side in inputs})
+    return report
