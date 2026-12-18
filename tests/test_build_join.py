@@ -14,11 +14,11 @@ from forgepcb import assembly_plan, builder, clearance, emit, fabrication, grid,
 
 FRAME = dict(frame="native_top", length_unit="mil", angle_unit="deg")
 BOARD = dict(width=600, height=450, layers=2)
-WIDTHS = {"A": 10, "B": 10, "M": 10}
+WIDTHS = {"A": 10, "B": 10, "GND": 10}
 RULES = grid.Rules()
 REF = {"uid-01": "K3", "uid-1": "X9", "uid-b": "Z2", "uid-d": "TP0"}
 UIDS = tuple(REF)
-PINS = ({"01": "M"}, {"1": "M", "007": "B"}, {"01": "B", "1": "A", "2": "M"}, {"1": "A", "02": "B"})
+PINS = ({"01": "GND"}, {"1": "GND", "007": "B"}, {"01": "B", "1": "A", "2": "GND"}, {"1": "A", "02": "B"})
 PACKAGES = ("SMT-top", "Wire", "SMT-bottom", "No-mount")
 # Independently declared design file, not computed from a native export.
 PLACES = ([80, 320, 0], [440, 320, 0], [200, 60, 270], [360, 160, 90])
@@ -26,16 +26,16 @@ DESIGN_PADS = ([["01", 0, 0, 30, 30]], [["1", 0, 0, 30, 30], ["007", 50, 0, 30, 
                [["01", 0, 0, 30, 30], ["1", -100, -140, 30, 30], ["2", -200, -120, 30, 30]],
                [["1", 0, 0, 30, 30], ["02", -100, 20, 22, 30]])
 # Shape query fixture is actual board coordinates (not center/rotation calculations from design).
-PAD_ROWS = ((("01", "M", 80, 320, 1),), (("1", "M", 440, 320, 1), ("007", "B", 490, 320, 1)),
-            (("01", "B", 200, 60, 2), ("1", "A", 60, 160, 2), ("2", "M", 80, 260, 2)),
+PAD_ROWS = ((("01", "GND", 80, 320, 1),), (("1", "GND", 440, 320, 1), ("007", "B", 490, 320, 1)),
+            (("01", "B", 200, 60, 2), ("1", "A", 60, 160, 2), ("2", "GND", 80, 260, 2)),
             (("1", "A", 360, 160, 2), ("02", "B", 340, 60, 2)))
 # Saved native file and original export are separate producer fixtures.
 SAVED = ((80, 320, 0, 1), (440, 320, 0, 1), (200, 60, -90, 2), (360, 160, 90, 2))
 SAVED_PADS = (
-    {"e6": ("01", "M", 0, 0, 30, 30)},
-    {"e6": ("1", "M", 0, 0, 30, 30), "e8": ("007", "B", 50, 0, 30, 30)},
+    {"e6": ("01", "GND", 0, 0, 30, 30)},
+    {"e6": ("1", "GND", 0, 0, 30, 30), "e8": ("007", "B", 50, 0, 30, 30)},
     {"e6": ("01", "B", 0, 0, 30, 30), "e8": ("1", "A", -100, -140, 30, 30),
-     "e9": ("2", "M", -200, -120, 30, 30)},
+     "e9": ("2", "GND", -200, -120, 30, 30)},
     {"e6": ("1", "A", 0, 0, 30, 30), "e8": ("02", "B", -100, 20, 22, 30)},
 )
 OWNED = (
@@ -47,9 +47,31 @@ OWNED = (
 ESCAPE = grid.EscapePlan(("edge",), "uid-b", (
     grid.EscapeEndpoint("01", "B", 2, (200, 60), (0, 1), 10, (200, 160)),
     grid.EscapeEndpoint("1", "A", 2, (60, 160), (0, 1), 4, (60, 200)),
-    grid.EscapeEndpoint("2", "M", 2, (80, 260), (0, -1), 3, (80, 230)),
+    grid.EscapeEndpoint("2", "GND", 2, (80, 260), (0, -1), 3, (80, 230)),
 ))
 CLEAN = dict(errors=0, warnings=[], findings=[])
+
+
+def saved_ground():
+    # Synthetic EDA save producer: separate POUR boundary and POURED solid geometry.
+    return [
+        ("POUR", "native-ground", dict(netName="GND", layerId=2,
+         path=[["R", 22, 428, 556, 406, 0, 0]], width=10,
+         pourType=dict(pourType="SOLID", fineness=10), keepIsland=False)),
+        ("POURED", ["POURED", "native-ground"],
+         dict(pourFill=[dict(id="actual-fill", fill=True, strokeWidth=0,
+                             path=[["R", 72, 268, 27, 16, 0, 0]])])),
+    ]
+
+
+def reopened_ground():
+    # Independent reopened-client producer. It uses the equivalent closed polygon,
+    # not the disk fixture or the request to populate the geometry.
+    return dict(schema=1, pour_id="native-ground", parent_id="native-ground", net="GND", layer=2,
+                boundary=["R", 22, 428, 556, 406, 0, 0],
+                fills=[dict(id="actual-fill", fill=True, strokeWidth=0,
+                            path=[99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268])])
+
 
 
 def record(kind, key, body, ticket):
@@ -106,6 +128,9 @@ class BuildJoinTests(unittest.TestCase):
         self.side_changes = {}
         self.footprint_change = {}
         self.exported = {}
+        self.ground_rows = saved_ground()
+        self.reopened_ground = reopened_ground()
+        self.reopen_drift = False
 
     def binding(self, i):
         uid = UIDS[i]
@@ -204,6 +229,15 @@ class BuildJoinTests(unittest.TestCase):
                          profile=dict(pcbs={"p-b": {}}, sheets={"s-z": {}, "s-a": {}})))
             builder.save(report, dict(audit=dict(ok=True), netcheck=dict(match=True),
                                       drc=CLEAN, lint=CLEAN, erc=CLEAN, validate=CLEAN, pcb=dict(rats=0)))
+        elif "--file" in cmd and Path(cmd[cmd.index("--file")+1]).name == "ground-pour.js":
+            dest = Path(cmd[cmd.index("--dir")+1])/"b.epcb2"
+            docs = emit.sections(dest, "PCB", saved=True)
+            pcb_doc = next(d for d in docs if d[0][1]["docType"] == "PCB")
+            base = max(h["ticket"] for h,_ in pcb_doc)
+            for i,(kind,key,data) in enumerate(self.ground_rows, base+1):
+                pcb_doc.append((dict(type=kind,id=json.dumps(key) if type(key) is list else key,ticket=i),data))
+            dest.write_bytes("".join(f"{emit.encode(h)}||{emit.encode(b)}|\n"
+                                     for doc in docs for h,b in doc).encode())
         return emit.encode(dict(ok=True, value=dict(fills=1), summary=dict(error=0, warning=0)))
 
     def client(self, cmd):
@@ -225,6 +259,13 @@ class BuildJoinTests(unittest.TestCase):
         clean = {"pass": True, "issues": []}
         value = dict(sch=side("sch", (1, 2, 3, 0)), pcb=side("pcb", (0, 3, 1, 2)), poses=poses,
                      groundFills=1, drc=dict(schematic=clean, layout=clean, ratlines=dict(items=[], hasMore=False)))
+        opts = json.loads(cmd[cmd.index("--args")+1])
+        if opts.get("ground_geometry") and self.reopened_ground is not None:
+            value["groundGeometry"] = self.reopened_ground
+        if self.reopen_drift:
+            scratch = Path(cmd[cmd.index("--dir")+1])/"synthetic.eprj3"
+            scratch.write_bytes(scratch.read_bytes()+b" ")
+
         return emit.encode(dict(ok=True, value=value))
 
     def export(self, args):
@@ -286,6 +327,8 @@ class BuildJoinTests(unittest.TestCase):
             fingerprint = project.digest(project.snapshot(self.out/"project"))
             self.assertEqual(report["poses"], dict(status="PASS", parts=4, locked=1))
             self.assertEqual(report["saved_pads"], 8)
+            self.assertEqual(report["ground_geometry"]["touching_ground_pads"], 1)
+            self.assertEqual(report["ground_geometry"]["scope"], "single_solid_rectangular_ground")
             self.assertEqual(len(report["documents"]), 3)
             self.assertEqual(fingerprint, self.exported["fingerprint"])
             self.assertEqual(report["fingerprint"], fingerprint)
@@ -342,6 +385,63 @@ class BuildJoinTests(unittest.TestCase):
         self.assertEqual(outcomes[0], outcomes[1])
         self.assertNotEqual(fingerprints[0], fingerprints[1])
 
+    def test_reopened_copy_drift_does_not_reseal_observation_to_original(self):
+        self.set_case()
+        self.reopen_drift = True
+        with self.assertRaisesRegex(ValueError, "重开副本已变化"):
+            self.run_join()
+        self.assertFalse(self.final.exists())
+        self.assertFalse((self.out/"nets.json").exists())
+
+    def test_ground_counts_are_not_a_saved_or_reopened_geometry_receipt(self):
+        for mode in ("no-saved", "no-result", "old-export", "wrong-export-net", "wrong-export-owner",
+                     "wrong-export-layer", "wrong-saved-layer", "different-fill", "arc",
+                     "offset-boundary", "isolated", "foreign-pad", "extra-poured"):
+            self.set_case(library_first=True)
+            self.assertEqual(len(self.reopened_ground["fills"]), 1)
+            if mode == "no-saved":
+                self.ground_rows = []
+            elif mode == "no-result":
+                self.ground_rows.pop()
+            elif mode == "old-export":
+                self.reopened_ground = None
+            elif mode == "wrong-export-net":
+                self.reopened_ground["net"] = "A"
+            elif mode == "wrong-export-owner":
+                self.reopened_ground["parent_id"] = "other-ground"
+            elif mode == "wrong-export-layer":
+                self.reopened_ground["layer"] = 1
+            elif mode == "wrong-saved-layer":
+                self.ground_rows[0][2]["layerId"] = 1
+            elif mode == "different-fill":
+                self.reopened_ground["fills"][0]["path"] = ["R", 70, 268, 27, 16, 0, 0]
+            elif mode == "offset-boundary":
+                edge = ["R", 20, 428, 556, 406, 0, 0]
+                self.ground_rows[0][2]["path"] = [edge]
+                self.reopened_ground["boundary"] = edge
+            elif mode == "extra-poured":
+                self.ground_rows.append(("POURED", ["POURED", "extra"], {"pourFill": []}))
+            else:
+                shape = {
+                    "arc": [99, 268, "ARC", 90, 72, 252],
+                    "isolated": ["R", 92, 280, 7, 5, 0, 0],
+                    "foreign-pad": ["R", 59, 270, 40, 106, 0, 0],
+                }[mode]
+                self.ground_rows[1][2]["pourFill"][0]["path"] = [shape]
+                self.reopened_ground["fills"][0]["path"] = shape
+            message = {
+                "no-saved": "UNKNOWN", "no-result": "UNKNOWN", "old-export": "UNKNOWN",
+                "wrong-export-net": "重开覆铜网", "wrong-export-owner": "重开覆铜网",
+                "wrong-export-layer": "重开覆铜网", "wrong-saved-layer": "保存的覆铜边界网",
+                "different-fill": "实铺几何不同", "arc": "UNKNOWN",
+                "offset-boundary": "独立板框", "isolated": "正面积接触",
+                "foreign-pad": "异网底面焊盘", "extra-poured": "额外覆铜",
+            }[mode]
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, message):
+                self.run_join(escape=None)
+            self.assertFalse(self.final.exists())
+            self.assertEqual(json.loads(self.exported["observations"])["value"]["groundFills"], 1)
+
     def test_real_search_obeys_corridors_and_through_via_is_necessary(self):
         self.set_case()
         self.run_join(escape=None)
@@ -354,12 +454,12 @@ class BuildJoinTests(unittest.TestCase):
             self.assertEqual(report["geometry"]["status"], "PASS")
             self.assertNotEqual([t for t in pcb["tracks"] if t["net"] == "A"], [t for t in baseline if t["net"] == "A"])
             self.assertEqual(len(pcb["vias"]), 2)
-            self.assertEqual({v["net"] for v in pcb["vias"]}, {"B", "M"})
+            self.assertEqual({v["net"] for v in pcb["vias"]}, {"B", "GND"})
             self.assertTrue(all(v["at"] != [200, 160] for v in pcb["vias"]))
             with self.assertRaisesRegex(ValueError, "断路"):
                 clearance.verify(BOARD, self.geodata, pcb["tracks"], [], RULES, two_sided_smd=True)
         self.set_case()
-        with self.assertRaisesRegex(ValueError, "(B|M).*搜索失败"):
+        with self.assertRaisesRegex(ValueError, "(B|GND).*搜索失败"):
             self.run_join(via_cost=None)
         self.assertFalse(self.final.exists())
 
@@ -370,7 +470,7 @@ class BuildJoinTests(unittest.TestCase):
             # Only a requested through hole must keep clearance on both faces.
             top = next(part for part in self.geodata["footprints"] if part["native_id"] == "uid-01")
             top["pads"][0]["boardAt"] = [200, 160]
-            self.saved_pads[0]["e6"] = ("01", "M", 120, -160, 30, 30)
+            self.saved_pads[0]["e6"] = ("01", "GND", 120, -160, 30, 30)
             self.design["parts"][0]["footprint"]["pads"][0] = ["01", 120, -160, 30, 30]
             plan = replace(ESCAPE, endpoints=(replace(ESCAPE.endpoints[0], reserve_via=reserve),
                                               *ESCAPE.endpoints[1:]))
@@ -492,7 +592,7 @@ class BuildJoinTests(unittest.TestCase):
                 if mode == "renamed-pin":
                     return default(owner, "001", local, net)
                 if mode == "net":
-                    return default(owner, pin, local, "M")
+                    return default(owner, pin, local, "GND")
                 if mode == "owner":
                     return default("local:uid-d", pin, local, net)
                 if mode == "deleted":

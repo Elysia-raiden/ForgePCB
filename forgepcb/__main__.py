@@ -31,10 +31,16 @@ def export(args):
         source = snapshot(root, copy)
         project.validate(copy, source)
         options = {"drc": getattr(args, "drc", False), "ground": getattr(args, "ground", False)}
+        if getattr(args, "ground_geometry", False):
+            if not options["drc"] or not options["ground"]:
+                raise ValueError("覆铜几何需同一份地铜和 DRC 导出")
+            options["ground_geometry"] = True
         flags = ["--args", json.dumps(options)] if options["drc"] else []
         payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js), "--timeout", "150000", *flags])
         if source != snapshot(root):
             raise ValueError("导出期间原工程已变化，拒绝混用快照")
+        if options.get("ground_geometry") and source != snapshot(copy):
+            raise ValueError("独立覆铜导出的重开副本已变化，拒绝混用快照")
     raw = json.loads(payload, object_pairs_hook=nets.unique_object)
     raw["forgepcb"] = nets.seal(raw, project.digest(source), doctor["value"]["version"])
     payload = project.canonical(raw)

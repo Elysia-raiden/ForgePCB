@@ -1,7 +1,7 @@
 """双面构建入口的独立身份、面别和逐脚几何联结。"""
 from decimal import Decimal, Inexact, localcontext
 
-from . import board, grid, native_poses, project
+from . import board, grid, native_poses, native_pour, project
 
 
 # 原生层编号和角色必须共证；不能根据文字、netName 为空或显示用途猜测非导体。
@@ -184,7 +184,7 @@ def _check_footprint_records(records, ident):
         raise ValueError(f"{ident} 保存的封装含未核验图元：{kind}")
 
 
-def _check_pcb_records(records):
+def _check_pcb_records(records, *, checked_pour=False):
     """仅让已配对的 LINE/VIA 和板框进入既有 verify_board，其他铜或指令显式阻断。"""
     layers = _layer_evidence(records["LAYER"])
     for kind, rows in records.items():
@@ -207,6 +207,8 @@ def _check_pcb_records(records):
                         and (_silk_layer(body, layers) or (
                             layer is None and not body.keys() & {"x", "y", "startX", "startY", "path", "text"}))):
                     continue
+            elif checked_pour and kind in ("POUR", "POURED"):
+                continue  # 仅限当前版本已验证过的唯一一对；其他图元不继承权限。
             elif kind in _PCB_KINDS:
                 continue
             elif kind == "LINE" and type(layer) is int and layer in _COPPER:
@@ -266,14 +268,15 @@ def _placed(body, local):
     return _number(body["x"]) + dx, _number(body["y"]) + dy, w, h
 
 
-def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan):
+def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
+                 observations=None, rules=None):
     """封存版本的 PCB PAD_NET → COMPONENT UID → 嵌入 FOOTPRINT PAD 实读联结。
 
     原生字段约定见 https://prodocs.lceda.cn/en/api/guide/cli.html 和
     https://prodocs.lceda.cn/en/format/primitives/pcb/pad/ 。
-    只支持原生位姿读回的 PCB 开头文档，且明确保存与实例同面的零原点封装；
-    底面采用已声明的 native_top 同面局部几何，不假设编辑器如何从顶面翻转。
-    铜包络只包括已核实的矩形焊盘、走线和贯通过孔；不接受保存的区域、覆铜和未知指令。
+    保存与实例同面的零原点封装；底面局部几何已声明为 native_top。
+    仅在给定同版重开观测和规则时独立核对地铜；其他区域和未知指令仍阻断。
+    有观测时返回 (逐脚计数, 地铜证据)，无观测时保持原逐脚计数接口。
     """
     files = project.snapshot(root)
     if project.digest(files) != fingerprint:
@@ -327,7 +330,7 @@ def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan):
                 seen.add(uid)
             if seen != refs.keys():
                 raise ValueError("保存的焊盘组件身份未齐套")
-            actual = set()
+            actual = {}
             for key, row in records["PAD_NET"].items():
                 tag, owner, pin, local = board.decode(key)
                 if (tag != "PAD_NET" or any(type(v) is not str for v in (owner, pin, local))
@@ -342,12 +345,19 @@ def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan):
                 geometry = (row["padNet"], layer, *_placed(body, pads[pin][1]))
                 if routed.get(pad_key) != geometry:
                     raise ValueError(f"{uid}.{pin} 路由几何与保存的焊盘位置、尺寸或层不符")
-                actual.add(pad_key)
-            if actual != routed.keys():
+                actual[pad_key] = geometry
+            if actual.keys() != routed.keys():
                 raise ValueError("原生 PAD_NET 未精确覆盖全部物理端点")
-        _check_pcb_records(records)
+        ground = None
+        if observations is not None:
+            if rules is None:
+                raise ValueError("覆铜证据缺少同版构建规则")
+            # 先证实两条记录的唯一绑定，再允许其通过独立铜图元守卫。
+            ground = native_pour.verify(records, fingerprint=fingerprint, observations=observations,
+                                        saved_pads=actual, outline=design["board"], rules=rules)
+        _check_pcb_records(records, checked_pour=ground is not None)
     except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
         raise ValueError(f"缺少可核验的原生 PAD_NET 或封装焊盘证据：{exc}") from exc
     if project.snapshot(root) != files:
         raise ValueError("读取保存焊盘期间工程发生变化")
-    return len(actual)
+    return len(actual) if ground is None else (len(actual), ground)

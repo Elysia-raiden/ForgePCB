@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from . import board, build_binding, build_routing, clearance, emit, grid, mechanical, nets, project, routing
+from . import board, build_binding, build_routing, clearance, emit, grid, mechanical, native_pour, nets, project, routing
 from .probe import read, run
 
 
@@ -75,8 +75,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
         raise ValueError("生成器审查、连接或静态规则检查失败")
     files = emit.materialize(stage, dest, circuit, plan=emit_plan)
     script = Path(__file__).with_name("ground-pour.js")
+    pour_args = dict(design["board"], groundMarginMil=native_pour.MARGIN_MIL)
     result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(dest),
-                             "--file", str(script), "--args", json.dumps(design["board"]),
+                             "--file", str(script), "--args", json.dumps(pour_args),
                              "--timeout", "150000"]))
     if result["ok"] is not True or not result["value"]["fills"]:
         raise ValueError("底面覆铜未成功")
@@ -139,7 +140,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         if intent is not None:
             source = project.digest(project.snapshot(tmp/"project"))
         native = export(Namespace(project=tmp/"project", out=path, scripts=args.scripts,
-                                  node=args.node, limit=3, drc=True, ground=True))
+                                  node=args.node, limit=3, drc=True, ground=True,
+                                  ground_geometry=two_sided_smd))
         report["native"] = native["native"]
         report["ground_fills"] = native["ground_fills"]
         if native["status"] != "PASS":
@@ -168,10 +170,13 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         report["poses"] = build_binding.verify_poses(
             target, fingerprint=source, observations=raw, pcb=pcb,
             expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=pose_reader)
-        report["saved_pads"] = build_routing.verify_saved(
-            target, source, design, report.pop("_routed_pads"), (sch, pcb), footprint_plan)
+        report["saved_pads"], report["ground_geometry"] = build_routing.verify_saved(
+            target, source, design, report.pop("_routed_pads"), (sch, pcb), footprint_plan,
+            observations=raw, rules=rules)
         delivered, = (p for p in project.native_files(target) if p.suffix.lower() == ".epcb2")
         verify_board(delivered, design, widths)
+    else:
+        report["ground_geometry"] = dict(status="UNKNOWN", reason="legacy_top_count_only")
     if intent is not None:
         build_binding.verify_delivery(target, indexed, footprint_plan)
         report["footprint_binding"] = dict(footprint_plan.provenance, parts=len(expected),

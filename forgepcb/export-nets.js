@@ -38,13 +38,33 @@ const layout = await review(eda.pcb_Drc);
 if (await doc.getCalculatingRatlineStatus() !== "active") throw Error("飞线计算未启用");
 const ratlines = await doc.getRatlines({limit:100});
 if (__args.ground) {
-  const pours = await eda.pcb_PrimitivePour.getAll("GND", 2);
+  const pours = __args.ground_geometry ? await eda.pcb_PrimitivePour.getAll()
+    : await eda.pcb_PrimitivePour.getAll("GND", 2);
   const filled = pours.length === 1 && await pours[0].getCopperRegion();
-  if (!filled || !filled.getState_PourFills().length) throw Error("重新打开后未读到底面地铜");
+  const fills = filled && filled.getState_PourFills();
+  if (!fills || !fills.length) throw Error("重新打开后未读到底面地铜");
+  let groundGeometry;
+  if (__args.ground_geometry) {
+    // 只用重新打开的客户端对象；不从保存文件、请求或计数拼出观测。
+    const border = pours[0];
+    const src = polygon => {
+      const path = polygon?.getSource?.();
+      if (!Array.isArray(path) || !path.length) throw Error("未读到独立原生覆铜路径");
+      return path;
+    };
+    groundGeometry = {
+      schema:1, pour_id:border.getState_PrimitiveId(), parent_id:filled.getState_PourPrimitiveId(),
+      net:border.getState_Net(), layer:border.getState_Layer(),
+      boundary:src(border.getState_ComplexPolygon()),
+      fills:fills.map(row => ({id:row.id, fill:row.fill,
+                               strokeWidth:row.lineWidth, path:src(row.path)}))
+    };
+  }
   const poses = (await eda.pcb_PrimitiveComponent.getAll()).map(p => ({
     ref:p.getState_Designator(), layer:p.getState_Layer(), locked:p.getState_PrimitiveLock(),
     x:p.getState_X(), y:p.getState_Y(), angle:p.getState_Rotation()
   }));
-  return {sch, pcb, poses, drc:{schematic, layout, ratlines}, groundFills:filled.getState_PourFills().length};
+  return {sch, pcb, poses, drc:{schematic, layout, ratlines}, groundFills:fills.length,
+          ...(groundGeometry ? {groundGeometry} : {})};
 }
 return {sch, pcb, drc:{schematic, layout, ratlines}};
