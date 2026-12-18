@@ -1,5 +1,6 @@
 """最小原生记录片段，非可制造或可打开的整板案例。"""
 from dataclasses import replace
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ PROJECT = "测试::工程"
 UID = "gge-稳定-3"
 WIRE = "ab971cd110e21eee"
 PCB_ID = "789810ffbbcc2a1c"
+SCH_ID = "ac01ad99cc891f01"
 # 可信来源的测试替身，独立手录；不从 files()/PAD_NET 计算。
 PIN_RECORD = {"native_id": UID, "package": "PKG-8", "pins": ["01", "1"]}
 _DEFAULT = object()
@@ -57,7 +59,7 @@ def page(uid, title, ref, net, canvas):
         result += row("WIRE", WIRE, dict(zIndex=10), 6) + attr(WIRE, "NET", net, 7)
     if ref is None:
         return result
-    key = "ac01ad99cc891f01"
+    key = SCH_ID
     return (result + row("COMPONENT", key, dict(x=10, y=-20, rotation=90), 2)
             + attr(key, "Unique ID", UID, 3) + attr(key, "Designator", ref, 4)
             + attr(key, "Footprint", "PKG-8", 5))
@@ -462,6 +464,230 @@ class JLCAdapterTests(unittest.TestCase):
         result = observe(changed, LOGICAL)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertTrue(any(g.reason == "unproven_component_generation" for g in result.gaps))
+
+    @staticmethod
+    def _lifetime_rows(*, current_key=SCH_ID):
+        """合成当前代次：退役三条旧属性；新属性票据有早有晚，键空间互不排序。"""
+        tomb = ("COMPONENT", SCH_ID, None, 90)
+        current = ("COMPONENT", current_key, {"x": 10, "y": -20, "rotation": 90}, 91)
+        retired = [("ATTR", f"{SCH_ID}e{ticket}", None, 190 + ticket) for ticket in (3, 4, 5)]
+        attrs = [
+            ("ATTR", "current-uid", {"parentId": current_key, "key": "Unique ID", "value": "new-owner"}, 7),
+            ("ATTR", "current-ref", {"parentId": current_key, "key": "Designator", "value": "J8"}, 999),
+            ("ATTR", "current-pkg", {"parentId": current_key, "key": "Footprint", "value": "NEW-PKG"}, 8),
+        ]
+        return tomb, current, retired, attrs
+
+    @staticmethod
+    def _life_case(*, current_key=SCH_ID, reverse=False):
+        entry, board_source, page_source = files(ref="J8")
+        board_source = replace(board_source, raw=board_source.raw.replace(UID.encode(), b"new-owner")
+                               .replace(b"PKG-8", b"NEW-PKG"))
+        tomb, current, retired, attrs = JLCAdapterTests._lifetime_rows(current_key=current_key)
+        timeline = [tomb, current, *retired, *attrs]
+        if reverse:
+            timeline.reverse()
+        page_source = replace(page_source, raw=page_source.raw + "".join(row(*r) for r in timeline).encode())
+        return entry, board_source, page_source
+
+    @staticmethod
+    def _attested_generation(*, page_id="p", revision="r1", duplicate=False):
+        # 独立手录的合成审查材料：不扫描输入文件、不读取观察结果、不调用适配器摘要函数。
+        # 明确指出低于父票据的当前 ATTR，并独立逐字面脚绑定 PAD_NET 与 WIRE。
+        def witness(kind, key, body, ticket):
+            normalized = json.dumps(key, separators=(",", ":")) if type(key) is list else key
+            payload = ("" if body is None else encode(body)) + "|"
+            return [kind, normalized, ticket, "a", sha256(payload.encode()).hexdigest()]
+
+        own = [
+            "forgepcb-jlc-schematic-generation/1", PROJECT, revision, "p",
+            witness("COMPONENT", SCH_ID, None, 90),
+            witness("COMPONENT", SCH_ID, {"x": 10, "y": -20, "rotation": 90}, 91),
+            [
+                witness("ATTR", "current-uid", {"parentId": SCH_ID, "key": "Unique ID", "value": "new-owner"}, 7),
+                witness("ATTR", "current-ref", {"parentId": SCH_ID, "key": "Designator", "value": "J8"}, 999),
+                witness("ATTR", "current-pkg", {"parentId": SCH_ID, "key": "Footprint", "value": "NEW-PKG"}, 8),
+            ],
+            "board-id",
+            witness("COMPONENT", PCB_ID, dict(x=12.5, y=-10, angle=15.625, layerId=2,
+                                             attrs={"Unique ID": "new-owner", "Channel ID": "$1I9"}), 9),
+            [
+                witness("ATTR", PCB_ID+"e11", {"parentId": PCB_ID, "key": "Designator", "value": "J8"}, 11),
+                witness("ATTR", PCB_ID+"e10", {"parentId": PCB_ID, "key": "Footprint", "value": "NEW-PKG"}, 10),
+            ],
+            [
+                ["01", json.dumps(["p", WIRE], separators=(",", ":")),
+                 witness("PAD_NET", ["PAD_NET", PCB_ID, "01", "e7"], {"padNet": "$3"}, 13)],
+                ["1", json.dumps(["p", WIRE], separators=(",", ":")),
+                 witness("PAD_NET", ["PAD_NET", PCB_ID, "1", "e8"], {"padNet": "$3"}, 14)],
+            ]]
+        h = sha256(json.dumps(own, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        proof = {"page_id": page_id, "component_id": SCH_ID, "ownership_sha256": h}
+        return artifact(encode(dict(format="forgepcb-jlc-pin-inventory-v2", project_id=PROJECT,
+                                    revision=revision, schematic_generations=[proof] * (2 if duplicate else 1),
+                                    components=[{"native_id": "new-owner", "package": "NEW-PKG",
+                                                 "pins": ["01", "1"]}])).encode(),
+                        location="独立可信 当代归属.json")
+
+    def test_sch_recreation_with_retained_old_designator_uid_package_never_inherits_pcb_endpoints(self):
+        entry, board_source, page_source = files()
+        original_geometry = observe((entry, board_source, page_source))
+        tomb = row("COMPONENT", SCH_ID, None, 80)
+        live = row("COMPONENT", SCH_ID, {"x": 10, "y": -20, "rotation": 90,
+                                         "attrs": {"Unique ID": UID}}, 90)
+        for extras in (tomb+live, live+tomb, tomb+live+attr(SCH_ID, "Unique ID", UID, 900)):
+            with self.subTest(extras=extras):
+                changed_page = replace(page_source, raw=page_source.raw+extras.encode())
+                items = entry, board_source, changed_page
+                result = observe(items, LOGICAL)
+                self.assertEqual(result.status, "UNKNOWN")
+                self.assertIsNone(result.logical)
+                self.assertTrue(any(g.reason == "unproven_component_generation" and
+                                    g.locator.startswith(changed_page.location + ":") for g in result.gaps))
+                self.assertEqual(result.related[1].raw, changed_page.raw)
+                geometry = observe(items)
+                self.assertEqual((geometry.status, geometry.gaps), ("READ", ()))
+                self.assertEqual(geometry.placements, original_geometry.placements)
+        ordinary = (entry, board_source, replace(page_source, raw=page_source.raw+live.encode()))
+        self.assertEqual(observe(ordinary, LOGICAL).status, "READ")
+        # v1 的不断代、完全一致重放，以及有现行外置视图的普通更新仍兼容。
+        repeated = attr(SCH_ID, "Designator", "β-417", 4)
+        old_embedded = row("COMPONENT", SCH_ID, {"x": 10, "y": -20, "rotation": 90,
+                        "attrs": {"Unique ID": UID, "Designator": "display-older"}}, 90)
+        updated = (entry, board_source, replace(page_source, raw=page_source.raw +
+                                                (repeated+old_embedded).encode()))
+        self.assertEqual(observe(updated, LOGICAL).status, "READ")
+        # 跨 client 等票不能排序成一次确定重建；不使独立 PCB 几何失效。
+        equal = row("COMPONENT", SCH_ID, None, 90)
+        conflict = (entry, board_source, replace(page_source, raw=page_source.raw+
+                    (live+doc("SCH_PAGE", "p", "different")+equal).encode()))
+        self.assertIn("conflicting_ticket", {gap.reason for gap in observe(conflict, LOGICAL).gaps})
+        self.assertEqual(observe(conflict).status, "READ")
+
+    def test_sch_new_key_and_other_document_same_key_do_not_inherit_a_tombstone(self):
+        v1 = expected_pins(components=[{"native_id": "new-owner", "package": "NEW-PKG", "pins": ["1", "01"]}])
+        result = observe(self._life_case(current_key="different-raw"), LOGICAL, pins=v1)
+        self.assertEqual(result.status, "READ")
+        part, = result.logical.components
+        self.assertEqual((part.native_id, part.ref, part.package), ("new-owner", "J8", "NEW-PKG"))
+
+        entry, board_source, first, second = files(move=True)
+        raw = first.raw + row("COMPONENT", SCH_ID, None, 90).encode()
+        first = replace(first, raw=raw)
+        items = entry, board_source, first, second
+        isolated = observe(items, LOGICAL)
+        self.assertEqual(isolated.status, "READ")
+        self.assertEqual(isolated.logical.components[0].page_id, "added")
+        first = replace(first, raw=raw + row("COMPONENT", SCH_ID, {"x": 10, "y": -20}, 91).encode())
+        blocked = observe((entry, board_source, first, second), LOGICAL)
+        self.assertEqual(blocked.status, "UNKNOWN")
+        gap, = [g for g in blocked.gaps if g.reason == "unproven_component_generation"]
+        self.assertTrue(gap.locator.startswith(first.location+":"))
+        self.assertEqual(observe((entry, board_source, first, second)).status, "READ")
+
+    def test_sch_independently_attested_current_ownership_allows_binding_not_ticket_order(self):
+        pins = self._attested_generation()
+        for reverse in (False, True):
+            items = self._life_case(reverse=reverse)
+            result = observe(items, LOGICAL, pins=pins)
+            self.assertEqual((result.status, result.gaps), ("READ", ()))
+            component, = result.logical.components
+            self.assertEqual((component.page_id, component.native_id, component.ref, component.package),
+                             ("p", "new-owner", "J8", "NEW-PKG"))
+            self.assertEqual(set(component.pins), {"01", "1"})
+            v1 = expected_pins(components=[{"native_id": "new-owner", "package": "NEW-PKG", "pins": ["01", "1"]}])
+            for old in (v1, None):
+                rejected = observe(items, LOGICAL, pins=old)
+                self.assertEqual(rejected.status, "UNKNOWN")
+                self.assertIsNone(rejected.logical)
+                self.assertIn("unproven_component_generation", {g.reason for g in rejected.gaps})
+            self.assertEqual(observe(items).status, "READ")
+
+    def test_sch_partial_rebuild_with_live_peer_reusing_raw_key_and_explicit_disk_paths(self):
+        entry, board_source, first = self._life_case()
+        header = json.loads(entry.raw)
+        header["profile"]["sheets"]["peer"] = {}
+        entry = replace(entry, raw=encode(header).encode())
+        second = artifact(page("peer", "另一张图", "J4", "$3", None).encode(), location="页 peer.esch2")
+        sibling_pcb = (row("COMPONENT", "peer-pcb", dict(x=100, y=0, angle=0, layerId=1,
+                       attrs={"Unique ID": UID}), 18)
+                       + attr("peer-pcb", "Footprint", "PKG-8", 19)
+                       + attr("peer-pcb", "Designator", "J4", 20)
+                       + row("PAD_NET", ["PAD_NET", "peer-pcb", "01", "p1"], dict(padNet="$3"), 21)
+                       + row("PAD_NET", ["PAD_NET", "peer-pcb", "1", "p2"], dict(padNet="$3"), 22))
+        board_source = replace(board_source, raw=board_source.raw+sibling_pcb.encode())
+        items = entry, board_source, first, second
+        trusted = self._attested_generation()
+        payload = json.loads(trusted.raw)
+        payload["components"].append(PIN_RECORD)
+        trusted = replace(trusted, raw=encode(payload).encode())
+        with TemporaryDirectory() as tmp:
+            paths = tuple(Path(tmp) / item.location for item in (*items, trusted))
+            for path, item in zip(paths, (*items, trusted), strict=True):
+                path.write_bytes(item.raw)
+            binding = bind(tuple(map(artifact, paths[:-1])), pins=artifact(paths[-1]))
+            bound = dict(binding=binding, project_id=PROJECT, revision="r1", pin_inventory_path=paths[-1])
+            accepted = read_paths(paths[0], paths[1:-1], LOGICAL, **bound)
+            self.assertEqual((accepted.status, accepted.gaps), ("READ", ()))
+            self.assertEqual({p.page_id: p.native_id for p in accepted.logical.components},
+                             {"p": "new-owner", "peer": UID})
+            self.assertEqual({p.page_id: tuple(sorted(p.pins)) for p in accepted.logical.components},
+                             {"p": ("01", "1"), "peer": ("01", "1")})
+            self.assertEqual(tuple(path.read_bytes() for path in paths), tuple(x.raw for x in (*items, trusted)))
+            paths[-1].unlink()
+            unknown = read_paths(paths[0], paths[1:-1], LOGICAL, **bound)
+            self.assertEqual(unknown.status, "UNKNOWN")
+            self.assertIsNone(unknown.logical)
+            geometry = read_paths(paths[0], paths[1:-1], GEOMETRY, **bound)
+            self.assertEqual(geometry.status, "READ")
+            self.assertEqual({p.source.native_id for p in geometry.placements}, {"new-owner", UID})
+
+    def test_sch_attestation_cannot_be_rewrapped_across_documents_or_generations(self):
+        pins = self._attested_generation()
+        entry, board_source, page_source = self._life_case()
+        for page, manifest, binding, reason in (
+            (page_source, self._attested_generation(page_id="alien"), None, "unused_schematic_generation_evidence"),
+            (page_source, self._attested_generation(duplicate=True), None, "invalid_schematic_generation_evidence"),
+            (page_source, self._attested_generation(revision="old"), None, "pin_inventory_binding_mismatch"),
+            (replace(page_source, raw=page_source.raw + row("COMPONENT", SCH_ID, None, 92).encode() +
+                     row("COMPONENT", SCH_ID, {"x": 10, "y": -20, "rotation": 90}, 93).encode()),
+             pins, None, "schematic_generation_binding_mismatch"),
+            (page_source, replace(pins, raw=pins.raw.replace(b"NEW-PKG", b"OLD-PKG")),
+             bind((entry, board_source, page_source), pins=pins), "untrusted_pin_inventory_bytes"),
+        ):
+            with self.subTest(reason=reason):
+                items = entry, board_source, page
+                rejected = observe(items, LOGICAL, pins=manifest, binding=binding)
+                self.assertEqual(rejected.status, "UNKNOWN")
+                self.assertIsNone(rejected.logical)
+                self.assertIn(reason, {g.reason for g in rejected.gaps})
+                self.assertEqual(observe(items).status, "READ")
+
+    def test_sch_current_attestation_binds_exact_attributes_and_same_count_pad_networks(self):
+        pins = self._attested_generation()
+        entry, board_source, page_source = self._life_case()
+        for change in ("uid", "designator", "package", "same_count_endpoints", "attribute_id"):
+            with self.subTest(change=change):
+                pb, sch = board_source.raw, page_source.raw
+                if change == "uid":
+                    pb, sch = pb.replace(b"new-owner", b"legacy-u"), sch.replace(b"new-owner", b"legacy-u")
+                elif change == "designator":
+                    pb, sch = pb.replace(b"J8", b"J3"), sch.replace(b"J8", b"J3")
+                elif change == "package":
+                    pb, sch = pb.replace(b"NEW-PKG", b"OLD-PKG"), sch.replace(b"NEW-PKG", b"OLD-PKG")
+                elif change == "attribute_id":
+                    sch = sch.replace(b"current-pkg", b"copied-attr")
+                else:
+                    pb = (pb + row("NET", ["NET", "other"], dict(retLine=True), 30).encode()
+                          + row("PAD_NET", ["PAD_NET", PCB_ID, "01", "e7"], dict(padNet="other"), 99).encode())
+                    sch += (row("WIRE", "other-wire", dict(zIndex=20), 31)
+                            + attr("other-wire", "NET", "other", 32)).encode()
+                items = (entry, replace(board_source, raw=pb), replace(page_source, raw=sch))
+                rejected = observe(items, LOGICAL, pins=pins)
+                self.assertEqual(rejected.status, "UNKNOWN")
+                self.assertIsNone(rejected.logical)
+                self.assertIn("schematic_generation_binding_mismatch", {g.reason for g in rejected.gaps})
+                self.assertEqual(observe(items).status, "READ")
 
     def test_dangling_attrs_unresolved_nets_and_missing_identity_are_not_guessed(self):
         items = files()
