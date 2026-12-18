@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import shutil
 
+from . import _device_preserve
 from .mechanical import finite
 from .nets import unique_object
 from .project import native_files
@@ -91,8 +92,9 @@ def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def sections(path, domain, *, saved=False):
+def sections(path, domain, *, saved=False, _exact_devices=False):
     docs = []
+    device = False
     content = path.read_text(encoding="utf-8-sig")
     if saved and not content.endswith(("|","\n")):
         # 客户端另存时允许 EOF 直接跟在完整 JSON 对象后，不能截掉右括号。
@@ -104,9 +106,17 @@ def sections(path, domain, *, saved=False):
             raise ValueError("生成器记录缺少终止符")
         raw, value = line[:-1].split("||", 1)
         header = json.loads(raw, object_pairs_hook=unique_object)
-        data = json.loads(value, object_pairs_hook=unique_object) if value else None
         if header["type"] == "DOCHEAD":
+            data = json.loads(value, object_pairs_hook=unique_object)
+            device = _exact_devices and data["docType"] == "DEVICE"
             docs.append([])
+            if device:
+                header, data = _device_preserve.decode(raw), _device_preserve.decode(value)
+        elif device:
+            header = _device_preserve.decode(raw)
+            data = _device_preserve.decode(value) if value else None
+        else:
+            data = json.loads(value, object_pairs_hook=unique_object) if value else None
         if not docs:
             raise ValueError("生成器缺少文档头")
         docs[-1].append((header, data))
@@ -135,7 +145,11 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
         raise ValueError("生成器重复器件实例或设备记录")
     ticket = max(h["ticket"] for h, _ in doc)
     used = set()
-    for parent, attrs in properties(doc).items():
+    props = properties(doc)
+    original_uuids = [d[0][1].get("uuid") for d in docs]
+    original_refs = [(parent, attrs.get("Device", {}).get("value")) for parent, attrs in props.items()]
+    devices, renamed = [], set()
+    for parent, attrs in props.items():
         # 图框和网络标志不作为器件。带位号的记录必须完整落入当前清单。
         if "Designator" not in attrs:
             continue
@@ -150,22 +164,30 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
         device = symbols.pop(attrs.get("Device", {}).get("value"), None)
         if device is None:
             raise ValueError(f"生成器设备引用缺失或重复：{ref}")
-        meta = next(b for h, b in device if h["type"] == "META")
-        if meta["attributes"]["Footprint"] != attrs["Footprint"]["value"]:
+        meta = _device_preserve.metadata(device, domain, ref)
+        original = device[0][1]["uuid"]
+        uuid = original if domain == "SCH_PAGE" else shared[ref][0][1]["uuid"]
+        if original_uuids.count(original) != 1:
+            raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}，位号 {ref}）：原生文档 UUID 冲突")
+        if meta["attributes"].get("Footprint") != attrs["Footprint"]["value"]:
             raise ValueError(f"封装引用不一致：{ref}")
         if domain == "SCH_PAGE":
-            meta["attributes"].update(Value=value, Name=value)
-            meta["title"] = value
             attrs["Name"]["value"] = value
             shared[ref] = device
         else:
-            common = shared[ref]
+            _device_preserve.verify(shared[ref], device, meta, ref)
+            if original != uuid:
+                if any(obj != parent and identifier == original for obj, identifier in original_refs):
+                    raise ValueError(f"DEVICE 保全 UNKNOWN（PCB，位号 {ref}）：旧 UUID 另有引用")
+                renamed.add(original)
             instances[parent]["locked"] = ref in plan.locked_mm
-            source = next(b for h, b in common if h["type"] == "META")
-            for field in ("Symbol", "Footprint"):
-                if source["attributes"][field] != meta["attributes"][field]:
-                    raise ValueError(f"两侧 {field} 不一致：{ref}")
-            device[:] = deepcopy(common)
+            # Only rebind the known UUID fields; retain PCB-owned row envelope,
+            # save metadata and equivalent content rather than swapping documents.
+            device[0][1]["uuid"] = uuid
+            if device[0][0].get("id") == original:
+                device[0][0]["id"] = uuid
+            devices.append((ref, device))
+        _device_preserve.sync(meta, value)
         # 原理图用独立 ATTR，PCB 用实例属性；若两种形式并存则同步更新。
         native = instances[parent]["attrs"]
         for key, ident in (("Channel ID", binding.channel), ("Unique ID", binding.uid)):
@@ -189,6 +211,14 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
             doc.append((dict(type="ATTR", id=key, ticket=ticket), body))
     if used != bindings.keys():
         raise ValueError(f"生成器缺件：{sorted(bindings.keys()-used)}")
+    if devices:
+        # Judge uniqueness in the final namespace, not during a valid
+        # permutation of generator-local UUIDs between the two sides.
+        final_uuids = [d[0][1].get("uuid") for d in docs]
+        for ref, device in devices:
+            if final_uuids.count(device[0][1]["uuid"]) != 1:
+                raise ValueError(f"DEVICE 保全 UNKNOWN（PCB，位号 {ref}）：原生文档 UUID 冲突")
+            _device_preserve.verify_ownership(device, renamed, ref)
     for h, b in doc:
         if not b:
             continue
@@ -268,7 +298,7 @@ def _documents(stage, pages, indexed):
         raise ValueError("需要一份 PCB，且原理图页数须与清单一致")
     sources = {}
     for path in sheets:
-        docs = sections(path, "SCH_PAGE")
+        docs = sections(path, "SCH_PAGE", _exact_devices=True)
         doc = next(d for d in docs if d[0][1]["docType"] == "SCH_PAGE")
         refs = [a["Designator"].get("value") for a in properties(doc).values() if "Designator" in a]
         if not all(isinstance(ref, str) and ref.strip() for ref in refs):
@@ -286,7 +316,7 @@ def _documents(stage, pages, indexed):
         _, docs = sources.pop(name)
         yield Path(name), "SCH_PAGE", docs, bindings, page.sheet
     pcb, = boards
-    yield pcb.relative_to(stage), "PCB", sections(pcb, "PCB"), indexed, None
+    yield pcb.relative_to(stage), "PCB", sections(pcb, "PCB", _exact_devices=True), indexed, None
 
 
 def _sch_page(docs):
@@ -364,6 +394,22 @@ def verify_pages(root, landings):
             raise ValueError(f"原理图交付页 {landing.sheet}（{landing.path}）：{exc}") from exc
 
 
+_DEVICE_ESCAPES = str.maketrans({"|": r"\u007c", "\u0085": r"\u0085",
+                                 "\u2028": r"\u2028", "\u2029": r"\u2029"})
+
+
+def _encode_document(doc):
+    def serialize(value):
+        if doc[0][1]["docType"] != "DEVICE":
+            return encode(value)
+        # These characters are valid data, not record framing delimiters.
+        escaped = _device_preserve.encode(value, encode)
+        return escaped.translate(_DEVICE_ESCAPES)
+
+    return "".join(serialize(h) + "||" + (serialize(b) if b is not None else "") + "|\n"
+                   for h, b in doc)
+
+
 def materialize(stage: Path, dest: Path, circuit, *, plan=None):
     """Retain the original paths-only return interface."""
     files, _ = materialize_with_pages(stage, dest, circuit, plan=plan)
@@ -397,10 +443,11 @@ def materialize_with_pages(stage: Path, dest: Path, circuit, *, plan=None):
                 _verify_page(_sch_page(docs), landing, declared)
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise ValueError(f"标注后原理图页 {sheet} 不符：{exc}") from exc
-        outputs[relative] = "".join(
-            encode(h) + "||" + (encode(b) if b is not None else "") + "|\n"
-            for d in docs for h, b in d)
+        try:
+            outputs[relative] = "".join(_encode_document(d) for d in docs).encode("utf-8")
+        except UnicodeError:
+            raise ValueError("生成器文档包含无法写入的 Unicode 字符") from None
     shutil.copytree(stage, dest)
-    for relative, text in outputs.items():
-        (dest / relative).write_bytes(text.encode("utf-8"))
+    for relative, content in outputs.items():
+        (dest / relative).write_bytes(content)
     return [dest / p for p in outputs], landings
