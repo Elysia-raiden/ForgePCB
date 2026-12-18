@@ -90,7 +90,7 @@ _VALIDATED = _BEFORE_READ + ["read"]
 @skipUnless(_NODE, "需要 Node.js 才能运行隔离的合成覆铜 API")
 class GroundPourScriptTests(TestCase):
     def observe(self, **scenario):
-        args = {"width": 150, "height": 120}
+        args = {"width": 150, "height": 120, "groundMarginMil": 18}
         result = subprocess.run(
             [_NODE, "-e", _HARNESS, str(_SCRIPT), json.dumps(dict(scenario, args=args))],
             text=True, encoding="utf-8", capture_output=True, check=True, timeout=10,
@@ -140,7 +140,7 @@ class GroundPourScriptTests(TestCase):
                     "value": {"fills": count},
                     "calls": [
                         ["getAll", []],
-                        ["polygon", [["R", 22, 98, 106, 76, 0, 0]]],
+                        ["polygon", [["R", 18, 102, 114, 84, 0, 0]]],
                         ["create", ["GND", 2, "synthetic-polygon", "solid", False, "GND", 1, 10, False]],
                         ["rebuild", []], ["read", []], ["save", []],
                     ],

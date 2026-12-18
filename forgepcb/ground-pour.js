@@ -17,7 +17,10 @@ const api = eda.pcb_PrimitivePour;
 const pours = await api.getAll();
 if (!Array.isArray(pours)) throw Error("未读到已有覆铜记录数组");
 if (pours.length !== 0) throw Error("不能覆盖已有覆铜");
-const margin = 22;
+const margin = __args.groundMarginMil;
+if (!Number.isFinite(margin) || margin <= 0 || 2 * margin >= Math.min(width,height)) {
+  throw Error("覆铜边界间距无效");
+}
 const poly = eda.pcb_MathPolygon.createPolygon(
   ["R", margin, height-margin, width-2*margin, height-2*margin, 0, 0]);
 const border = await api.create("GND", 2, poly, "solid", false, "GND", 1, 10, false);

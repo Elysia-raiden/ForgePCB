@@ -3,12 +3,13 @@
 assembly_intent 是未绑定的 {variant, coordinates, items}，各字段沿用
 assembly_plan 的约定。设计独立给出 parts[].object_id 和 pcb.place；
 即使同值、同封装，两件的身份也不能随 emit 清单互换。当前生成器只支持
-顶面轴对齐器件。旧合同不作为意向输入，也不替换旧合同的版本。
+顶面轴对齐器件，显式双面入口仍仅支持轴对齐矩形贴片。旧合同不作为意向输入，也不替换旧合同的版本。
 """
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 import json
 
-from . import assembly_plan, emit, export_coverage, mechanical, nets, project
+from . import assembly_plan, build_routing, emit, export_coverage, mechanical, native_poses, nets, project
 from .source_checks import Source
 
 
@@ -100,14 +101,16 @@ def footprints(design, variant, mapping, reviewed):
     return result
 
 
-def prepare(design, circuit, indexed, intent, mapping, reviewed):
+def prepare(design, circuit, indexed, intent, mapping, reviewed, *, two_sided_smd=False, locks=None):
     """仅在私有副本上剥离生成器不使用的身份；保留独立的设计约束快照。"""
     if "assembly" in design:
         raise ValueError("生成输入不能携带已绑定的装配声明")
     if intent is None:
         if mapping is not None or reviewed is not None:
             raise ValueError("封装映射只能用于显式装配意向")
-        return None, None
+        if two_sided_smd:
+            raise ValueError("双面构建需显式装配意向")
+        return None, None, None
     if (not isinstance(intent, dict) or set(intent) != {"variant", "coordinates", "items"}
             or {"revision", "fingerprint"} & design.keys()
             or design.get("variant", intent["variant"]) != intent["variant"]):
@@ -138,17 +141,20 @@ def prepare(design, circuit, indexed, intent, mapping, reviewed):
         if (not isinstance(pose, (list, tuple)) or len(pose) != 3
                 or not mechanical.finite(pose) or pose[2] % 90):
             raise ValueError(f"{ref} 需要独立的轴对齐设计位姿")
+    layers = ("T", "B") if two_sided_smd else ("T",)
     if not isinstance(intent["items"], list) or any(
-            not isinstance(item, dict) or item.get("layer") != "T" for item in intent["items"]):
-        raise ValueError("当前生成器只支持明确声明的顶面 T 装配")
+            not isinstance(item, dict) or item.get("layer") not in layers for item in intent["items"]):
+        raise ValueError("缺少明确的支持面别，默认仅允许顶面 T 装配")
+    sides = build_routing.declare(design, intent, indexed, locks) if two_sided_smd else None
     footprint_plan = footprints(design, intent["variant"], mapping, reviewed)
     for part in parts:
         del part["object_id"]
-    return _constraints(design), footprint_plan
+    return _constraints(design), footprint_plan, sides
 
 
 def _constraints(design):
-    return project.canonical([design.get("name"), design.get("board"), design["parts"], design["pcb"]["place"]])
+    return project.canonical([design.get("name"), design.get("board"), design["parts"],
+                              design["pcb"]["place"], design["pcb"].get("sides")])
 
 
 def check_inputs(design, constraints):
@@ -247,7 +253,7 @@ def verify_receipt(value, evidence, native, sides, source):
     return check, review, raw_count
 
 
-def verify_export(value, evidence, indexed, sides, parts, footprint_plan, *, check):
+def verify_export(value, evidence, indexed, sides, parts, footprint_plan, *, check, two_sided_smd=False):
     """显式装配额外核验封装、属性和原生位姿，共同回执已由调用方验证。"""
     if footprint_plan.editor is not None and footprint_plan.editor != evidence["editor"]:
         raise ValueError("封装映射不适用于当前客户端版本")
@@ -268,8 +274,37 @@ def verify_export(value, evidence, indexed, sides, parts, footprint_plan, *, che
             binding = indexed[props["Designator"]]
             if props.get("Channel ID", binding.channel) != binding.channel:
                 raise ValueError(f"{name} {binding.ref} 原生通道与生成清单不符")
-    if any(type(row["layer"]) is not int or row["layer"] != 1 for row in value["poses"]):
+    if not two_sided_smd and any(type(row["layer"]) is not int or row["layer"] != 1 for row in value["poses"]):
         raise ValueError("当前生成器仅支持原生顶面位姿")
+
+
+def verify_poses(root, *, fingerprint, observations, pcb, expected, locks, sides, pose_reader):
+    """以独立保存证据读回，并对未改写的导出逐行独立核对设计，避免容差串接。"""
+    saved = native_poses.read_poses(root, fingerprint=fingerprint, observations=observations)
+    report = mechanical.readback(saved, expected, locks, sides=sides)
+    if pose_reader is not None and pose_reader is not native_poses.read_poses:
+        extra = pose_reader(root, fingerprint=fingerprint, observations=observations)
+        mechanical.readback(extra, expected, locks, sides=sides)
+        if {row["object_id"]: row for row in extra} != {row["object_id"]: row for row in saved}:
+            raise ValueError("补充位姿读回与原生保存事实不符")
+    native_ids = {part.ref: uid for uid, part in pcb.items()}
+    # 保存读回已经逐条校核原始行的字段、覆盖、原生 UID、角度、面和锁。
+    # 再独立核对原始导出与设计，保留原始十进制词法，避免中间舍入或容差串接。
+    original = json.loads(observations, parse_float=Decimal, object_pairs_hook=nets.unique_object)
+    export_rows = []
+    tol = Decimal(".001")
+    for row in original["value"]["poses"]:
+        uid = native_ids[row["ref"]]
+        for axis, coord in zip(("x", "y"), expected[row["ref"]][:2], strict=True):
+            center, observed = Decimal(str(coord)), Decimal(row[axis])
+            if not center - tol <= observed <= center + tol:
+                raise ValueError(f"{row['ref']} 原始导出位姿不符")
+        # 旧导出行没有 UID 时只取同版 PCB 网表的实读身份，绝不回填设计 UID。
+        exact = dict(row, x=float(row["x"]), y=float(row["y"]), angle=float(row["angle"]))
+        exact.setdefault("object_id", uid)
+        export_rows.append(exact)
+    mechanical.readback(export_rows, expected, locks, sides=sides)
+    return report
 
 
 def finalize(design, intent, expected, fingerprint):

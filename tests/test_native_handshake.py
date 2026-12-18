@@ -13,7 +13,7 @@ import test_export_snapshot as snapshot_cases
 
 _NODE = shutil.which("node")
 _SCRIPTS = Path(__file__).resolve().parents[1] / "forgepcb"
-_BOARD_ARG = {"width": 160, "height": 120}
+_BOARD_ARG = {"width": 160, "height": 120, "groundMarginMil": 22}
 _PAGE_IDS = ["legacy-Sch:1", "legacy-Sch:2"]
 _BOARD_ID = "legacy-Pcb:1"
 _BOARD_SCRIPTS = ("ground-pour.js", "fabrication.js")
