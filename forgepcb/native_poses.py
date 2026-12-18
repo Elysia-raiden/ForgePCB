@@ -66,6 +66,7 @@ class _Saved:
     board: dict[str, _SourceRow]
     symbol_display: tuple[_SourceRow, ...]
     footprint_nets: tuple[_SourceRow, ...]
+    component_deletions: frozenset[str]
 
     def project(self, *, poses):
         """板上事实独立投影。联合消费者仍得到所有板记录，以核对铜和 PAD_NET。"""
@@ -77,8 +78,31 @@ class _Saved:
                 if row.kind not in _PCB_NON_POSE:
                     raise ValueError(f"保存的 PCB 含未核验图元或指令：{row.kind}（第 {row.line} 行）")
                 continue
+            try:
+                _check_component_child(row.kind, row.key, row.body, self.component_deletions)
+            except ValueError as exc:
+                raise ValueError(f"PCB 第 {row.line} 行：{exc}") from exc
             result[row.kind][row.key] = row.body
         return result
+
+
+def _check_component_child(kind, key, body, deletions):
+    """外置子记录的父键只是行键；断代后，相同父键不证明归属。"""
+    if not deletions:
+        return
+    if kind == "ATTR":
+        parent = body.get("parentId")
+        if type(parent) is not str or not parent:
+            return  # 自由属性不是组件证据；字段本身仍由其消费者检查。
+    elif kind == "PAD_NET":
+        parts = board.decode(key)
+        if type(parts) is not list or len(parts) != 4 or parts[0] != kind or type(parts[1]) is not str:
+            raise ValueError("原生 PAD_NET 父对象标识无效")
+        parent = parts[1]
+    else:
+        return
+    if board.normalized(parent) in deletions:
+        raise ValueError(f"器件断代，{parent} 的外置 {kind} 没有当前代归属证据")
 
 
 def _text(value):
@@ -160,6 +184,7 @@ def _read_saved(raw, pcb_id):
     """读原字节、按文档重放，保存活跃符号显示证据的本域位置；不解释绘制细节。"""
     pcb, domain, uid, live = None, None, None, {}
     doc_ids, seen, display, footprint_nets = set(), set(), [], []
+    pcb_kinds, component_deletions = {}, set()
     lines = raw.decode("utf-8-sig").split("\n")
     for number, line in enumerate(lines, 1):
         line = line.removesuffix("\r")
@@ -204,6 +229,14 @@ def _read_saved(raw, pcb_id):
             seen.add(version)
             body = _object(payload.removesuffix("|")) if payload != "|" else None
             row = _SourceRow(uid, key, kind, ticket, number, body)
+            if domain == "PCB":
+                prior = pcb_kinds.setdefault(key, kind)
+                if kind != prior and "COMPONENT" in (kind, prior):
+                    raise ValueError("原生器件行键跨图元类型复用")
+                if kind == "COMPONENT" and body is None:
+                    # 每个原生行键只在自身票据下求活跃版本。即使后来复用同一
+                    # COMPONENT 键，也不能把另一行的票据或文件位置当作归属证据。
+                    component_deletions.add(key)
             if domain in _LIBRARY_DOCS:
                 if domain == "FOOTPRINT" and kind == "NET":
                     _local_net(row)
@@ -220,7 +253,7 @@ def _read_saved(raw, pcb_id):
     _check_library(domain, live, display, footprint_nets)
     if pcb is None:
         raise ValueError("未找到唯一支持的 PCB 文档")
-    return _Saved(pcb, tuple(display), tuple(footprint_nets))
+    return _Saved(pcb, tuple(display), tuple(footprint_nets), frozenset(component_deletions))
 
 
 def _records(raw, pcb_id):
@@ -357,6 +390,8 @@ def read_poses(root, *, fingerprint, observations) -> list[dict]:
     包含导出端 forgepcb 证据和 value.poses。核验原导出摘要和工程指纹，不签名、
     重封旧导出或以本次目录计算预期。调用方须信任导出生产者并保持其原始封套；
     摘要既不认证来源，也无法识别被重新封存且全部本卡观察事实不变的旧行。
+    同一原生组件行键出现删除时，未证明归属的外置 ATTR 不能继承；
+    当前 COMPONENT 内置字段仍可独立证明完整位姿身份。不断代的合法外置属性不变。
     legacy 行无 object_id 时，须完整交叉核对
     保存 COMPONENT/ATTR 与同版导出 PCB 网表的唯一 ref ↔ Unique ID；不猜 ID。
 

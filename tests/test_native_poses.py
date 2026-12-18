@@ -209,6 +209,104 @@ class NativePoseTests(unittest.TestCase):
             with self.subTest(board=bad), self.assertRaises(ValueError):
                 self.read()
 
+    def test_only_component_deletion_splits_identity_even_if_external_tickets_are_higher(self):
+        base = rows()
+        body = dict(x=125, y=-40.5, angle=270, layerId=2, locked=True, attrs={})
+        base[7] = record("COMPONENT", "board-b", body, ticket=10)
+        # Tickets are ordered per record key, not between a parent and another key.
+        old_identity = attribute("board-b", "Unique ID", "uid-1", ticket=900)
+        continued = record("COMPONENT", "board-b", body, ticket=30)
+        deletion = record("COMPONENT", "board-b", None, ticket=20)
+        live = base + [old_identity, continued]
+        self.write_board(live)
+        self.assertEqual(self.read(), [BOTTOM, TOP])
+        for order in (live + [deletion], (live + [deletion])[::-1]):
+            fp = self.write_board(order)
+            raw = self.board.read_bytes()
+            with self.assertRaisesRegex(ValueError, "器件断代|当前代"):
+                self.read(expected=fp, observations=self.export(fp))
+            self.assertEqual(self.board.read_bytes(), raw)
+            self.assertEqual(self.fingerprint(), fp)
+
+    def test_replaced_same_ref_and_pose_needs_current_embedded_identity(self):
+        # 同位同面同位号，唯独新器件的稳定身份不同。外置旧位号明确删除，
+        # 当前 COMPONENT 本身保存身份；顶面另一个器件的外置位号继续有效。
+        base = rows() + [record("COMPONENT", "board-b", None, ticket=20),
+                         record("ATTR", "board-b:Designator", None, ticket=2)]
+        pose = dict(x=125, y=-40.5, angle=270, layerId=2, locked=True)
+        bound = dict(Designator="K3", **{"Unique ID": "uid-current", "Footprint": "new-footprint"})
+        export_rows = [TOP, BOTTOM | {"object_id": "uid-current"}]
+        these_uids = {"X9": "uid-01", "K3": "uid-current"}
+        current = record("COMPONENT", "board-b", pose | dict(attrs=bound), ticket=30)
+        for data in (base+[current], (base+[current])[::-1]):
+            fp = self.write_board(data, first="".join(libraries()))
+            raw = self.board.read_bytes()
+            self.assertEqual(self.read(expected=fp, observations=self.export(
+                fp, poses=export_rows, uids=these_uids)), [export_rows[1], TOP])
+            # 同版重封的旧观察，与保存的新代明确不符。
+            with self.assertRaisesRegex(ValueError, "稳定身份"):
+                self.read(expected=fp, observations=self.export(fp))
+            self.assertEqual(self.board.read_bytes(), raw)
+        for missing in ("Unique ID", "Designator"):
+            partial = {key: val for key, val in bound.items() if key != missing}
+            fp = self.write_board(base+[record("COMPONENT", "board-b", pose | dict(attrs=partial), ticket=30)])
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
+                self.read(expected=fp, observations=self.export(fp, poses=export_rows, uids=these_uids))
+
+    def test_replacement_at_new_raw_key_accepts_independently_scoped_external_attrs(self):
+        base = rows() + [record("COMPONENT", "board-b", None, ticket=400),
+                         record("ATTR", "board-b:Designator", None, ticket=300)]
+        new_owner = "board-new"
+        body = dict(x=125, y=-40.5, angle=270, layerId=2, locked=True, attrs={})
+        # 外置字段实际指向新且未复用的原生对象；其数值票据无需跨键递增。
+        added = [record("COMPONENT", new_owner, body, ticket=1),
+                 attribute(new_owner, "Unique ID", "uid-current", ticket=1),
+                 attribute(new_owner, "Designator", "K3", ticket=2)]
+        fp = self.write_board((base+added)[::-1])
+        obs = [TOP, BOTTOM | {"object_id": "uid-current"}]
+        self.assertEqual(self.read(expected=fp, observations=self.export(
+            fp, poses=obs, uids={"X9": "uid-01", "K3": "uid-current"})), [obs[1], TOP])
+
+    def test_unbound_external_fields_duplicate_boundary_and_type_conflict_stay_blocked(self):
+        base = rows() + [record("COMPONENT", "board-b", None, ticket=20),
+                         record("ATTR", "board-b:Designator", None, ticket=2)]
+        body = dict(x=125, y=-40.5, angle=270, layerId=2, locked=True,
+                    attrs=dict(Designator="K3", **{"Unique ID": "uid-current", "Footprint": "new"}))
+        current = record("COMPONENT", "board-b", body, ticket=30)
+        stale = (attribute("board-b", "Designator", "K3", ticket=900),
+                 attribute("board-b", "Unique ID", "uid-current", ticket=901),
+                 attribute("board-b", "Footprint", "new", ticket=902),
+                 attribute("board-b", "Footprint", "obsolete", ticket=903),
+                 attribute("board-b", "Device", "new-device", ticket=904, locator="fresh-attr-key"))
+        obs = [TOP, BOTTOM | {"object_id": "uid-current"}]
+        expected_uids = {"X9": "uid-01", "K3": "uid-current"}
+        for extra in stale:
+            fp = self.write_board(base+[extra, current])
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "没有当前代归属证据"):
+                self.read(expected=fp, observations=self.export(fp, poses=obs, uids=expected_uids))
+        for extra, pattern in (
+            (record("COMPONENT", "board-b", None, ticket=20), "票据重复或冲突"),
+            (record("COMPONENT", "board-b", body, ticket=20), "票据重复或冲突"),
+            (record("META", "board-b", None, ticket=18), "跨图元类型复用"),
+        ):
+            fp = self.write_board(([current]+base+[extra])[::-1])
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, pattern):
+                self.read(expected=fp, observations=self.export(fp, poses=obs, uids=expected_uids))
+
+    def test_pose_does_not_attest_a_replaced_components_external_pad_mapping(self):
+        base = rows() + [record("COMPONENT", "board-b", None, ticket=20),
+                         record("ATTR", "board-b:Designator", None, ticket=2)]
+        body = dict(x=125, y=-40.5, angle=270, layerId=2, locked=True,
+                    attrs={"Designator": "K3", "Unique ID": "uid-current"})
+        current = record("COMPONENT", "board-b", body, ticket=30)
+        pad = record("PAD_NET", ["PAD_NET", "board-b", "01", "e6"], {"padNet": "N"}, ticket=80)
+        fp = self.write_board(base+[current, pad])
+        obs = [TOP, BOTTOM | {"object_id": "uid-current"}]
+        self.assertEqual(self.read(expected=fp, observations=self.export(
+            fp, poses=obs, uids={"X9": "uid-01", "K3": "uid-current"})), [obs[1], TOP])
+        with self.assertRaisesRegex(ValueError, "外置 PAD_NET 没有当前代归属证据"):
+            native_poses._records(self.board.read_bytes(), "p-b")
+
     def test_library_first_pcb_first_and_split_order_read_same_saved_pose(self):
         symbol, footprint, device = libraries()
         library = symbol+footprint+device
