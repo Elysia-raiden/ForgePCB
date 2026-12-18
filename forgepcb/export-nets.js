@@ -56,17 +56,35 @@ if (__args.ground) {
   let groundGeometry;
   if (__args.ground_geometry) {
     // 只用重新打开的客户端对象；不从保存文件、请求或计数拼出观测。
-    const src = polygon => {
-      const path = polygon?.getSource?.();
-      if (!Array.isArray(path) || !path.length) throw Error("未读到独立原生覆铜路径");
-      return path;
+    // 先核自有索引，再逐项复制。保留原始层级和顺序，不让序列化补洞，
+    // 也不让读取后续图形时发生的修改替换已经观测到的路径。
+    const copyPath = (source, field, contours) => {
+      if (!Array.isArray(source)) throw Error(field + " 不是原生路径数组");
+      const count = source.length;
+      if (!count) throw Error(field + " 原生路径为空");
+      const snapshot = [];
+      for (let i = 0; i < count; i++) {
+        const at = field + "[" + i + "]";
+        if (!Object.prototype.hasOwnProperty.call(source, i)) throw Error(at + " 缺少原生路径自有索引");
+        const item = source[i];
+        if (contours && Array.isArray(item)) {
+          snapshot.push(copyPath(item, at, false));
+        } else if (typeof item === "number" || typeof item === "string") {
+          snapshot.push(item);
+        } else {
+          throw Error(at + " 不是原生路径标量");
+        }
+      }
+      return snapshot;
     };
+    // 命令、参数、坐标和覆盖仍由封存前门禁判定；这里不重算几何。
+    const src = (polygon, field) => copyPath(polygon?.getSource?.(), field, true);
     groundGeometry = {
       schema:1, pour_id:border.getState_PrimitiveId(), parent_id:filled.getState_PourPrimitiveId(),
       net:border.getState_Net(), layer:border.getState_Layer(),
-      boundary:src(border.getState_ComplexPolygon()),
-      fills:fills.map(row => ({id:row.id, fill:row.fill,
-                               strokeWidth:row.lineWidth, path:src(row.path)}))
+      boundary:src(border.getState_ComplexPolygon(), "groundGeometry.boundary"),
+      fills:fills.map((row, i) => ({id:row.id, fill:row.fill, strokeWidth:row.lineWidth,
+                                   path:src(row.path, "groundGeometry.fills[" + i + "].path")}))
     };
   }
   const poses = (await eda.pcb_PrimitiveComponent.getAll()).map(p => ({

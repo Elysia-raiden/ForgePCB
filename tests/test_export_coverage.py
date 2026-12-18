@@ -188,18 +188,55 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
   const side = {version:"2.0.0",projectId:"synthetic",components:{one:{
     props:{"Unique ID":"unit","Designator":"J7"},pinInfoMap:{"01":{number:"01",net:"N1"}}
   }}};
-  const net = {getNetlistFile:async () => ({text:async () => JSON.stringify(side)})};
-  const drc = {check:async (_,__,issues) => issues ? [] : true};
-  const shape = {getSource:() => fixture.path};
+  const net = observed => ({getNetlistFile:async () => ({text:async () => JSON.stringify(observed)})});
+  const other = JSON.parse(JSON.stringify(side));
+  if (fixture.connectionFail) other.components.one.pinInfoMap["01"].net = "N2";
+  const drc = bad => ({check:async (_,__,issues) => issues ? [] : !bad});
+  const shapeFor = (key, raw) => {
+    if (fixture.hole?.key === key) {
+      const indices = fixture.hole.at;
+      let array = raw;
+      for (const index of indices.slice(0, -1)) array = array[index];
+      const i = indices.at(-1);
+      const missing = array[i];
+      delete array[i];
+      if (fixture.hole.inherit) {
+        // 仅该原生数组的局部原型，正常原型和其他数组不变。
+        const local = Object.create(Object.getPrototypeOf(array));
+        Object.defineProperty(local, i, {value:missing});
+        Object.setPrototypeOf(array, local);
+      }
+    }
+    let reads = 0;
+    return {getSource:() => {
+      if (fixture.noGeometry || ++reads !== 1) throw Error("unexpected geometry read");
+      if (fixture.changeEarlier && key === "fills[1]") {
+        // 仍是语法合法的路径，更能区分取值瞬间的观测与序列化时的内容。
+        fixture.boundary[3] = 402.5;
+        fixture.paths[0][1][4] = 702.25;
+      }
+      return raw;
+    }};
+  };
+  const shape = shapeFor("boundary", fixture.boundary ?? fixture.path);
   const fills = fixture.sparse ? Array(2) : fixture.fills;
   if (Array.isArray(fills) && fixture.withGeometry) {
-    for (const row of fills) row.path = shape;
+    for (let i = 0; i < fills.length; i++) {
+      const path = shapeFor("fills["+i+"]", fixture.paths?.[i] ?? fixture.path);
+      Object.defineProperty(fills[i], "path", {get:() => {
+        if (fixture.noGeometry) throw Error("unexpected fill path read");
+        return path;
+      }});
+    }
   }
   const pour = {
     getState_PrimitiveId:() => "ground",
     getState_Net:() => "GND",
     getState_Layer:() => 2,
-    getState_ComplexPolygon:() => shape,
+    getState_ComplexPolygon:() => {
+      if (fixture.noGeometry) throw Error("unexpected boundary read");
+      return shape;
+    },
     getCopperRegion:async () => ({
       getState_PourPrimitiveId:() => "ground",getState_PourFills:() => fills,
     }),
@@ -208,7 +245,8 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
     dmt_EditorControl:{openDocument:async id => id, activateDocument:async () => true,
                        waitForDocumentReady:async () => true},
     sch_Document:{waitForAllDocsConsistent:async () => ({ok:true})},
-    sch_ManufactureData:net, pcb_ManufactureData:net, sch_Drc:drc, pcb_Drc:drc,
+    sch_ManufactureData:net(side), pcb_ManufactureData:net(other),
+    sch_Drc:drc(false), pcb_Drc:drc(fixture.drcFail),
     pcb_Document:{getCalculatingRatlineStatus:async () => "active",
                   getRatlines:async () => ({items:[],hasMore:false,total:0})},
     pcb_PrimitiveComponent:{getAll:async () => []},
@@ -281,3 +319,69 @@ class NativeCollectionCoverage(TestCase):
 
     def test_native_collection_check_does_not_mask_changed_reopened_bytes(self):
         self.rejected(COUNT, dict(fills="not-an-array", drift=True), r"重开副本已变化.*\.ecfg")
+
+
+    @staticmethod
+    def observed_paths():
+        return dict(withGeometry=True, boundary=["R", 1.5, 51, 71.25, 26, 15, 3],
+                    paths=[
+                        [["R", 2, 50, 69, 25, 15, 3],
+                         [2.125, 9, "ARC", 180, 4.5, 9, "ARC", 180, 2.125, 9]],
+                        [0.5, 20, "L", 18, 21.5, 22.25, 24, "ARC", -90, 35, 29],
+                    ],
+                    fills=[dict(id="native-raw-region", fill=True, lineWidth=0),
+                           dict(id="native-raw-stroke", fill=False, lineWidth=0.125)])
+
+    def export_paths(self, opts, data):
+        got = cli.export(self.args(opts, data))
+        raw = self.fixture.out.read_bytes()
+        _, _, proof = nets.decode(raw)
+        native = json.loads(raw)["value"]
+        self.assertEqual((got["ground_fills"], proof["fingerprint"], proof["editor"]),
+                         (2, self.fixture.fingerprint, "synthetic-node"))
+        self.assertEqual(self.fixture.bytes_at(self.fixture.root), self.fixture.unchanged)
+        self.fixture.out.unlink()
+        return raw, native, got
+
+    def test_missing_own_slots_in_eda_paths_cannot_be_serialized_as_observed_geometry(self):
+        opts = COUNT | {"ground_geometry": True}
+        for key, indices in (("boundary", [3]), ("fills[0]", [0]), ("fills[0]", [1, 4])):
+            for inherit in (False, True):
+                with self.subTest(path=key, indices=indices, inherit=inherit):
+                    data = self.observed_paths() | {"hole": dict(key=key, at=indices, inherit=inherit)}
+                    self.rejected(opts, data, "客户端导出失败")
+
+    def test_path_snapshot_keeps_earlier_source_bytes_when_later_getter_changes_them(self):
+        opts = COUNT | {"ground_geometry": True}
+        data = self.observed_paths()
+        raw, native, got = self.export_paths(opts, data)
+        self.assertEqual(got["status"], "PASS")
+        self.assertEqual(native["groundGeometry"], dict(
+            schema=1, pour_id="ground", parent_id="ground", net="GND", layer=2,
+            boundary=data["boundary"],
+            fills=[dict(id=row["id"], fill=row["fill"], strokeWidth=row["lineWidth"], path=path)
+                   for row, path in zip(data["fills"], data["paths"])]))
+        changed, _, _ = self.export_paths(opts, data | {"changeEarlier": True})
+        self.assertEqual(changed, raw)
+
+    def test_count_does_not_request_geometry_and_real_failures_keep_raw_paths(self):
+        data = self.observed_paths() | {"noGeometry": True, "hole": {
+            "key": "boundary", "at": [3], "inherit": True}}
+        _, native, _ = self.export_paths(COUNT, data)
+        self.assertNotIn("groundGeometry", native)
+
+        opts = COUNT | {"ground_geometry": True}
+        for key, field in (("drcFail", "native"), ("connectionFail", "connectivity")):
+            with self.subTest(check=key):
+                data = self.observed_paths() | {key: True}
+                _, native, got = self.export_paths(opts, data)
+                failure = got[field]["status"] if field == "native" else got[field]
+                self.assertEqual((got["status"], failure), ("FAIL", "FAIL"))
+                self.assertEqual(native["groundGeometry"]["boundary"], data["boundary"])
+                self.assertEqual([row["path"] for row in native["groundGeometry"]["fills"]], data["paths"])
+
+    def test_geometry_failure_does_not_mask_reopened_copy_drift(self):
+        opts = COUNT | {"ground_geometry": True}
+        data = self.observed_paths() | {"drift": True, "hole": {
+            "key": "fills[0]", "at": [1, 4], "inherit": True}}
+        self.rejected(opts, data, r"重开副本已变化.*\.ecfg")
