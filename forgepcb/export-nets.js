@@ -60,13 +60,120 @@ const layout = await review(eda.pcb_Drc);
 if (await doc.getCalculatingRatlineStatus() !== "active") throw Error("飞线计算未启用");
 const ratlines = await doc.getRatlines({limit:100});
 if (__args.ground) {
-  const pours = await eda.pcb_PrimitivePour.getAll("GND", 2);
-  const filled = pours.length === 1 && await pours[0].getCopperRegion();
-  if (!filled || !filled.getState_PourFills().length) throw Error("重新打开后未读到底面地铜");
+  const pours = __args.ground_geometry ? await eda.pcb_PrimitivePour.getAll()
+    : await eda.pcb_PrimitivePour.getAll("GND", 2);
+  if (!Array.isArray(pours) || pours.length !== 1 || !Object.prototype.hasOwnProperty.call(pours, 0)) {
+    throw Error("重新打开后未读到唯一原生覆铜对象");
+  }
+  const border = pours[0];
+  const filled = border && await border.getCopperRegion();
+  const fills = filled && filled.getState_PourFills();
+  if (!Array.isArray(fills)) throw Error("重新打开后未读到底面地铜记录数组");
+  const count = fills.length;
+  if (!count) throw Error("重新打开后未读到底面地铜记录数组");
+  const members = [];
+  for (let i = 0; i < count; i++) {
+    const slot = Object.getOwnPropertyDescriptor(fills, i);
+    const row = slot && fills[i];
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw Error("底面地铜记录含空位或非记录项");
+    members.push(row);
+  }
+  function checkMembers() {
+    if (fills.length !== count || members.some((row, i) =>
+        !Object.prototype.hasOwnProperty.call(fills, i) || fills[i] !== row)) {
+      throw Error("底面地铜集合在观察期间变化");
+    }
+  }
+  let groundGeometry, checkFields;
+  if (__args.ground_geometry) {
+    // 只用重新打开的客户端对象；不从保存文件、请求或计数拼出观测。
+    // 先核自有索引，再逐项复制。保留原始层级和顺序，不让序列化补洞，
+    // 也不让读取后续图形时发生的修改替换已经观测到的路径。
+    const copyPath = (source, field, contours) => {
+      if (!Array.isArray(source)) throw Error(field + " 不是原生路径数组");
+      const count = source.length;
+      if (!count) throw Error(field + " 原生路径为空");
+      const snapshot = [];
+      for (let i = 0; i < count; i++) {
+        const at = field + "[" + i + "]";
+        if (!Object.prototype.hasOwnProperty.call(source, i)) throw Error(at + " 缺少原生路径自有索引");
+        const item = source[i];
+        if (contours && Array.isArray(item)) {
+          snapshot.push(copyPath(item, at, false));
+        } else if (typeof item === "number" || typeof item === "string") {
+          snapshot.push(item);
+        } else {
+          throw Error(at + " 不是原生路径标量");
+        }
+      }
+      return snapshot;
+    };
+    // 命令、参数、坐标和覆盖仍由封存前门禁判定；这里不重算几何。
+    // 逐项先绑定同次实铺记录的字段/取源方法。复查可见字段槽，不为比对再触发
+    // accessor（合法 getter 可返回新包装对象），也不把复查值或第二次读回当证据。
+    function capture(object, key) {
+      function locate() {
+        for (let owner = object; owner; owner = Object.getPrototypeOf(owner)) {
+          const slot = Object.getOwnPropertyDescriptor(owner, key);
+          if (slot) return {owner, slot};
+        }
+        return {owner:null, slot:{}};
+      }
+      const {owner, slot} = locate();
+      const data = "value" in slot;
+      return {data, read() {return data ? slot.value : slot.get?.call(object);}, unchanged() {
+        const current = locate();
+        return current.owner === owner && ("value" in current.slot) === ("value" in slot) &&
+          Object.is(current.slot.value, slot.value) && current.slot.get === slot.get && current.slot.set === slot.set;
+      }};
+    }
+    const bindings = members.map(row => ({
+      id:capture(row, "id"), fill:capture(row, "fill"),
+      width:capture(row, "lineWidth"), path:capture(row, "path")
+    }));
+    // 常规的数据字段没有 getter；先绑定其中已经可见的方法，再解析访问器。
+    const sources = [];
+    const bindPath = (path, i) => {
+      const polygon = path.read();
+      if (!polygon || typeof polygon !== "object") throw Error("缺少原生实铺路径对象");
+      sources[i] = {polygon, method:capture(polygon, "getSource")};
+    };
+    for (const data of [true, false]) {
+      bindings.forEach(({path}, i) => {if (path.data === data) bindPath(path, i);});
+    }
+    const records = bindings.map(({id, fill, width}, i) => {
+      const {polygon, method} = sources[i];
+      const item = {id:id.read(), fill:fill.read(), strokeWidth:width.read()};
+      const readSource = method.read();
+      if (typeof item.id !== "string" || typeof item.fill !== "boolean" ||
+          typeof item.strokeWidth !== "number" || typeof readSource !== "function") {
+        throw Error("缺少明确的原生实铺字段或路径");
+      }
+      return {...item, path:() => readSource.call(polygon)};
+    });
+    checkFields = () => {
+      if (bindings.some(row => Object.values(row).some(field => !field.unchanged())) ||
+          sources.some(({method}) => !method.unchanged())) {
+        throw Error("底面地铜记录字段在观察期间变化");
+      }
+    };
+    checkMembers();
+    checkFields();
+    groundGeometry = {
+      schema:1, pour_id:border.getState_PrimitiveId(), parent_id:filled.getState_PourPrimitiveId(),
+      net:border.getState_Net(), layer:border.getState_Layer(),
+      boundary:copyPath(border.getState_ComplexPolygon()?.getSource?.(), "groundGeometry.boundary", true),
+      fills:records.map(({id, fill, strokeWidth, path}, i) => ({id, fill, strokeWidth,
+                         path:copyPath(path(), "groundGeometry.fills[" + i + "].path", true)}))
+    };
+  }
   const poses = (await eda.pcb_PrimitiveComponent.getAll()).map(p => ({
     ref:p.getState_Designator(), layer:p.getState_Layer(), locked:p.getState_PrimitiveLock(),
     x:p.getState_X(), y:p.getState_Y(), angle:p.getState_Rotation()
   }));
-  return {sch, pcb, poses, drc:{schematic, layout, ratlines}, groundFills:filled.getState_PourFills().length};
+  checkMembers();
+  checkFields?.();
+  return {sch, pcb, poses, drc:{schematic, layout, ratlines}, groundFills:count,
+          ...(groundGeometry ? {groundGeometry} : {})};
 }
 return {sch, pcb, drc:{schematic, layout, ratlines}};

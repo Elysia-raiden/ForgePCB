@@ -23,6 +23,10 @@ def export(args):
     except OSError:
         raise ValueError("导出路径不可用：原工程、工具目录或输出") from None
     options = {"drc": getattr(args, "drc", False), "ground": getattr(args, "ground", False)}
+    if getattr(args, "ground_geometry", False):
+        if not options["drc"] or not options["ground"]:
+            raise ValueError("覆铜几何需同一份地铜和 DRC 导出")
+        options["ground_geometry"] = True
     if options["ground"] and not options["drc"]:
         raise ValueError("地铜计数需同一份 DRC 导出")
     frozen = export_guard.capture(root, "原始快照")
@@ -57,6 +61,8 @@ def export(args):
             raise ValueError("拒绝重封已有导出证据")
         sch, pcb, _ = nets.decode(payload)
         count = export_coverage.ground_count(raw["value"]) if options["ground"] else None
+        if options.get("ground_geometry"):
+            export_coverage.ground_geometry(raw["value"], count)
         report = nets.check(sch, pcb, args.limit)
         if options["drc"]:
             report["native"] = nets.review(raw["value"]["drc"])

@@ -13,7 +13,8 @@ from unittest.mock import patch
 from forgepcb import __main__ as cli, nets, project
 
 
-MODES = [("ordinary", {}), ("drc", {"drc": True}), ("ground-count", {"drc": True, "ground": True})]
+MODES = [("ordinary", {}), ("drc", {"drc": True}), ("ground-count", {"drc": True, "ground": True}),
+         ("ground_geometry", {"drc": True, "ground": True, "ground_geometry": True})]
 
 
 class ExportSnapshotTests(unittest.TestCase):
@@ -70,7 +71,8 @@ class ExportSnapshotTests(unittest.TestCase):
             self.assertNotIn("--args", command)
         else:
             flags = json.loads(command[command.index("--args") + 1])
-            self.assertEqual(flags, {"drc": True, "ground": opts.get("ground", False)})
+            self.assertEqual(flags, {"drc": True, "ground": opts.get("ground", False)} |
+                             ({"ground_geometry": True} if opts.get("ground_geometry") else {}))
         # 独立的合成读回；不以变化后的设计重构任何导出表。
         component = {"props": {"Unique ID": "unit", "Designator": "J7"},
                      "pinInfoMap": {"01": {"number": "01", "net": "N1"}}}
@@ -82,6 +84,11 @@ class ExportSnapshotTests(unittest.TestCase):
                                  ratlines={"items": [], "hasMore": False, "total": 0})
         if opts.get("ground"):
             result["groundFills"] = 1
+        if opts.get("ground_geometry"):
+            result["groundGeometry"] = dict(
+                schema=1, pour_id="ground", parent_id="ground", net="GND", layer=2,
+                boundary=["R", 22, 50, 48, 28, 0, 0],
+                fills=[dict(id="solid", fill=True, strokeWidth=0, path=["R", 25, 45, 30, 20, 0, 0])])
         if change:
             change(copy)
         return json.dumps({"ok": True, "value": result})
