@@ -99,7 +99,12 @@ class RouteContext:
 
 @dataclass(frozen=True)
 class RelationFact:
-    """同版规范事实，描述限制或回流参考，非搜索结果或连续性判定。"""
+    """同版规范事实，描述限制或回流参考，非搜索结果或连续性判定。
+
+    mode=None 沿用采集者声明的跨工况公共事实；指定 mode 时仅用于该工况。
+    对走线查询，corridor 与 constraint 的直接注册依赖是共享占用声明，
+    可由任一侧登记。不凭坐标重叠、同名或同网补造声明。
+    """
 
     key: str
     source: Source
@@ -107,9 +112,12 @@ class RelationFact:
     depends_on: tuple[str, ...] | None
     layers: tuple[str, ...]
     bounds: Rect | None = None
+    mode: str | None = None
 
     def __post_init__(self):
         labels(self.key, self.locator)
+        if self.mode is not None:
+            labels(self.mode)
         if (type(self.source) is not Source
                 or self.key.split("/")[0] not in ("corridor", "return", "constraint")
                 or "/" not in self.key or self.key.endswith("/")
@@ -118,6 +126,13 @@ class RelationFact:
         object.__setattr__(self, "layers", keys(self.layers))
         if self.depends_on is not None:
             object.__setattr__(self, "depends_on", keys(self.depends_on))
+
+    def document(self):
+        data = asdict(self)
+        if self.mode is None:
+            # 旧无工况限定的可信采集摘要不因新增可选字段失效。
+            del data["mode"]
+        return data
 
 
 @dataclass(frozen=True)
@@ -188,7 +203,7 @@ class Capture:
                 raise ValueError("只使用同一快照域和版本的工程事件")
             event_hash = self.event_log.checkpoint
         stamp = digest(["P02.capture/1", asdict(v), self.coordinate_ref, self.classification,
-                        [asdict(x) for x in routes.values()], [asdict(x) for x in relations.values()],
+                        [asdict(x) for x in routes.values()], [x.document() for x in relations.values()],
                         [asdict(x) for x in origins.values()], locks, event_hash])
         return s, v, stamp
 
@@ -220,7 +235,42 @@ def _overlap(trace, bounds):
     return False
 
 
-def _facts(capture, snapshot):
+def _corridor_constraint(left, right):
+    return left.startswith("corridor/") and right.startswith("constraint/")
+
+
+def _occupancies(relations, other_modes):
+    """按稳定狭口建立单跳逆索引，不跟踪同网、几何或占用事实的后续依赖。"""
+    indexed = defaultdict(dict)
+    for row in relations.values():
+        for dependency in row.depends_on or ():
+            if dependency in other_modes:
+                continue
+            if _corridor_constraint(row.key, dependency):
+                indexed[row.key].setdefault(dependency, row.source)
+            elif _corridor_constraint(dependency, row.key):
+                # 双写时只保留一条；优先实际登记占用的记录来源。
+                indexed[dependency][row.key] = row.source
+    registered = {occupant for entries in indexed.values() for occupant in entries}
+    unresolved = [row for row in relations.values() if row.key.startswith("constraint/")
+                  and row.depends_on is None and row.key not in registered]
+    # None 是未限定层的未知关系；空集合表示没有此类未知记录。
+    unknown_layers = (None if any(not row.layers for row in unresolved)
+                      else {layer for row in unresolved for layer in row.layers})
+    return indexed, unknown_layers
+
+
+def _relation_document(row, other_modes, route):
+    data = row.document()
+    if row.depends_on is not None:
+        # 活动工况的选择指纹不含其他工况的引用；占用由可见的规范关系另行计入。
+        data["depends_on"] = tuple(key for key in row.depends_on if key not in other_modes
+                                   and not (route and (_corridor_constraint(row.key, key)
+                                                       or _corridor_constraint(key, row.key))))
+    return data
+
+
+def _facts(capture, snapshot, relations, other_modes, *, route):
     """从 R04a 快照和已核实原生读回重建可投影对象，不接收自报的选中/可信标记。"""
     source = capture.readback.physical.source
     table = {key: (fact, source, "normalized:" + key, {}) for key, fact in snapshot.index().items()}
@@ -252,10 +302,11 @@ def _facts(capture, snapshot):
     traces = {"copper/" + t.copper_id: t for t in (capture.readback.physical.traces or ())}
     for key, row in traces.items():
         table[key][3].update(width_nm=row.width_nm, vertices_nm=row.vertices_nm)
-    for row in capture.relations:
-        if row.key in table:
-            raise ValueError("不同来源的事实使用了同一稳定键")
-        f = events.Fact(row.key, digest(asdict(row)), row.depends_on)
+    if any(row.key in table for row in capture.relations):
+        raise ValueError("不同来源的事实使用了同一稳定键")
+    for row in relations.values():
+        document = _relation_document(row, other_modes, route)
+        f = events.Fact(row.key, digest(document), document["depends_on"])
         table[row.key] = (f, row.source, row.locator,
                           dict(bounds_nm=asdict(row.bounds) if row.bounds else None))
 
@@ -296,7 +347,10 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
         snapshot, version, stamp = capture.prepare(current.mode)
         if version != current or stamp != expected_capture:
             return deny("capture_binding")
-        table, traces, terminals, by_pin, by_part = _facts(capture, snapshot)
+        relations = {row.key: row for row in capture.relations if row.mode in (None, version.mode)}
+        other_modes = {row.key for row in capture.relations} - relations.keys()
+        table, traces, terminals, by_pin, by_part = _facts(
+            capture, snapshot, relations, other_modes, route=task.goal == "route")
     except (KeyError, TypeError, ValueError):
         return deny("capture_invalid")
     grant = access.grant
@@ -313,7 +367,8 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
         return deny("window_layers")
 
     routes = {r.copper: r for r in capture.routes if r.mode == current.mode}
-    relations = {r.key: r for r in capture.relations}
+    occupancies, unknown_occupancy_layers = (_occupancies(relations, other_modes)
+                                          if task.goal == "route" else ({}, set()))
     origins = {r.key: r.request for r in capture.origins}
     gaps, selected, edges = defaultdict(set), defaultdict(set), defaultdict(set)
     pending = deque()
@@ -404,7 +459,7 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
     if (task.goal == "route" or task.action == "propose") and capture.locks is None:
         gap("lock_coverage_unknown")
 
-    def walk():
+    def walk(*, occupancy_only=False):
         while pending:
             key = pending.popleft()
             fact = table[key][0]
@@ -412,8 +467,9 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
             if fact.depends_on is None and not shallow:
                 gap("dependencies_unknown", key)
             deps = () if shallow else (fact.depends_on or ())
-            if key.startswith("component/") and key not in task.objects:
-                # A single remote terminal does not select the other component pins / nets.
+            if ((key.startswith("component/") and key not in task.objects)
+                    or (occupancy_only and key.startswith("constraint/"))):
+                # 单个远端端点不带出其他针脚；共享狭口的占用只取记录与它的层。
                 deps = ()
             for dep in deps:
                 follow(dep, "dependency", key)
@@ -464,6 +520,21 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
                     follow(k, why, key)
 
     walk()
+    if (unknown_occupancy_layers is None or unknown_occupancy_layers) and any(
+            key.startswith("corridor/") and (unknown_occupancy_layers is None
+                                             or not relations[key].layers
+                                             or unknown_occupancy_layers.intersection(relations[key].layers))
+            for key in selected):
+        # 本工况存在既无可信前向绑定又未知依赖的限制，已声明层也无法排除。
+        # 不能证明清单完整，也不能用位置猜关联或披露未授权限制。
+        gap("corridor_registry_incomplete")
+    if occupancies:
+        # 仅对第一阶段真正选中且已获授权的狭口查反向索引。对命中的
+        # 占用仍走同一 follow 权限闸，不因可看走廊而获得占用读权。
+        for corridor in sorted(occupancies.keys() & selected.keys()):
+            for occupant in sorted(occupancies[corridor]):
+                follow(occupant, "corridor_occupancy", corridor)
+        walk(occupancy_only=True)
     if task.event_id is not None:
         log = capture.event_log
         matches = [e for e in log.events if e.event_id == task.event_id] if log else []
@@ -495,7 +566,8 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
             walk()
 
     order = ("object", "window", "incident_trace", "declared_terminal", "downstream", "shared_corridor",
-             "return_reference", "remote_terminal", "terminal", "interface_lock", "event_impact")
+             "corridor_occupancy", "return_reference", "remote_terminal", "terminal",
+             "interface_lock", "event_impact")
     ordered = sorted(selected, key=lambda k: (
         min((order.index(x) for x in selected[k] if x in order), default=len(order)), k))
     issues = sorted(gaps, key=lambda x: tuple(v or "" for v in x))
@@ -512,6 +584,8 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
                 link["source"] = asdict(routes[key].source)
             elif why == "declared_terminal":
                 link["source"] = asdict(routes[target].source)
+            elif why == "corridor_occupancy":
+                link["source"] = asdict(occupancies[key][target])
             links.append(link)
         original = origins.get(key)
         extra = dict(coordinate_ref=capture.coordinate_ref, units="nm") if (

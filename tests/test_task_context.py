@@ -129,6 +129,189 @@ class TaskContextTests(unittest.TestCase):
         self.assertNotIn(pin_key(a, "1"), facts)
         self.assertNotIn("copper/irrelevant", canonical(rows))
 
+    def test_reverse_only_window_external_occupancy_survives_paging_and_forward_duplicate(self):
+        cap, a, b, g = fixture()
+        corridor = cap.relations[0]
+        reserve = "constraint/occupied-window-external"
+        elsewhere = "constraint/unrelated-chain"
+        room = RelationFact(reserve, source("reservation-registry"), "record:205",
+                            (corridor.key, elsewhere), ("top",), Rect(35, 4, 39, 6))
+        # A dependency of the occupation is not a new reason to traverse more of the board.
+        unrelated = RelationFact(elsewhere, source("different-scope"), "record:10",
+                                 ("copper/irrelevant",), ("top",), room.bounds)
+        registered = (*cap.relations, room, unrelated)
+        reverse_only = replace(cap, relations=registered)
+        both = replace(cap, relations=(
+            replace(corridor, depends_on=(*corridor.depends_on, reserve)), *registered[1:]))
+        forward_only = replace(both, relations=tuple(
+            replace(row, depends_on=(elsewhere,)) if row.key == reserve else row for row in both.relations))
+        window = Window("board-top", ("top",), Rect(-1, 1, 11, 10))
+        task, v, stamp = prepared(reverse_only, window=window)
+        auth = access(v, task.selector, keys_for(cap, a, b, g) | {reserve, elsewhere})
+        page, entries = report_all(task, reverse_only, v, stamp, auth, limit=2)
+        self.assertEqual(page["status"], "CONTEXT")
+        by_key = {row["object_id"]: row for row in entries}
+        self.assertIn(reserve, by_key)
+        self.assertNotIn(elsewhere, by_key)
+        self.assertNotIn("copper/irrelevant", by_key)
+        self.assertEqual(by_key[reserve]["locator"], "record:205")
+        self.assertEqual(by_key[reserve]["source"], asdict(room.source))
+        self.assertEqual(by_key[reserve]["reasons"], ["corridor_occupancy"])
+        link = next(item for item in by_key[corridor.key]["links"] if item["key"] == reserve)
+        self.assertEqual(link, dict(relation="corridor_occupancy", key=reserve, source=asdict(room.source)))
+        self.assertEqual(sum(row["object_id"] == reserve for row in entries), 1)
+        for snapshot in (both, replace(both, relations=tuple(reversed(both.relations))),
+                         replace(reverse_only, routes=tuple(reversed(reverse_only.routes)))):
+            _, _, updated = prepared(snapshot, window=window)
+            new, rows = report_all(task, snapshot, v, updated, auth, limit=50)
+            self.assertEqual(rows, entries)
+            self.assertEqual(new["dependency_digest"], page["dependency_digest"])
+            self.assertNotEqual(select(task, capture=snapshot, current=v, expected_capture=updated,
+                                       access=auth, now=2, limit=2, cursor=page["next_cursor"])["status"],
+                                "DENIED")
+        _, _, forward_stamp = prepared(forward_only, window=window)
+        forward, forward_rows = report_all(task, forward_only, v, forward_stamp, auth, limit=5)
+        self.assertEqual(forward["status"], "CONTEXT")
+        self.assertEqual({row["object_id"] for row in forward_rows}, set(by_key))
+        forward_link = next(item for row in forward_rows if row["object_id"] == corridor.key
+                            for item in row["links"] if item["key"] == reserve)
+        self.assertEqual(forward_link["source"], asdict(corridor.source))
+        self.assertNotEqual(forward["dependency_digest"], page["dependency_digest"])
+
+    def test_occupancy_scope_withdrawal_and_relation_changes_invalidate_pages_without_leak(self):
+        cap, a, b, g = fixture()
+        corridor = cap.relations[0]
+        occupy = "constraint/OCCUPANCY_HIDDEN_KEY"
+        other = "corridor/not-selected"
+        hidden_source = source("OCCUPANCY_HIDDEN_SOURCE")
+        secret = RelationFact(occupy, hidden_source, "OCCUPANCY_HIDDEN_LOCATOR",
+                              (corridor.key,), ("top",), Rect(36, 4, 40, 6), mode="run")
+        cap = replace(cap, relations=(*cap.relations, secret,
+                                     replace(corridor, key=other, depends_on=())))
+        window = Window("board-top", ("top",), Rect(-1, 1, 11, 10))
+        task, v, stamp = prepared(cap, window=window)
+        permitted = keys_for(cap, a, b, g) | {occupy, other}
+        auth = access(v, task.selector, permitted)
+        common = dict(current=v, now=2, limit=1)
+        page, rows = report_all(task, cap, v, stamp, auth, limit=1)
+        self.assertEqual(page["status"], "CONTEXT")
+        self.assertTrue(any(row["object_id"] == occupy for row in rows))
+        reduced = replace(auth, grant=replace(auth.grant,
+                                             facts=tuple(x for x in auth.grant.facts if x != occupy)))
+        blocked, partial = report_all(task, cap, v, stamp, reduced, limit=1)
+        self.assertEqual((blocked["status"], blocked["counts"]["reasons"]),
+                         ("UNKNOWN", {"read_scope_gap": 1}))
+        self.assertEqual([row for row in partial if row["kind"] == "gap"], [
+            dict(kind="gap", reason="read_scope_gap", object_id=corridor.key, ref=None, count=1)])
+        self.assertNotIn("OCCUPANCY_HIDDEN", canonical(partial))
+        self.assertNotIn("OCCUPANCY_HIDDEN", canonical(blocked))
+        self.assertEqual(select(task, capture=cap, expected_capture=stamp, access=reduced,
+                                cursor=page["next_cursor"], **common)["reason"], "cursor_binding")
+        # The occupation alone does not authorize discovery of the other endpoint.
+        without_corridor = access(v, task.selector, permitted - {corridor.key})
+        no_corridor, uncovered = report_all(task, cap, v, stamp, without_corridor)
+        self.assertEqual(no_corridor["status"], "UNKNOWN")
+        self.assertEqual([row for row in uncovered if row["kind"] == "gap"], [
+            dict(kind="gap", reason="read_scope_gap", object_id="copper/later", ref=None, count=1)])
+        self.assertNotIn(corridor.key, canonical(uncovered))
+        self.assertNotIn("OCCUPANCY_HIDDEN", canonical(uncovered))
+        cancelled = select(task, capture=cap, expected_capture=stamp,
+                           access=replace(auth, withdrawn=True), **common)
+        self.assertEqual((cancelled["reason"], cancelled["entries"]), ("inactive_read_grant", []))
+
+        # The exact same object now shares a different registered throat. Its coordinates do not move.
+        moved = replace(cap, relations=tuple(replace(row, depends_on=(other,)) if row.key == occupy
+                                             else row for row in cap.relations))
+        _, same, moved_stamp = prepared(moved, window=window)
+        self.assertEqual(same, v)
+        current, rows = report_all(task, moved, v, moved_stamp, auth, limit=1)
+        self.assertEqual(current["status"], "CONTEXT")
+        self.assertNotIn(occupy, {row["object_id"] for row in rows})
+        self.assertNotEqual(current["dependency_digest"], page["dependency_digest"])
+        self.assertEqual(select(task, capture=moved, expected_capture=moved_stamp, access=auth,
+                                cursor=page["next_cursor"], **common)["reason"], "cursor_binding")
+        self.assertEqual(select(task, capture=moved, expected_capture=stamp,
+                                access=auth, **common)["reason"], "capture_binding")
+
+        unknown = replace(cap, relations=tuple(replace(row, depends_on=None) if row.key == corridor.key
+                                               else row for row in cap.relations))
+        _, _, unknown_stamp = prepared(unknown, window=window)
+        missing, rows = report_all(task, unknown, v, unknown_stamp, auth)
+        self.assertEqual((missing["status"], missing["counts"]["reasons"]),
+                         ("UNKNOWN", {"dependencies_unknown": 1}))
+        self.assertIn(occupy, {row["object_id"] for row in rows})
+
+    def test_same_display_nearby_or_other_mode_never_activates_occupancy(self):
+        cap, a, b, g = fixture()
+        corridor = cap.relations[0]
+        same_display = replace(corridor, key="corridor/other-neck", depends_on=())
+        tag = RelationFact("constraint/neck-01", source("fixture:reservation"), "same-label",
+                           (corridor.key,), ("top",), Rect(31, 3, 37, 7), mode="run")
+        wrong = replace(tag, key="constraint/neck-1", depends_on=(same_display.key,))
+        another_mode = replace(tag, key="constraint/standby", mode="standby")
+        wide = tuple(replace(wrong, key=f"constraint/ground-bucket-{i:04d}") for i in range(192))
+        window = Window("board-top", ("top",), Rect(-1, 1, 11, 10))
+        start = replace(cap, relations=(*cap.relations, tag))
+        task, v, stamp = prepared(start, window=window)
+        permissible = keys_for(cap, a, b, g) | {
+            tag.key, wrong.key, same_display.key, another_mode.key, *(row.key for row in wide)}
+        reader = access(v, task.selector, permissible)
+        normal, before = report_all(task, start, v, stamp, reader)
+        self.assertEqual(normal["status"], "CONTEXT")
+        self.assertIn(tag.key, {row["object_id"] for row in before})
+        # Add many registered reservations at identical coordinates but different selectors.
+        noisy = replace(start, relations=(*start.relations, same_display, wrong, another_mode, *wide))
+        _, same_version, updated = prepared(noisy, window=window)
+        self.assertEqual(same_version, v)
+        self.assertNotEqual(updated, stamp)
+        view, after = report_all(task, noisy, v, updated, reader)
+        self.assertEqual(view["status"], "CONTEXT")
+        self.assertEqual(view["dependency_digest"], normal["dependency_digest"])
+        self.assertEqual(after, before)
+        self.assertNotIn(wrong.key, {row["object_id"] for row in after})
+        self.assertNotIn(another_mode.key, canonical(after))
+
+        # 01/1 and same refdes remain distinct when route anchoring starts from a pin.
+        for pin, wanted in (("01", True), ("1", False)):
+            pin_task, _, check = prepared(noisy, window=window, objects=(pin_key(a, pin),))
+            _, observed = report_all(pin_task, noisy, v, check, access(v, pin_task.selector, permissible))
+            self.assertEqual(any(row["object_id"] == tag.key for row in observed), wanted)
+
+    def test_unknown_active_occupancy_registry_returns_only_unlocated_gap(self):
+        cap, a, b, g = fixture()
+        secret = RelationFact("constraint/WITHHELD_REGISTRY_KEY", source("WITHHELD_REGISTRY_SOURCE"),
+                              "WITHHELD_REGISTRY_LOCATOR", None, ("top",), Rect(31, 3, 36, 7), mode="run")
+        another = replace(secret, key="constraint/WITHHELD_REGISTRY_OTHER")
+        cap = replace(cap, relations=(*cap.relations, secret, another))
+        task, v, stamp = prepared(cap)
+        auth = access(v, task.selector, keys_for(cap, a, b, g))
+        first, rows = report_all(task, cap, v, stamp, auth)
+        self.assertEqual(first["status"], "UNKNOWN")
+        self.assertEqual([row for row in rows if row["kind"] == "gap"], [
+            dict(kind="gap", reason="corridor_registry_incomplete", object_id=None, ref=None, count=1)])
+        self.assertNotIn("WITHHELD_REGISTRY", canonical(rows))
+        for unrelated_edit in (dict(mode="standby"), dict(depends_on=()), dict(layers=("ref",))):
+            inactive = replace(cap, relations=tuple(replace(row, **unrelated_edit)
+                               if row in (secret, another) else row for row in cap.relations))
+            _, _, other_stamp = prepared(inactive)
+            unrelated, entries = report_all(task, inactive, v, other_stamp, auth)
+            self.assertEqual(unrelated["status"], "CONTEXT")
+            self.assertNotEqual(first["dependency_digest"], unrelated["dependency_digest"])
+            self.assertNotIn("WITHHELD_REGISTRY", canonical(entries))
+
+    def test_forward_corridor_refers_to_unregistered_constraint_reports_a_gap(self):
+        cap, a, b, g = fixture()
+        corridor = cap.relations[0]
+        missing = "constraint/not-in-current-capture"
+        cap = replace(cap, relations=(replace(corridor, depends_on=(missing,)), *cap.relations[1:]))
+        task, v, stamp = prepared(cap)
+        auth = access(v, task.selector, keys_for(cap, a, b, g) | {missing})
+        first, rows = report_all(task, cap, v, stamp, auth)
+        self.assertEqual(first["status"], "UNKNOWN")
+        self.assertEqual([row for row in rows if row["kind"] == "gap"], [
+            dict(kind="gap", reason="missing_fact", object_id=corridor.key, ref=missing, count=1)])
+        self.assertTrue(all(row["object_id"] != missing for row in rows))
+
     def test_string_pin_seed_and_downstream_net_mismatch(self):
         cap, a, b, g = fixture()
         task, v, stamp = prepared(cap, objects=(pin_key(a, "01"),))
@@ -356,6 +539,8 @@ class TaskContextTests(unittest.TestCase):
         self.assertIn("rule-input/local", delta.observe_ids)
         cap = Capture(after, "board-top", "public", event_log=log)
         task, v, stamp = prepared(cap, goal="impact", event=event.event_id)
+        with self.assertRaises(ValueError):
+            Task(v, "route", "check", ("copper/local",), event_id=event.event_id)
         auth = access(v, task.selector, keys_for(cap, a, b, g))
         _, rows = report_all(task, cap, v, stamp, auth)
         reread = next(row for row in rows if row["object_id"] == "rule-input/local")
