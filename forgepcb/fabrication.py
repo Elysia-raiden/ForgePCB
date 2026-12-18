@@ -7,12 +7,39 @@ import json
 from pathlib import Path
 import tempfile
 
-from . import assembly_plan, builder, nets, placement, plots, project, silk, timer_board
+from . import assembly_plan, builder, native_poses, nets, placement, plots, project, silk, timer_board
 from .constraints import scaled_integer
 from .probe import read, run
 
 
 FILES = {"gerber": "gerber.zip", "ipc": "board.ipc", "positions": "positions.tsv", "bom": "bom.tsv"}
+
+
+def _verify_saved_identity(copy, source, path, fingerprint, observations, plan, sch, pcb):
+    """每次独立读取当前保存的 PCB 身份，而不是用设计或双网表替代。"""
+    try:
+        entry, = (key for key in source if key.lower().endswith(".eprj3"))
+        manifest = native_poses._object(native_poses._saved_bytes(copy, source, entry))
+        pcb_id, = manifest["profile"]["pcbs"]
+        raw = native_poses._saved_bytes(copy, source, path.relative_to(copy).as_posix())
+        saved = native_poses._read_saved(raw, pcb_id)
+        if saved.component_deletions:
+            saved.project(poses=False)  # 保留断代时外置 ATTR/PAD_NET 的独立守卫。
+            poses = native_poses.read_poses(copy, fingerprint=fingerprint, observations=observations)
+            actual = {row["ref"]: row["object_id"] for row in poses}
+        else:
+            instances = native_poses._saved(saved.project(poses=True))
+            actual = {ref: uid for ref, (uid, _) in instances.items()}
+    except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+        raise ValueError(f"保存 PCB 的装配身份缺少完整原生证据：{exc}") from exc
+
+    for label, expected in (
+        ("设计", {row["designator"]: row["object_id"] for row in plan["items"]}),
+        ("同版原理图网表", {part.ref: uid for uid, part in sch.items()}),
+        ("同版 PCB 网表", {part.ref: uid for uid, part in pcb.items()}),
+    ):
+        if actual != expected:
+            raise ValueError(f"保存 PCB 的位号、Unique ID 或器件覆盖与{label}不符")
 
 
 def collect(args, design):
@@ -37,11 +64,14 @@ def collect(args, design):
         if not project.digest(source) == evidence["fingerprint"] == report["fingerprint"]:
             raise ValueError("工程与已验收指纹不符，不能沿用旧证据")
         path, = copy.rglob("*.epcb2")
+        _verify_saved_identity(copy, source, path, evidence["fingerprint"], raw, plan, sch, pcb)
         builder.verify_board(path, design, timer_board.WIDTHS)
         for part in design["parts"]:
             spec = circuit["parts"][part["id"]]
             if part["pins"] != spec["pins"] or part["value"] != spec["value"]:
                 raise ValueError("设计与电路版本不符")
+        if source != project.snapshot(root) or source != project.snapshot(copy):
+            raise ValueError("进入 CAM 前原工程或已核对的副本发生变化")
         args.out.mkdir(exist_ok=False, parents=True)
         result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(copy),
                                  "--file", str(Path(__file__).with_name("fabrication.js")),
