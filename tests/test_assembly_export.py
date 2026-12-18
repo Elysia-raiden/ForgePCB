@@ -1,6 +1,7 @@
 """仅合成小片段。替代原生检查与 CAM 工具，不产生整板或制造结论。"""
 from argparse import Namespace
 from base64 import b64encode
+from contextlib import nullcontext
 import csv
 from hashlib import sha256
 import io
@@ -10,26 +11,28 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from forgepcb import fabrication, nets, project
+from forgepcb import fabrication, nets, project, timer
 from forgepcb.__main__ import execute
 
 
-def fragment(rows, *, bottom=False):
+def fragment(rows, *, bottom=False, circuit=None):
     parts, place, items = [], {}, []
     bom = ["Designator\tQuantity\tValue\tFootprint\tUnique ID"]
     positions = ["Designator\tMid X\tMid Y\tLayer\tRotation\tPins\tValue\tFootprint\tUnique ID"]
     for i, (ref, state, method) in enumerate(rows, 1):
         uid = f"native:{i}"
-        parts.append(dict(id=ref, object_id=uid, pins={"1": "a"}, value="X", footprint={"name": "P"}))
+        declared = {"pins": {"1": "a"}, "value": "X", "package": "P"} if circuit is None else circuit[ref]
+        pins, value, package = (declared[key] for key in ("pins", "value", "package"))
+        parts.append(dict(id=ref, object_id=uid, pins=pins, value=value, footprint={"name": package}))
         place[ref] = [i, 0, 0]
         items.append(dict(object_id=uid, state=state, installation=method, layer="T"))
-        bom.append(f"{ref}\t1\tX\tP\t{uid}")
+        bom.append(f"{ref}\t1\t{value}\t{package}\t{uid}")
         if bottom and i == 1:
             place[ref] = [100, 50, 270]
             items[-1]["layer"] = "B"
-            positions.insert(1, f"{ref}\t2.54mm\t1270um\tB\t270\t1\tX\tP\t{uid}")
+            positions.insert(1, f"{ref}\t2.54mm\t1270um\tB\t270\t{len(pins)}\t{value}\t{package}\t{uid}")
         else:
-            positions.insert(1, f"{ref}\t{i}mil\t0mil\tT\t0\t1\tX\tP\t{uid}")
+            positions.insert(1, f"{ref}\t{i}mil\t0mil\tT\t0\t{len(pins)}\t{value}\t{package}\t{uid}")
     design = dict(parts=parts, pcb=dict(place=place, vias=[]), revision="rev", variant="demo",
                   assembly=dict(revision="rev", variant="demo", coordinates=dict(
                       frame="native_top", length_unit="mil", angle_unit="deg"), items=items[::-1]))
@@ -182,11 +185,17 @@ class AssemblyExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fabrication._verify_outputs(self.root, tables, plan)
 
-    def export(self, folder, rows, *, stale=False, swap=False, missing=False, bottom=False, replacement=None):
-        design, raw = fragment(rows, bottom=bottom)
+    def export(self, folder, rows, *, stale=False, swap=False, missing=False, bottom=False, replacement=None,
+               timer_candidate=False, saved_changes=None, include_poses=True, preserve_output=False):
+        circuit = timer.design(timer.Spec(5, 1, [40, 30], 15))["parts"] if timer_candidate else None
+        design, raw = fragment(rows, bottom=bottom, circuit=circuit)
+        saved_changes = saved_changes or {}
         source, out = folder/"candidate", folder/"out"
         root = source/"project"
         root.mkdir(parents=True)
+        if preserve_output:
+            out.mkdir()
+            (out/"original.txt").write_bytes(b"keep")
         design["board"] = dict(width=200, height=120, layers=2)
         widths = {"CTRL": 10, "DIS": 10, "TIME": 10, "OUT": 10, "VCC": 12, "GND": 12}
         design["pcb"]["tracks"] = [
@@ -232,21 +241,28 @@ class AssemblyExportTests(unittest.TestCase):
                 if replacement == "unproven-pad":
                     saved.append(record("PAD_NET", dict(padNet="GND"),
                                         json.dumps(["PAD_NET", key, "1", "e5"]), 901))
-            saved.append(record("COMPONENT", body, key, 20))
+            # Edit only the saved producer. Neither independent export nor design receives it.
+            current = saved_changes.get(ref, body["attrs"])
+            if current is not None:
+                saved.append(record("COMPONENT", body | dict(attrs=current), key, 20))
             poses.append(native_pose | dict(ref=ref, object_id=uid, layer=layer))
         (root/"saved.epcb2").write_bytes("".join(saved).encode())
         fingerprint = project.digest(project.snapshot(root))
         design["revision"] = design["assembly"]["revision"] = "old" if stale else fingerprint
         parts = design["parts"]
         native = dict(projectId="synthetic", version="2.0.0", components={
-            p["id"]: dict(props={"Unique ID": p["object_id"], "Designator": p["id"]},
+            p["id"]: dict(props={"Unique ID": p["object_id"], "Designator": p["id"],
+                                 "Value": p["value"], "Footprint": p["footprint"]["name"],
+                                 "Device": "library:"+p["footprint"]["name"]},
                           pinInfoMap={k: dict(number=k, net=v) for k, v in p["pins"].items()})
             for p in parts})
-        evidence = dict(ok=True, value=dict(sch=native, pcb=native, poses=poses, groundFills=True, drc={
+        evidence = dict(ok=True, value=dict(sch=native, pcb=native, groundFills=True, drc={
             "schematic": {"pass": True, "issues": []},
             "layout": {"pass": True, "issues": []},
             "ratlines": {"items": [], "hasMore": False, "total": 0},
         }))
+        if include_poses:
+            evidence["value"]["poses"] = poses
         evidence["forgepcb"] = nets.seal(evidence, fingerprint, "synthetic")
         if swap:
             parts[0]["object_id"], parts[1]["object_id"] = parts[1]["object_id"], parts[0]["object_id"]
@@ -261,8 +277,9 @@ class AssemblyExportTests(unittest.TestCase):
         raw.update({"gerber.zip": b"paste-stub", "board.ipc": b"ipc-stub"})
         payload = {k: dict(size=len(raw[v]), data=b64encode(raw[v]).decode())
                    for k, v in fabrication.FILES.items()}
+        verify_parts = nullcontext() if timer_candidate else patch.object(fabrication.timer_board, "verify_parts")
         try:
-            with (patch.object(fabrication.timer_board, "verify_parts"),
+            with (verify_parts,
                   patch.object(fabrication, "run", return_value=json.dumps(dict(ok=True, value=payload))) as exporter,
                   patch.object(fabrication.plots, "board_pads", return_value={}),
                   patch.object(fabrication.plots, "ipc_check", return_value=0),
@@ -320,6 +337,55 @@ class AssemblyExportTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f"外置 {kind} 没有当前代归属证据"):
                 self.export(target, MIXED, bottom=True, replacement=mode)
             self.assertFalse((target/"out").exists())
+
+    def test_timer_current_saved_uid_ref_and_complete_identity_required_without_any_deletion(self):
+        refs_in_order = ("U1", "J1", "R1", "R2", "C1", "C2", "C3", "C4")
+        rows = [(ref, "FIT", "machine") for ref in refs_in_order]
+        for mode in (None, "continuous"):
+            _, report = self.export(self.root/(mode or "complete"), rows, bottom=True, timer_candidate=True,
+                                    replacement=mode, include_poses=False)
+            self.assertEqual(report["assembly_parts"], 8)
+        for name, change in (
+            ("wrong-uid", {"U1": {"Designator": "U1", "Unique ID": "native:replacement"}}),
+            ("wrong-ref", {"U1": {"Designator": "U2", "Unique ID": "native:1"}}),
+            ("missing-uid", {"U1": {"Designator": "U1"}}),
+            ("missing-ref", {"U1": {"Unique ID": "native:1"}}),
+            ("missing-component", {"U1": None}),
+            ("swapped-uids", {"U1": {"Designator": "U1", "Unique ID": "native:2"},
+                              "J1": {"Designator": "J1", "Unique ID": "native:1"}}),
+        ):
+            case = self.root/name
+            expected_error = {"missing-ref": "保存的 Designator 缺失或冲突",
+                              "missing-uid": "保存的 Unique ID 缺失或冲突"}.get(
+                                  name, "保存 PCB 的位号、Unique ID 或器件覆盖与设计不符")
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    self.export(case, rows, bottom=True, timer_candidate=True, saved_changes=change)
+                self.assertFalse((case/"out").exists())
+
+    def test_rejected_saved_identity_does_not_overwrite_preexisting_output(self):
+        rows = [(ref, "FIT", "machine") for ref in ("U1", "J1", "R1", "R2", "C1", "C2", "C3", "C4")]
+        case = self.root/"prior-output"
+        with self.assertRaisesRegex(ValueError, "保存 PCB 的位号、Unique ID"):
+            self.export(case, rows, timer_candidate=True, preserve_output=True,
+                        saved_changes={"U1": {"Designator":"U1", "Unique ID":"native:wrong"}})
+        out = case/"out"
+        self.assertEqual([p.name for p in out.iterdir()], ["original.txt"])
+        self.assertEqual((out/"original.txt").read_bytes(), b"keep")
+
+    def test_verified_saved_copy_that_changes_before_cam_cannot_be_exported(self):
+        case = self.root/"late-copy-change"
+        verify = fabrication.builder.verify_board
+
+        def changed(path, design, widths):
+            result = verify(path, design, widths)
+            path.with_suffix(".ecfg").write_bytes(b"copy changed during gate")
+            return result
+
+        with patch.object(fabrication.builder, "verify_board", side_effect=changed):
+            with self.assertRaisesRegex(ValueError, "进入 CAM 前"):
+                self.export(case, MIXED)
+        self.assertFalse((case/"out").exists())
 
     def test_missing_declaration_or_wrong_native_identity_or_version_block_before_export(self):
         for kwargs in (dict(stale=True), dict(swap=True), dict(missing=True)):
