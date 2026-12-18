@@ -86,8 +86,9 @@ def project(view, catalog, *, expected_catalog_hash, generation, preferences=(),
     """receipts=None 投影 PRECHECK；显式 CheckResult 元组使用 STAGE_FULL。
 
     expected_catalog_hash 由可信规则来源独立给出（含实际例外），不是客户端
-    偏好表的一部分。各 CheckResult 的时效/覆盖只由 stage_full 判定。
+    偏好表的一部分。证据覆盖遵循 stage_full 和公共回执判据。
     手动触发以同一个精确激活键声明，不提升 DISABLED，也不继承旧代次。
+    共享预算先分给可执行但未覆盖的必检；同级保留显式优先级。
     """
     if type(view) is not rule_engine.View or not _number(generation, 1) or type(budget) is not DispatchBudget:
         raise ValueError("需要当前规则投影、代次及明确预算")
@@ -153,18 +154,21 @@ def project(view, catalog, *, expected_catalog_hash, generation, preferences=(),
         elif execution == "MANUAL" and target not in triggers:
             manual_pending.append(item | dict(reason="manual_trigger_required"))
             continue
-        elif execution == "AUTO" and receipts is not None and covered(row):
-            reason = "already_covered"
         else:
-            ready.append((preference, target, row, item))
-            continue
+            has_coverage = receipts is not None and covered(row)
+            if execution == "AUTO" and has_coverage:
+                reason = "already_covered"
+            else:
+                tier = 0 if row["hard"] and not has_coverage else 1
+                ready.append((tier, preference, target, row, item))
+                continue
         excluded.append(item | dict(reason=reason))
 
     auto, manual = [], []
     estimated = 0
-    for preference, target, row, item in sorted(ready,
-                                               key=lambda entry: (-entry[0].priority,
-                                                                  entry[1].check_id, entry[1].scope)):
+    # 只在预算投影中分组，不改写交给真实队列的优先级或工程门禁。
+    for _, preference, target, row, item in sorted(
+            ready, key=lambda entry: (entry[0], -entry[1].priority, entry[2].check_id, entry[2].scope)):
         estimate = preference.estimate_micros
         if estimate is None:
             reason = "missing_estimate"

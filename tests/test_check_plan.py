@@ -50,9 +50,9 @@ class CheckPlanTests(TestCase):
         self.targets = keys(self.compiled)
         self.budget = planner.DispatchBudget(10, 100)
 
-    def project(self, **kwargs):
+    def project(self, *, catalog=None, **kwargs):
         args = dict(expected_catalog_hash=self.compiled["catalog_hash"], generation=1, budget=self.budget)
-        return planner.project(self.board, self.catalog, **(args | kwargs))
+        return planner.project(self.board, self.catalog if catalog is None else catalog, **(args | kwargs))
 
     def test_disabled_optional_has_zero_queue_calls_or_reservations_and_hard_remains_due(self):
         chosen = tuple(preference(key, "DISABLED") for key in self.targets.values())
@@ -197,12 +197,12 @@ class CheckPlanTests(TestCase):
         self.assertEqual(optional["upstream_gate"], "NOT_REQUESTED")
         self.assertEqual([req.key[1] for req in optional["auto_candidates"]], [target.scope])
 
-    def test_only_current_complete_optional_auto_pass_releases_limited_budget_to_hard_check(self):
+    def test_only_current_complete_optional_auto_pass_suppresses_repeat(self):
         a, soft = self.targets["width", "a"], self.targets["advisory", "b"]
         row = next(row for row in self.compiled["activations"] if row["scope"] == soft.scope)
         good = receipt(row)
         policies = (preference(a, priority=1, estimate_micros=2), preference(soft, priority=5, estimate_micros=2))
-        budget = planner.DispatchBudget(1, 2)
+        budget = planner.DispatchBudget(2, 4)
         for label, records, reuse in (
                 ("current complete", (good,), True),
                 ("current with separate stale history", (replace(good, revision="old"), good), True),
@@ -221,21 +221,138 @@ class CheckPlanTests(TestCase):
                     actual_queue.request(candidate)
                 got = actual_queue.claim()
                 self.assertEqual(got.request.key[1], a.scope if reuse else soft.scope)
+                if not reuse:
+                    self.assertEqual(actual_queue.claim().request.key[1], a.scope)
                 self.assertIsNone(actual_queue.claim())
-                self.assertIn((soft, "already_covered") if reuse else (a, "over_call_budget"),
-                              {(item["target"], item["reason"]) for item in planned["exclusions"]})
+                self.assertEqual({(item["target"], item["reason"]) for item in planned["exclusions"]
+                                  if item["target"] in (a, soft)},
+                                 {(soft, "already_covered")} if reuse else set())
                 self.assertIn(a, {item["target"] for item in planned["obligations"]})
                 self.assertEqual(planned["upstream_gate"], "BLOCKED")
                 self.assertIn((a, "missing_receipt"),
                               {(item["target"], item["reason"]) for item in planned["coverage_gaps"]})
-                self.assertEqual(planned["budget"]["candidate_estimate_micros"], 2)
+                self.assertEqual(planned["budget"]["candidate_estimate_micros"], 2 if reuse else 4)
         manual = self.project(preferences=(policies[0], replace(policies[1], execution="MANUAL")),
                               triggered=(soft,), budget=budget, receipts=(good,))
         actual_queue = queue.VerificationQueue(self.board.facts, "boot")
-        self.assertEqual(manual["auto_candidates"], ())
-        for candidate in manual["manual_candidates"]:
-            actual_queue.request(candidate)
+        for candidate in manual["auto_candidates"] + manual["manual_candidates"]:
+            self.assertEqual(actual_queue.request(candidate).state, "QUEUED")
         self.assertEqual(actual_queue.claim().request.key[1], soft.scope)
+        self.assertEqual(actual_queue.claim().request.key[1], a.scope)
+        self.assertIsNone(actual_queue.claim())
+        self.assertEqual(manual["budget"]["candidate_estimate_micros"], 4)
+
+    def test_uncovered_hard_admits_before_covered_manual_and_optional_in_shared_budget(self):
+        catalog = (*self.catalog, rule("extra", hard=False, selector=rules.Selector(objects=("a",))))
+        compiled = rules.precheck(self.board, catalog)
+        targets = keys(compiled)
+        a, b = (targets["width", obj] for obj in ("a", "b"))
+        soft, extra = targets["advisory", "b"], targets["extra", "a"]
+        specs = {row["scope"]: row for row in compiled["activations"]}
+        covered = (receipt(specs[a.scope]), receipt(specs[soft.scope]))
+        others = (preference(a, "MANUAL", priority=90), preference(soft, "MANUAL", priority=100),
+                  preference(extra, priority=80))
+        for execution in ("AUTO", "MANUAL"):
+            triggers = (a, soft, b) if execution == "MANUAL" else (a, soft)
+            for budget, reason in ((planner.DispatchBudget(1, 40), "over_call_budget"),
+                                   (planner.DispatchBudget(4, 10), "over_cost_budget")):
+                with self.subTest(execution=execution, reason=reason):
+                    plan = self.project(catalog=catalog, expected_catalog_hash=compiled["catalog_hash"],
+                                        preferences=(*others, preference(b, execution, priority=1)),
+                                        triggered=triggers, receipts=covered, budget=budget)
+                    self.assertEqual(plan["upstream_gate"], "BLOCKED")
+                    self.assertEqual([(gap["target"], gap["reason"]) for gap in plan["coverage_gaps"]],
+                                     [(b, "missing_receipt")])
+                    self.assertEqual({(item["target"], item["reason"]) for item in plan["exclusions"]},
+                                     {(a, reason), (soft, reason), (extra, reason)})
+                    self.assertEqual((plan["budget"]["candidate_calls"],
+                                      plan["budget"]["candidate_estimate_micros"]), (1, 10))
+                    self.assertEqual(len(plan["manual_candidates"]), int(execution == "MANUAL"))
+                    actual_queue = queue.VerificationQueue(self.board.facts, "boot")
+                    for candidate in plan["auto_candidates"] + plan["manual_candidates"]:
+                        self.assertEqual(actual_queue.request(candidate).state, "QUEUED")
+                    job = actual_queue.claim()
+                    self.assertEqual((job.request.key[1], job.request.priority), (b.scope, 1))
+                    self.assertIsNone(actual_queue.claim())
+                    observed = receipt(specs[b.scope])
+                    self.assertEqual(actual_queue.finish(job.job_id, observed), "ACCEPTED")
+                    projected = self.project(catalog=catalog, expected_catalog_hash=compiled["catalog_hash"],
+                                             receipts=(*covered, observed))
+                    self.assertEqual(projected["upstream_gate"], "READY")
+
+        # 有余量时，低优先级必检仍入选，余下槽按原显式优先级；已证必检不再有额外特权。
+        plan = self.project(catalog=catalog, expected_catalog_hash=compiled["catalog_hash"],
+                            preferences=(*others, preference(b, priority=1)), triggered=(a, soft),
+                            receipts=covered, budget=planner.DispatchBudget(2, 20))
+        self.assertEqual([(req.key[1], req.priority) for req in plan["auto_candidates"]], [(b.scope, 1)])
+        self.assertEqual([(req.key[1], req.priority) for req in plan["manual_candidates"]], [(soft.scope, 100)])
+        self.assertEqual(plan["budget"]["candidate_estimate_micros"], 20)
+
+    def test_only_gate_accepted_coverage_demotes_hard_manual_and_equal_tier_keeps_priority(self):
+        a, b, soft = (self.targets[key] for key in (("width", "a"), ("width", "b"), ("advisory", "b")))
+        spec = next(row for row in self.compiled["activations"] if row["scope"] == a.scope)
+        current = receipt(spec)
+        chosen = (preference(b, priority=1), preference(soft, priority=100),
+                  preference(a, "MANUAL", priority=20))
+        for proof, expected, gap in (
+                (current, b, None),
+                (replace(current, gap="partial measurement"), a, "receipt_coverage_incomplete"),
+                (replace(current, input_hash="another-input"), a, "stale_receipt"),
+                (receipt(spec, verdict="FAIL"), a, "receipt_fail")):
+            with self.subTest(gap=gap):
+                plan = self.project(preferences=chosen, triggered=(a,), receipts=(proof,),
+                                    budget=planner.DispatchBudget(1, 10))
+                actual_queue = queue.VerificationQueue(self.board.facts, "boot")
+                for candidate in plan["auto_candidates"] + plan["manual_candidates"]:
+                    self.assertEqual(actual_queue.request(candidate).state, "QUEUED")
+                self.assertEqual(actual_queue.claim().request.key[1], expected.scope)
+                self.assertIsNone(actual_queue.claim())
+                self.assertEqual(next((item["reason"] for item in plan["coverage_gaps"]
+                                       if item["target"] == a), None), gap)
+                self.assertEqual(plan["upstream_gate"], "BLOCKED")
+
+    def test_equal_priority_in_same_tier_keeps_stable_order_for_reordered_preferences(self):
+        a, b, soft = (self.targets[key] for key in (("width", "a"), ("width", "b"), ("advisory", "b")))
+        first = min((a, b), key=lambda key: (key.check_id, key.scope))
+        declared = (preference(a, priority=5), preference(b, priority=5), preference(soft, priority=80))
+        for choices in (declared, declared[::-1]):
+            plan = self.project(preferences=choices, receipts=(), budget=planner.DispatchBudget(1, 10))
+            actual_queue = queue.VerificationQueue(self.board.facts, "boot")
+            for candidate in plan["auto_candidates"]:
+                self.assertEqual(actual_queue.request(candidate).state, "QUEUED")
+            claimed = actual_queue.claim().request
+            self.assertEqual((claimed.key, claimed.priority), ((first.check_id, first.scope), 5))
+            self.assertIsNone(actual_queue.claim())
+            self.assertEqual(plan["budget"]["candidate_estimate_micros"], 10)
+
+    def test_non_dispatchable_hard_releases_slots_without_clearing_required_gaps(self):
+        needs_input = rule("no-measurement", selector=rules.Selector(objects=("a",)),
+                           required_inputs=("measurement:missing",))
+        catalog = (*self.catalog, needs_input)
+        compiled = rules.precheck(self.board, catalog)
+        targets = keys(compiled)
+        a, missing, soft = targets["width", "a"], targets["no-measurement", "a"], targets["advisory", "b"]
+        for policy, reason in (
+                (preference(a, "MANUAL"), None),
+                (preference(a, "DISABLED"), "disabled"),
+                (preference(a, estimate_micros=None), "missing_estimate"),
+                (preference(a, estimate_micros=15, budget_micros=12), "over_per_check_budget"),
+                (preference(a, estimate_micros=15), "over_cost_budget")):
+            with self.subTest(reason=reason):
+                plan = self.project(catalog=catalog, expected_catalog_hash=compiled["catalog_hash"],
+                                    preferences=(policy, preference(missing), preference(soft, priority=100)),
+                                    receipts=(), budget=planner.DispatchBudget(1, 10))
+                self.assertEqual(plan["upstream_gate"], "BLOCKED")
+                self.assertEqual(plan["manual_candidates"], ())
+                self.assertEqual([req.key[1] for req in plan["auto_candidates"]], [soft.scope])
+                self.assertEqual((plan["budget"]["candidate_calls"],
+                                  plan["budget"]["candidate_estimate_micros"]), (1, 10))
+                gaps = {(r["target"], r["reason"]) for r in plan["coverage_gaps"] if r["target"] in (a, missing)}
+                self.assertEqual(gaps, {(a, "missing_receipt"), (missing, "waiting_for_inputs")})
+                excluded = {item["target"]: item["reason"] for item in plan["exclusions"]}
+                self.assertEqual((excluded.get(a), excluded[missing]), (reason, "waiting_for_inputs"))
+                self.assertEqual([item["target"] for item in plan["manual_pending"]],
+                                 [a] if reason is None else [])
 
     def test_receipt_obligations_rechecked_by_original_stage_even_when_disabled(self):
         width = [r for r in self.compiled["activations"] if r["hard"]]
