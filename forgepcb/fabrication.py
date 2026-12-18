@@ -1,6 +1,7 @@
 """只读导出定时器候选工程的本地制造资料；不调用下单或在线 DFM。"""
 from base64 import b64decode
 import csv
+from decimal import Decimal, Inexact, localcontext
 from hashlib import sha256
 import io
 import json
@@ -15,31 +16,59 @@ from .probe import read, run
 FILES = {"gerber": "gerber.zip", "ipc": "board.ipc", "positions": "positions.tsv", "bom": "bom.tsv"}
 
 
-def _verify_saved_identity(copy, source, path, fingerprint, observations, plan, sch, pcb):
-    """每次独立读取当前保存的 PCB 身份，而不是用设计或双网表替代。"""
+_POSITION_TOLERANCE_NM = 500
+_NATIVE_SIDES = {1: "T", 2: "B"}
+
+
+def _verify_saved_assembly(copy, source, path, export, plan, sch, pcb):
+    """CAM 前用同版保存事实独立核对身份和原生顶视位姿。"""
     try:
         entry, = (key for key in source if key.lower().endswith(".eprj3"))
         manifest = native_poses._object(native_poses._saved_bytes(copy, source, entry))
-        pcb_id, = manifest["profile"]["pcbs"]
+        pcbs = manifest["profile"]["pcbs"]
+        if type(pcbs) not in (dict, list):
+            raise ValueError("工程入口缺少明确的 PCB 文档身份")
+        pcb_id, = pcbs
         raw = native_poses._saved_bytes(copy, source, path.relative_to(copy).as_posix())
-        saved = native_poses._read_saved(raw, pcb_id)
+        saved = native_poses._read_saved(raw, native_poses._text(pcb_id))
         if saved.component_deletions:
             saved.project(poses=False)  # 保留断代时外置 ATTR/PAD_NET 的独立守卫。
-            poses = native_poses.read_poses(copy, fingerprint=fingerprint, observations=observations)
-            actual = {row["ref"]: row["object_id"] for row in poses}
-        else:
-            instances = native_poses._saved(saved.project(poses=True))
-            actual = {ref: uid for ref, (uid, _) in instances.items()}
-    except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
-        raise ValueError(f"保存 PCB 的装配身份缺少完整原生证据：{exc}") from exc
+        records = saved.project(poses=True)
+        native_poses._layers(records)
+        instances = native_poses._saved(records)
+        actual = {ref: uid for ref, (uid, _) in instances.items()}
 
-    for label, expected in (
-        ("设计", {row["designator"]: row["object_id"] for row in plan["items"]}),
-        ("同版原理图网表", {part.ref: uid for uid, part in sch.items()}),
-        ("同版 PCB 网表", {part.ref: uid for uid, part in pcb.items()}),
-    ):
-        if actual != expected:
-            raise ValueError(f"保存 PCB 的位号、Unique ID 或器件覆盖与{label}不符")
+        for label, expected in (
+            ("设计", {row["designator"]: row["object_id"] for row in plan["items"]}),
+            ("同版原理图网表", {part.ref: uid for uid, part in sch.items()}),
+            ("同版 PCB 网表", {part.ref: uid for uid, part in pcb.items()}),
+        ):
+            if actual != expected:
+                raise ValueError(f"保存 PCB 的位号、Unique ID 或器件覆盖与{label}不符")
+
+        # 仅缺少 poses 字段时兼容旧封套；已有行必须与保存记录完整交叉核对。
+        # 调用端已验证原始封套和工程指纹；导出行不能填补保存字段。
+        if "poses" in export:
+            native_poses._checked_poses(instances, export["poses"], pcb)
+
+        with localcontext() as ctx:
+            ctx.prec = 48
+            ctx.traps[Inexact] = True  # 不让保存精度舍入进边界。
+            for item in plan["items"]:
+                ref, expected = item["designator"], item["pose"]
+                _, (x, y, angle, layer, _) = instances[ref]
+                # 保存和方案共用原生顶视轴和原点；精确换算 mil，不镜像底面。
+                different = [field for field, native, planned in (
+                    ("X", x * 25_400, expected["x_nm"]), ("Y", y * 25_400, expected["y_nm"]),
+                ) if abs(native - planned) > _POSITION_TOLERANCE_NM]
+                if angle != expected["rotation_mdeg"]:
+                    different.append("旋转")
+                if _NATIVE_SIDES[layer] != expected["layer"]:
+                    different.append("面别")
+                if different:
+                    raise ValueError(f"{ref} 保存 PCB 的装配位姿与方案不符：{'、'.join(different)}")
+    except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+        raise ValueError(f"保存 PCB 的装配身份或位姿缺少完整原生证据：{exc}") from exc
 
 
 def collect(args, design):
@@ -49,8 +78,9 @@ def collect(args, design):
     report = read(args.source/"board.json")
     raw = (args.source/"nets.json").read_bytes()
     sch, pcb, evidence = nets.decode(raw)
-    data = json.loads(raw)["value"]
-    if (not evidence or report["scope"] != "timer_candidate" or report["status"] != "PASS"
+    data = json.loads(raw, parse_float=Decimal, object_pairs_hook=nets.unique_object)["value"]
+    if (not evidence or type(evidence["schema"]) is not int
+            or report["scope"] != "timer_candidate" or report["status"] != "PASS"
             or nets.review(data["drc"])["status"] != "PASS" or not data["groundFills"]):
         raise ValueError("缺少通过原生检查的候选版本")
     circuit = read(args.source/"circuit.json")
@@ -64,7 +94,7 @@ def collect(args, design):
         if not project.digest(source) == evidence["fingerprint"] == report["fingerprint"]:
             raise ValueError("工程与已验收指纹不符，不能沿用旧证据")
         path, = copy.rglob("*.epcb2")
-        _verify_saved_identity(copy, source, path, evidence["fingerprint"], raw, plan, sch, pcb)
+        _verify_saved_assembly(copy, source, path, data, plan, sch, pcb)
         builder.verify_board(path, design, timer_board.WIDTHS)
         for part in design["parts"]:
             spec = circuit["parts"][part["id"]]
@@ -101,7 +131,8 @@ def _check_pose(row, expected):
     # 原始坐标行自带长度单位；角度是原生顶视的度数。仅归一化，不镜像 B 面。
     x, y = (placement.length(row[field]) for field in ("Mid X", "Mid Y"))
     angle = scaled_integer(row["Rotation"], "deg") % 360_000
-    if (abs(x - expected["x_nm"]) > 500 or abs(y - expected["y_nm"]) > 500
+    if (abs(x - expected["x_nm"]) > _POSITION_TOLERANCE_NM
+            or abs(y - expected["y_nm"]) > _POSITION_TOLERANCE_NM
             or row["Layer"] != expected["layer"] or angle != expected["rotation_mdeg"]):
         raise ValueError(f"{row['Designator']} 贴装坐标、面或旋转不符")
 
