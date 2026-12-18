@@ -68,6 +68,25 @@ class Plan:
         return indexed
 
 
+def freeze_plan(plan):
+    """Keep the caller's page and lock declarations independent of later callbacks."""
+    if not isinstance(plan, Plan):
+        raise ValueError("缺少显式生成清单")
+    pages = tuple(Page(page.sheet, tuple(Binding(b.ref, b.uid, b.channel) for b in page.bindings), page.path)
+                  for page in plan.pages)
+    return Plan(pages, deepcopy(plan.locked_mm), plan.render_page, plan.render_silk)
+
+
+@dataclass(frozen=True)
+class PageLanding:
+    """Logical page, resolved generator path and native page identity are different facts."""
+
+    sheet: int | str
+    path: str
+    uuid: str | None
+    bindings: tuple[Binding, ...]
+
+
 def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -270,21 +289,118 @@ def _documents(stage, pages, indexed):
     yield pcb.relative_to(stage), "PCB", sections(pcb, "PCB"), indexed, None
 
 
+def _sch_page(docs):
+    pages = [doc for doc in docs if doc and doc[0][1]["docType"] == "SCH_PAGE"]
+    if len(pages) != 1:
+        raise ValueError("需要唯一的 SCH_PAGE 页头")
+    return pages[0]
+
+
+def _page_uuid(doc):
+    head = doc[0][1]
+    if "uuid" not in head:
+        return None  # Explicit legacy boundary: presence may not change on reopen.
+    uuid = head["uuid"]
+    if not isinstance(uuid, str) or not uuid or uuid.strip() != uuid:
+        raise ValueError("原理图页原生 UUID 无效")
+    return uuid
+
+
+def _page_members(landings):
+    return ({b.uid for page in landings for b in page.bindings},
+            {b.channel for page in landings for b in page.bindings})
+
+
+def _verify_page(doc, landing, declared):
+    if _page_uuid(doc) != landing.uuid:
+        raise ValueError("原生页 UUID 与生成时不符")
+    attrs_by_parent = properties(doc)
+    instances = {}
+    for header, body in doc[1:]:
+        if header["type"] == "DOCHEAD":
+            raise ValueError("页内重复文档头")
+        if header["type"] == "COMPONENT":
+            key = header["id"]
+            if key in instances:
+                raise ValueError("页内器件实例重复")
+            instances[key] = body["attrs"]
+
+    expected = {b.ref: b for b in landing.bindings}
+    for parent in instances.keys() | attrs_by_parent.keys():
+        attrs = attrs_by_parent.get(parent, {})
+        native = instances.get(parent, {})
+        if "Designator" not in attrs:
+            # Non-product graphics may exist; they cannot carry a reserved identity
+            # without a matching designator in the page's independent manifest.
+            for key, owned in zip(("Unique ID", "Channel ID"), declared, strict=True):
+                if any(isinstance(value, str) and value in owned
+                       for value in (attrs.get(key, {}).get("value"), native.get(key))):
+                    raise ValueError("已声明器件身份缺少所属页的原生位号")
+            if native.get("Designator") in (None, ""):
+                continue
+            raise ValueError("原生位号缺少页内外置属性")
+        ref = attrs["Designator"]["value"]
+        item = expected.pop(ref, None) if isinstance(ref, str) else None
+        if item is None or parent not in instances:
+            raise ValueError(f"页归属不符或位号重复：{ref}")
+        for key, want in (("Designator", item.ref), ("Unique ID", item.uid), ("Channel ID", item.channel)):
+            if attrs.get(key, {}).get("value") != want or (key in native and native[key] != want):
+                raise ValueError(f"原生 {key} 与该页的独立清单不符：{ref}")
+    if expected:
+        raise ValueError(f"页内缺少清单器件：{sorted(expected)}")
+
+
+def verify_pages(root, landings):
+    """Read actual saved pages against the pre-save placement, never rematching their members."""
+    paths = {path.relative_to(root).as_posix(): path for path in native_files(root)
+             if path.suffix.lower() == ".esch2"}
+    if paths.keys() != {page.path for page in landings}:
+        raise ValueError("原理图交付页路径覆盖与生成落点不符")
+    declared = _page_members(landings)
+    for landing in landings:
+        try:
+            _verify_page(_sch_page(sections(paths[landing.path], "SCH_PAGE", saved=True)), landing, declared)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+            raise ValueError(f"原理图交付页 {landing.sheet}（{landing.path}）：{exc}") from exc
+
+
 def materialize(stage: Path, dest: Path, circuit, *, plan=None):
+    """Retain the original paths-only return interface."""
+    files, _ = materialize_with_pages(stage, dest, circuit, plan=plan)
+    return files
+
+
+def materialize_with_pages(stage: Path, dest: Path, circuit, *, plan=None):
     if dest.exists() or dest.is_symlink():
         raise FileExistsError("拒绝覆盖输出工程")
     if stage.is_symlink() or dest.resolve().is_relative_to(stage.resolve()):
         raise ValueError("生成源不能是链接或包含输出工程")
-    if not isinstance(plan, Plan):
-        raise ValueError("缺少显式生成清单")
+    plan = freeze_plan(plan)
     indexed = plan.index(circuit)
+    documents = tuple(_documents(stage, plan.pages, indexed))
+    # Resolve all native landings before any render callback. The SCH_PAGE UUID
+    # namespace never includes an inline DEVICE, SYMBOL or other library UUID.
+    landings = tuple(PageLanding(sheet, relative.as_posix(), _page_uuid(_sch_page(docs)),
+                                 tuple(bindings.values()))
+                     for relative, domain, docs, bindings, sheet in documents if domain == "SCH_PAGE")
+    ids = [page.uuid for page in landings if page.uuid is not None]
+    if len(ids) != len(set(ids)):
+        raise ValueError("生成器原理图页原生 UUID 重复")
+    expected = {page.path: page for page in landings}
+    declared = _page_members(landings)
     shared, outputs = {}, {}
-    for relative, domain, docs, bindings, sheet in _documents(stage, plan.pages, indexed):
+    for relative, domain, docs, bindings, sheet in documents:
         bind(docs, domain, circuit["parts"], shared, plan, bindings, sheet=sheet)
+        if domain == "SCH_PAGE":
+            landing = expected[relative.as_posix()]
+            try:
+                _verify_page(_sch_page(docs), landing, declared)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise ValueError(f"标注后原理图页 {sheet} 不符：{exc}") from exc
         outputs[relative] = "".join(
             encode(h) + "||" + (encode(b) if b is not None else "") + "|\n"
             for d in docs for h, b in d)
     shutil.copytree(stage, dest)
     for relative, text in outputs.items():
         (dest / relative).write_bytes(text.encode("utf-8"))
-    return [dest / p for p in outputs]
+    return [dest / p for p in outputs], landings
