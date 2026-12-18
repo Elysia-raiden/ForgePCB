@@ -41,6 +41,9 @@ def fragment(rows, *, bottom=False, circuit=None):
     return design, raw
 
 
+TIMER_REFS = ("U1", "J1", "R1", "R2", "C1", "C2", "C3", "C4")
+
+
 MIXED = [("J1", "FIT", "machine"), ("R9", "FIT", "hand"), ("C2", "DNP", None),
          ("TP3", "PAD", None), ("L4", "FIT", "machine")]
 
@@ -186,10 +189,23 @@ class AssemblyExportTests(unittest.TestCase):
             fabrication._verify_outputs(self.root, tables, plan)
 
     def export(self, folder, rows, *, stale=False, swap=False, missing=False, bottom=False, replacement=None,
-               timer_candidate=False, saved_changes=None, include_poses=True, preserve_output=False):
+               timer_candidate=False, saved_changes=None, include_poses=True, preserve_output=False,
+               saved_pose_changes=None, observed_poses=None, prior_export=False, same_xy=False,
+               reorder=False, cam_position_change=None, bottom_x=100):
         circuit = timer.design(timer.Spec(5, 1, [40, 30], 15))["parts"] if timer_candidate else None
         design, raw = fragment(rows, bottom=bottom, circuit=circuit)
         saved_changes = saved_changes or {}
+        saved_pose_changes = saved_pose_changes or {}
+        if bottom_x != 100:
+            design["pcb"]["place"][rows[0][0]][0] = bottom_x
+            raw["positions.tsv"] = raw["positions.tsv"].decode("utf-16").replace(
+                "2.54mm\t1270um\tB", f"{bottom_x}mil\t1270um\tB").encode("utf-16")
+        if same_xy:
+            # Keep the second device on top, directly over the first bottom device.
+            ref = rows[1][0]
+            design["pcb"]["place"][ref] = [100, 50, 0]
+            raw["positions.tsv"] = raw["positions.tsv"].decode("utf-16").replace(
+                f"{ref}\t2mil\t0mil\tT", f"{ref}\t100mil\t50mil\tT").encode("utf-16")
         source, out = folder/"candidate", folder/"out"
         root = source/"project"
         root.mkdir(parents=True)
@@ -222,6 +238,7 @@ class AssemblyExportTests(unittest.TestCase):
             saved.append(record("LINE", dict(layerId=tr["layer"], width=tr["width"], netName=tr["net"],
                                               startX=x0, startY=y0, endX=x1, endY=y1), f"line-{i}"))
         poses = []
+        component_start = len(saved)
         for i, part in enumerate(design["parts"], 1):
             key, ref, uid = f"local-{i}", part["id"], part["object_id"]
             x, y, angle = design["pcb"]["place"][ref]
@@ -244,9 +261,18 @@ class AssemblyExportTests(unittest.TestCase):
             # Edit only the saved producer. Neither independent export nor design receives it.
             current = saved_changes.get(ref, body["attrs"])
             if current is not None:
-                saved.append(record("COMPONENT", body | dict(attrs=current), key, 20))
+                saved.append(record("COMPONENT", body | dict(attrs=current) | saved_pose_changes.get(ref, {}),
+                                    key, 20))
             poses.append(native_pose | dict(ref=ref, object_id=uid, layer=layer))
-        (root/"saved.epcb2").write_bytes("".join(saved).encode())
+        if reorder:
+            saved[component_start:] = reversed(saved[component_start:])
+        pcb_path = root/"saved.epcb2"
+        before_export = "".join(saved).encode()
+        pcb_path.write_bytes(before_export)
+        export_fingerprint = project.digest(project.snapshot(root))
+        if prior_export:
+            # A benign later save: same placements, different native bytes, no re-sealing.
+            pcb_path.write_bytes(before_export+b"\n")
         fingerprint = project.digest(project.snapshot(root))
         design["revision"] = design["assembly"]["revision"] = "old" if stale else fingerprint
         parts = design["parts"]
@@ -262,8 +288,8 @@ class AssemblyExportTests(unittest.TestCase):
             "ratlines": {"items": [], "hasMore": False, "total": 0},
         }))
         if include_poses:
-            evidence["value"]["poses"] = poses
-        evidence["forgepcb"] = nets.seal(evidence, fingerprint, "synthetic")
+            evidence["value"]["poses"] = observed_poses(poses) if observed_poses else poses
+        evidence["forgepcb"] = nets.seal(evidence, export_fingerprint, "synthetic")
         if swap:
             parts[0]["object_id"], parts[1]["object_id"] = parts[1]["object_id"], parts[0]["object_id"]
         if missing:
@@ -274,6 +300,11 @@ class AssemblyExportTests(unittest.TestCase):
         for key, doc in documents.items():
             (source/(key+".json")).write_text(json.dumps(doc), encoding="utf-8")
         before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        if cam_position_change:
+            old, new = cam_position_change
+            before_cam = raw["positions.tsv"].decode("utf-16")
+            self.assertIn(old, before_cam)
+            raw["positions.tsv"] = before_cam.replace(old, new).encode("utf-16")
         raw.update({"gerber.zip": b"paste-stub", "board.ipc": b"ipc-stub"})
         payload = {k: dict(size=len(raw[v]), data=b64encode(raw[v]).decode())
                    for k, v in fabrication.FILES.items()}
@@ -289,8 +320,12 @@ class AssemblyExportTests(unittest.TestCase):
                 try:
                     result = execute(Namespace(command="fabrication", source=source, out=out, node="", scripts=self.root))
                 except ValueError:
-                    exporter.assert_not_called()
+                    if cam_position_change:
+                        exporter.assert_called_once()
+                    else:
+                        exporter.assert_not_called()
                     raise
+                exporter.assert_called_once()
         finally:
             self.assertEqual(before, {p: p.read_bytes() for p in source.rglob("*") if p.is_file()})
         for name, content in raw.items():
@@ -339,8 +374,7 @@ class AssemblyExportTests(unittest.TestCase):
             self.assertFalse((target/"out").exists())
 
     def test_timer_current_saved_uid_ref_and_complete_identity_required_without_any_deletion(self):
-        refs_in_order = ("U1", "J1", "R1", "R2", "C1", "C2", "C3", "C4")
-        rows = [(ref, "FIT", "machine") for ref in refs_in_order]
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
         for mode in (None, "continuous"):
             _, report = self.export(self.root/(mode or "complete"), rows, bottom=True, timer_candidate=True,
                                     replacement=mode, include_poses=False)
@@ -364,7 +398,7 @@ class AssemblyExportTests(unittest.TestCase):
                 self.assertFalse((case/"out").exists())
 
     def test_rejected_saved_identity_does_not_overwrite_preexisting_output(self):
-        rows = [(ref, "FIT", "machine") for ref in ("U1", "J1", "R1", "R2", "C1", "C2", "C3", "C4")]
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
         case = self.root/"prior-output"
         with self.assertRaisesRegex(ValueError, "保存 PCB 的位号、Unique ID"):
             self.export(case, rows, timer_candidate=True, preserve_output=True,
@@ -386,6 +420,120 @@ class AssemblyExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "进入 CAM 前"):
                 self.export(case, MIXED)
         self.assertFalse((case/"out").exists())
+
+    def test_timer_actual_saved_pose_mismatch_never_reaches_cam_with_old_expected_positions(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        for name, field, saved_value, observed_field, diagnostic in (
+            ("x", "x", 101, "x", "X"),
+            ("y-mirror", "y", -50, "y", "Y"),
+            ("rotation", "angle", 90, "angle", "旋转"),
+            ("side", "layerId", 1, "layer", "面别"),
+        ):
+            for modern in (False, True):
+                case = self.root/f"saved-{name}-{modern}"
+
+                def observe_same_wrong_pose(poses):
+                    return [p | {observed_field: saved_value} if p["ref"] == "U1" else p for p in poses]
+
+                with self.subTest(case=case), self.assertRaisesRegex(
+                        ValueError, f"U1 保存 PCB 的装配位姿与方案不符：{diagnostic}"):
+                    self.export(case, rows, bottom=True, timer_candidate=True, include_poses=modern,
+                                saved_pose_changes={"U1": {field: saved_value}},
+                                observed_poses=observe_same_wrong_pose)
+                self.assertFalse((case/"out").exists())
+
+    def test_same_xy_opposite_faces_and_equivalent_angles_survive_reordering(self):
+        def equivalent(poses):
+            result = []
+            for pose in reversed(poses):
+                pose = dict(pose)
+                if pose["ref"] == "J1":
+                    pose["angle"] = 630
+                    del pose["object_id"]  # independently bound by the saved record and PCB netlist
+                result.append(pose)
+            return result
+
+        for modern in (False, True):
+            out, report = self.export(self.root/str(modern), MIXED, bottom=True, same_xy=True,
+                                      reorder=True, replacement="continuous", include_poses=modern,
+                                      saved_pose_changes={"J1": {"angle": -90}}, observed_poses=equivalent)
+            poses = {item["designator"]: item["pose"] for item in report["assembly"]["items"]}
+            self.assertEqual(poses["J1"], dict(x_nm=2540000, y_nm=1270000, layer="B", rotation_mdeg=270000))
+            self.assertEqual(poses["R9"], dict(x_nm=2540000, y_nm=1270000, layer="T", rotation_mdeg=0))
+            self.assertCountEqual(refs((out/"assembly-positions.tsv").read_bytes()), ["J1", "L4"])
+        case = self.root/"opposite-face-is-not-the-same-pose"
+        with self.assertRaisesRegex(ValueError, "R9 保存 PCB 的装配位姿与方案不符：面别"):
+            self.export(case, MIXED, bottom=True, same_xy=True, include_poses=False,
+                        saved_pose_changes={"R9": {"layerId": 2}})
+        self.assertFalse((case/"out").exists())
+        case = self.root/"unsupported-native-layer"
+        with self.assertRaisesRegex(ValueError, "原生层或锁状态无效"):
+            self.export(case, MIXED, bottom=True, include_poses=False, saved_pose_changes={"J1": {"layerId": 3}})
+        self.assertFalse((case/"out").exists())
+
+    def test_exact_saved_position_tolerance_does_not_round_an_outside_value_in(self):
+        self.export(self.root/"inside", MIXED, bottom=True, include_poses=False,
+                    saved_pose_changes={"J1": {"x": 100.01968}})  # 499.872 nm
+        case = self.root/"outside"
+        with self.assertRaisesRegex(ValueError, "J1 保存 PCB 的装配位姿与方案不符：X"):
+            self.export(case, MIXED, bottom=True, include_poses=False, preserve_output=True,
+                        saved_pose_changes={"J1": {"x": 100.01969}})  # 500.126 nm
+        self.assertEqual({p.name: p.read_bytes() for p in (case/"out").iterdir()}, {"original.txt": b"keep"})
+
+    def test_excluded_assembly_parts_still_need_saved_pose_before_cam(self):
+        for ref, wrong, diagnostic in (("R9", {"x": 8}, "X"), ("C2", {"angle": 180}, "旋转"),
+                                        ("TP3", {"layerId": 2}, "面别")):
+            case = self.root/ref
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, f"{ref} 保存 PCB 的装配位姿.*{diagnostic}"):
+                self.export(case, MIXED, include_poses=False, saved_pose_changes={ref: wrong})
+            self.assertFalse((case/"out").exists())
+
+    def test_current_without_poses_uses_only_proven_saved_generation(self):
+        self.export(self.root/"current-complete", MIXED, bottom=True, replacement="proven", include_poses=False)
+        for how, record in (("unproven-attr", "ATTR"), ("unproven-pad", "PAD_NET")):
+            case = self.root/how
+            with self.subTest(how=how), self.assertRaisesRegex(ValueError, f"外置 {record} 没有当前代归属证据"):
+                self.export(case, MIXED, bottom=True, replacement=how, include_poses=False)
+            self.assertFalse((case/"out").exists())
+        case = self.root/"incomplete-saved"
+        with self.assertRaisesRegex(ValueError, "位姿需要明确的有限数值"):
+            self.export(case, MIXED, bottom=True, include_poses=False, saved_pose_changes={"J1": {"x": None}})
+        self.assertFalse((case/"out").exists())
+
+    def test_same_version_when_present_exported_poses_need_complete_matching_fields(self):
+        cases = (
+            ("null", lambda poses: None, "缺少原生导出位姿行"),
+            ("short", lambda poses: poses[1:], "导出位姿未完整覆盖"),
+            ("duplicate", lambda poses: poses+[poses[0]], "导出位号重复"),
+            ("uid", lambda poses: [poses[0] | {"object_id": "native:previous"}, *poses[1:]], "导出位姿身份"),
+        )
+        for name, edit in (("x", {"x": 100.002}), ("angle", {"angle": 90}), ("side", {"layer": 1}),
+                           ("lock", {"locked": True})):
+            # X is still well inside the scheme tolerance; export-vs-saved has its own tighter limit.
+            cases += ((name, lambda poses, edit=edit: [poses[0] | edit, *poses[1:]], "导出位姿、原生层或锁状态"),)
+        for name, observed, diagnostic in cases:
+            case = self.root/name
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, diagnostic):
+                self.export(case, MIXED, bottom=True, observed_poses=observed)
+            self.assertFalse((case/"out").exists())
+
+    def test_old_sealed_pose_export_cannot_attest_unchanged_pose_on_new_save(self):
+        case = self.root/"old-export"
+        with self.assertRaisesRegex(ValueError, "装配声明格式、候选版本或变体不符"):
+            self.export(case, MIXED, bottom=True, prior_export=True)
+        self.assertFalse((case/"out").exists())
+
+    def test_independent_post_cam_check_rejects_old_positions_after_valid_current_save(self):
+        previous_out, previous_report = self.export(self.root/"before", MIXED, bottom=True, bottom_x=100)
+        previous_raw = (previous_out/"positions.tsv").read_bytes()
+        case = self.root/"after"
+        with self.assertRaisesRegex(ValueError, "J1 贴装坐标、面或旋转不符"):
+            self.export(case, MIXED, bottom=True, bottom_x=101,
+                        cam_position_change=("101mil\t1270um\tB", "2.54mm\t1270um\tB"))
+        self.assertEqual((case/"out"/"positions.tsv").read_bytes(), previous_raw)
+        self.assertEqual(set(p.name for p in (case/"out").iterdir()), set(fabrication.FILES.values()))
+        self.assertNotEqual(project.digest(project.snapshot(case/"candidate"/"project")),
+                            previous_report["fingerprint"])
 
     def test_missing_declaration_or_wrong_native_identity_or_version_block_before_export(self):
         for kwargs in (dict(stale=True), dict(swap=True), dict(missing=True)):
