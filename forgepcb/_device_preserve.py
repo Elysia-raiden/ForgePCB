@@ -1,6 +1,7 @@
 """Write-time equivalence for the DEVICE projection that emit actually replaces."""
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException
+from hashlib import sha256
 import json
 import math
 
@@ -35,16 +36,25 @@ def decode(text):
         raise ValueError("DEVICE 保全 UNKNOWN：原始记录不是唯一有效的 JSON") from None
 
 
-def encode(value, ordinary):
-    """Write the original number tokens; preserve unreferenced DEVICE data too."""
+def encode(value, ordinary, *, canonical=False):
+    """Preserve numeric tokens on output or canonicalize them exactly for equality."""
     if type(value) is _Real:
-        return value.token
+        if not canonical:
+            return value.token
+        sign, digits, exponent = Decimal(value.token).as_tuple()
+        full = "".join(map(str, digits))
+        significant = full.rstrip("0")
+        exponent = exponent + len(full) - len(significant) if significant else 0
+        # Even an integral decimal stays distinct from a JSON integer.
+        return f"{'-' if sign else ''}{significant or '0'}e{exponent}"
     if type(value) is _NegativeZero:
         return "-0"
     if type(value) is dict:
-        return "{" + ",".join(ordinary(k) + ":" + encode(v, ordinary) for k, v in value.items()) + "}"
+        keys = sorted(value) if canonical else value
+        return "{" + ",".join(ordinary(k) + ":" + encode(value[k], ordinary, canonical=canonical)
+                              for k in keys) + "}"
     if type(value) is list:
-        return "[" + ",".join(encode(v, ordinary) for v in value) + "]"
+        return "[" + ",".join(encode(v, ordinary, canonical=canonical) for v in value) + "]"
     return ordinary(value)
 
 
@@ -149,13 +159,41 @@ def _projections(doc, meta, side, ref):
     )
 
 
+@dataclass(frozen=True)
+class _Pairs:
+    # A read-only projection: repeated keys cannot conceal an earlier reference.
+    items: list
+
+
 def _mentions(value, identities):
-    if type(value) is str:
-        return not identities.isdisjoint(value.split("|"))
-    if type(value) is list:
-        return any(_mentions(item, identities) for item in value)
-    if type(value) is dict:
-        return any(_mentions(k, identities) or _mentions(item, identities) for k, item in value.items())
+    """Exact leaves, with one explicit embedded JSON object/array per branch."""
+    pending = [(value, True)]
+    while pending:
+        item, embedded = pending.pop()
+        if type(item) is str:
+            if item in identities:
+                return True
+            entry, sep, library = item.partition("|")
+            # The documented project-library source form is entry|library.
+            if (sep and entry in identities and library and "|" not in library
+                    and not any(c.isspace() for c in library)):
+                return True
+            if not embedded or not item.lstrip().startswith(("{", "[")):
+                continue
+            try:
+                decoded = json.loads(item, object_pairs_hook=_Pairs, parse_constant=_not_finite,
+                                     parse_int=lambda _: None, parse_float=lambda _: None)
+            except ValueError:
+                continue  # No explicit JSON structure, e.g. a display note.
+            except RecursionError:
+                raise ValueError("DEVICE 保全 UNKNOWN：编码扩展嵌套过深，旧身份归属不明") from None
+            pending.append((decoded, False))
+        elif type(item) is list:
+            pending.extend((child, embedded) for child in item)
+        elif type(item) in (dict, _Pairs):
+            entries = item.items() if type(item) is dict else item.items
+            for key, child in entries:
+                pending.extend(((key, embedded), (child, embedded)))
     return False
 
 
@@ -179,15 +217,131 @@ def verify(sch, pcb, pcb_meta, ref):
             raise _unknown(zone + " 数值不能无损通过普通 JSON 读写", "SCH_PAGE/PCB", ref)
 
 
-def verify_ownership(doc, renamed, ref):
-    # Recheck the final local envelope after a known header ID was rebound.
-    meta = metadata(doc, "PCB", ref)
+def library_digest(doc, meta, side, ref):
+    # Local equality receipt, not vendor authentication. Do not round any
+    # actual value or collapse an integer, decimal or Boolean into another.
+    projected = dict(_projections(doc, meta, side, ref))
+    try:
+        raw = encode(projected, lambda v: json.dumps(v, ensure_ascii=True, allow_nan=False), canonical=True)
+        return sha256(raw.encode("ascii")).hexdigest()
+    except (DecimalException, ValueError, OverflowError, RecursionError):
+        raise _unknown("DEVICE 投影无法精确核对", side, ref) from None
+
+
+def verify_library(doc, expected, renamed, side, ref):
+    meta = metadata(doc, side, ref)
+    if library_digest(doc, meta, side, ref) != expected.library_sha256:
+        raise _unknown("交付同 UUID 的 DEVICE 内容与已核原件不符", side, ref)
+    if (meta.get("title") != expected.name
+            or any(meta["attributes"].get(k) != expected.name for k in ("Name", "Value"))):
+        raise _unknown("交付 DEVICE 受管名称/值与已核输入不符", side, ref)
     if renamed:
-        for zone, item in _projections(doc, meta, "PCB", ref):
+        for zone, item in _projections(doc, meta, side, ref):
             if _mentions(item, renamed):
-                raise _unknown(zone + " 可能仍引用即将替换的 UUID，归属不明", "PCB", ref)
+                raise _unknown(zone + " 可能仍引用即将替换的 UUID，归属不明", side, ref)
 
 
 def sync(meta, value):
     meta["attributes"].update(Value=value, Name=value)
     meta["title"] = value
+
+
+@dataclass(frozen=True)
+class InstanceDevice:
+    """Expected output, frozen from a particular instance's original library."""
+    original: str
+    uuid: str
+    inline: bool
+    name: str
+    source: str
+    library_sha256: str
+
+
+def _device_name(value, side, ref):
+    if value is None:
+        # The producer can omit the field (or emit an unbound null).
+        return None
+    if type(value) is not str:
+        raise _unknown("COMPONENT.attrs.DeviceName 形态无效", side, ref)
+    hint = value.lstrip()
+    if not hint.startswith(("{", "[")):
+        return None  # A plain display name does not name a library document.
+    try:
+        fields = json.loads(hint, object_pairs_hook=unique_object, parse_constant=_not_finite)
+    except json.JSONDecodeError:
+        if hint.startswith("["):
+            return None  # E.g. "[0603] Resistor", not a JSON identity.
+        raise _unknown("COMPONENT.attrs.DeviceName 结构无效", side, ref) from None
+    except (ValueError, RecursionError):
+        raise _unknown("COMPONENT.attrs.DeviceName 结构无效或键重复", side, ref) from None
+    if (type(fields) is not dict or "uuid" not in fields or fields.keys() - {"uuid", "name", "source"}
+            or any(k in fields and type(fields[k]) is not str for k in ("name", "source"))
+            or (fields["uuid"] not in (None, "") and not _text(fields["uuid"]))):
+        raise _unknown("COMPONENT.attrs.DeviceName 含未知字段、类型或身份", side, ref)
+    return fields
+
+
+def admit_instance(native, original, uuid, name, side, ref, *, library):
+    if type(native) is not dict:
+        raise _unknown("COMPONENT.attrs 不是对象", side, ref)
+    inline = "Device" in native
+    if inline and (not _text(native["Device"]) or native["Device"] != original):
+        raise _unknown("COMPONENT.attrs.Device 与本侧外置 Device 原生归属不符", side, ref)
+    described = _device_name(native.get("DeviceName"), side, ref)
+    if described is not None and described["uuid"] not in (None, "", original):
+        raise _unknown("COMPONENT.attrs.DeviceName.uuid 与本侧外置 Device 原生归属不符", side, ref)
+    return InstanceDevice(original, uuid, inline, name, described.get("source", "") if described else "", library)
+
+
+def other_instance_claims(native):
+    """Only recognize known UUID-bearing fields on an otherwise unbound instance."""
+    if type(native) is not dict:
+        return ()
+    try:
+        bound = _device_name(native.get("DeviceName"), "PCB", "")
+    except ValueError:
+        bound = None
+    return native.get("Device"), bound.get("uuid") if bound else None
+
+
+def write_instance(native, expected):
+    if expected.inline:
+        native["Device"] = expected.uuid
+    native["DeviceName"] = json.dumps(
+        dict(uuid=expected.uuid, name=expected.name, source=expected.source), separators=(",", ":"),
+        ensure_ascii=True)
+
+
+def verify_instance(native, outer, expected, side, ref, *, renamed):
+    if outer != expected.uuid:
+        raise _unknown("交付外置 ATTR.Device 未指向该器件的 DEVICE", side, ref)
+    if type(native) is not dict or (expected.inline and "Device" not in native):
+        raise _unknown("交付缺少原有 COMPONENT.attrs.Device 声明", side, ref)
+    if "Device" in native and native["Device"] != expected.uuid:
+        raise _unknown("交付 COMPONENT.attrs.Device 未指向该器件的 DEVICE", side, ref)
+    described = _device_name(native.get("DeviceName"), side, ref)
+    if (described is None or described.get("uuid") != expected.uuid
+            or described.get("name") != expected.name or described.get("source") != expected.source):
+        raise _unknown("交付 COMPONENT.attrs.DeviceName 的身份、名称或来源不符", side, ref)
+    if renamed and _mentions(expected.source, renamed):
+        raise _unknown("COMPONENT.attrs.DeviceName.source 仍可能引用旧 UUID，归属不明", side, ref)
+
+
+def verify_unpaired(doc, renamed):
+    """Do not change or reinterpret unrelated DEVICEs; only detect known old aliases in opaque data."""
+    if not renamed:
+        return
+    for i, (header, body) in enumerate(doc):
+        extra_header = {k: v for k, v in header.items() if k not in ("type", "id", "ticket")}
+        payload = body
+        if i == 0 and type(body) is dict:
+            payload = {k: v for k, v in body.items() if k not in ("docType", "uuid")}
+        elif header["type"] == "META" and type(body) is dict:
+            # These explicit display fields are not an identity declaration.
+            payload = {k: v for k, v in body.items() if k not in ("title", "attributes")}
+            attrs = body.get("attributes")
+            payload["attributes"] = ({k: v for k, v in attrs.items() if k not in ("Name", "Value")}
+                                     if type(attrs) is dict else attrs)
+        if _mentions(extra_header, renamed) or _mentions(payload, renamed):
+            area = "DOCHEAD" if i == 0 else "内部记录"
+            raise _unknown(f"未配对 DEVICE 的{area}可能仍引用旧 UUID，归属不明", "PCB", "未绑定")

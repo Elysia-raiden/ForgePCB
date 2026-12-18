@@ -86,6 +86,7 @@ class PageLanding:
     path: str
     uuid: str | None
     bindings: tuple[Binding, ...]
+    devices: tuple[tuple[Binding, _device_preserve.InstanceDevice, _device_preserve.InstanceDevice], ...] = ()
 
 
 def encode(obj):
@@ -136,7 +137,7 @@ def properties(doc):
     return result
 
 
-def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
+def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None, _device_landings=None):
     doc = next(d for d in docs if d[0][1]["docType"] == domain)
     symbols = {d[0][1]["uuid"]: d for d in docs if d[0][1]["docType"] == "DEVICE"}
     instances = {h["id"]: b for h, b in doc if h["type"] == "COMPONENT"}
@@ -148,7 +149,12 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
     props = properties(doc)
     original_uuids = [d[0][1].get("uuid") for d in docs]
     original_refs = [(parent, attrs.get("Device", {}).get("value")) for parent, attrs in props.items()]
-    devices, renamed = [], set()
+    if domain == "PCB":
+        for parent, body in instances.items():
+            if "Designator" not in props.get(parent, {}) and type(body) is dict:
+                original_refs.extend((parent, uuid) for uuid in
+                                     _device_preserve.other_instance_claims(body.get("attrs")))
+    device_landings = {}
     for parent, attrs in props.items():
         # 图框和网络标志不作为器件。带位号的记录必须完整落入当前清单。
         if "Designator" not in attrs:
@@ -161,7 +167,8 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
             raise ValueError(f"生成器位号冲突：{ref}")
         used.add(ref)
         value = parts[ref]["value"]
-        device = symbols.pop(attrs.get("Device", {}).get("value"), None)
+        reference = attrs.get("Device", {}).get("value")
+        device = symbols.pop(reference, None) if type(reference) is str else None
         if device is None:
             raise ValueError(f"生成器设备引用缺失或重复：{ref}")
         meta = _device_preserve.metadata(device, domain, ref)
@@ -171,25 +178,28 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
             raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}，位号 {ref}）：原生文档 UUID 冲突")
         if meta["attributes"].get("Footprint") != attrs["Footprint"]["value"]:
             raise ValueError(f"封装引用不一致：{ref}")
+        native = instances[parent].get("attrs")
+        if domain == "PCB":
+            _device_preserve.verify(shared[ref], device, meta, ref)
+        expected = _device_preserve.admit_instance(
+            native, original, uuid, value, domain, ref,
+            library=_device_preserve.library_digest(device, meta, domain, ref))
+        device_landings[ref] = (binding, expected)
         if domain == "SCH_PAGE":
             attrs["Name"]["value"] = value
             shared[ref] = device
         else:
-            _device_preserve.verify(shared[ref], device, meta, ref)
             if original != uuid:
                 if any(obj != parent and identifier == original for obj, identifier in original_refs):
                     raise ValueError(f"DEVICE 保全 UNKNOWN（PCB，位号 {ref}）：旧 UUID 另有引用")
-                renamed.add(original)
             instances[parent]["locked"] = ref in plan.locked_mm
             # Only rebind the known UUID fields; retain PCB-owned row envelope,
             # save metadata and equivalent content rather than swapping documents.
             device[0][1]["uuid"] = uuid
             if device[0][0].get("id") == original:
                 device[0][0]["id"] = uuid
-            devices.append((ref, device))
         _device_preserve.sync(meta, value)
         # 原理图用独立 ATTR，PCB 用实例属性；若两种形式并存则同步更新。
-        native = instances[parent]["attrs"]
         for key, ident in (("Channel ID", binding.channel), ("Unique ID", binding.uid)):
             if domain == "SCH_PAGE" and key not in attrs:
                 raise ValueError(f"生成器缺少 {key} 属性：{ref}")
@@ -197,9 +207,8 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
                 attrs[key]["value"] = ident
             if domain == "PCB" or key in native:
                 native[key] = ident
-        uid = device[0][1]["uuid"]
-        attrs["Device"]["value"] = uid
-        instances[parent]["attrs"]["DeviceName"] = encode(dict(uuid=uid, name=value, source=""))
+        attrs["Device"]["value"] = uuid
+        _device_preserve.write_instance(native, expected)
         if "Value" in attrs:
             attrs["Value"]["value"] = value
         else:
@@ -211,14 +220,6 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
             doc.append((dict(type="ATTR", id=key, ticket=ticket), body))
     if used != bindings.keys():
         raise ValueError(f"生成器缺件：{sorted(bindings.keys()-used)}")
-    if devices:
-        # Judge uniqueness in the final namespace, not during a valid
-        # permutation of generator-local UUIDs between the two sides.
-        final_uuids = [d[0][1].get("uuid") for d in docs]
-        for ref, device in devices:
-            if final_uuids.count(device[0][1]["uuid"]) != 1:
-                raise ValueError(f"DEVICE 保全 UNKNOWN（PCB，位号 {ref}）：原生文档 UUID 冲突")
-            _device_preserve.verify_ownership(device, renamed, ref)
     for h, b in doc:
         if not b:
             continue
@@ -264,6 +265,65 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None):
             elif h["type"] == "META":
                 b.setdefault("folder", "")
 
+    _verify_devices(docs, domain, device_landings)
+    if _device_landings is not None:
+        _device_landings.update(device_landings)
+
+
+def _verify_devices(docs, domain, expected):
+    """Check final ownership, not just UUID presence (an old UUID can be reused)."""
+    definition = next(d for d in docs if d[0][1]["docType"] == domain)
+    uuids = defaultdict(list)
+    for device in docs:
+        uuid = device[0][1].get("uuid")
+        if type(uuid) is str:
+            uuids[uuid].append(device)
+    renamed = {want.original for _, want in expected.values() if want.original != want.uuid}
+    owned = {want.uuid for _, want in expected.values()}
+    instances = {}
+    for h, b in definition:
+        if h["type"] == "COMPONENT":
+            if h["id"] in instances:
+                raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}）：交付原生器件实例重复")
+            instances[h["id"]] = b
+    remaining = dict(expected)
+    attrs_by_parent = properties(definition)
+    for parent, attrs in attrs_by_parent.items():
+        if "Designator" not in attrs:
+            outer = attrs.get("Device", {}).get("value")
+            if type(outer) is str and outer in renamed:
+                raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}）：无归属的外置 Device 仍引用旧 UUID")
+            continue
+        ref = attrs["Designator"].get("value")
+        pair = remaining.pop(ref, None) if type(ref) is str else None
+        if pair is None or parent not in instances or type(instances[parent]) is not dict:
+            raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}）：交付器件归属不齐或重复")
+        binding, want = pair
+        native = instances[parent].get("attrs")
+        identity = native.get("Unique ID") if type(native) is dict and domain == "PCB" else (
+            attrs.get("Unique ID", {}).get("value"))
+        if identity != binding.uid:
+            raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}，位号 {binding.ref}）：交付稳定身份不符")
+        candidates = uuids[want.uuid]
+        if not candidates:
+            raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}，位号 {binding.ref}）：交付原生文档 UUID 缺失")
+        if len(candidates) != 1 or candidates[0][0][1]["docType"] != "DEVICE":
+            raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}，位号 {binding.ref}）：原生文档 UUID 冲突")
+        _device_preserve.verify_instance(native, attrs.get("Device", {}).get("value"), want, domain, ref,
+                                         renamed=renamed)
+        _device_preserve.verify_library(candidates[0], want, renamed, domain, ref)
+    if remaining:
+        raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}）：交付缺少绑定器件")
+    if renamed:
+        for parent, body in instances.items():
+            if "Designator" not in attrs_by_parent.get(parent, {}) and type(body) is dict:
+                claims = _device_preserve.other_instance_claims(body.get("attrs"))
+                if any(type(value) is str and value in renamed for value in claims):
+                    raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}）：无归属的内置 Device 仍引用旧 UUID")
+        for doc in docs:
+            uuid = doc[0][1].get("uuid")
+            if doc[0][1]["docType"] == "DEVICE" and (type(uuid) is not str or uuid not in owned):
+                _device_preserve.verify_unpaired(doc, renamed)
 
 
 def _check_render(doc, domain, bindings, locks):
@@ -387,11 +447,21 @@ def verify_pages(root, landings):
     if paths.keys() != {page.path for page in landings}:
         raise ValueError("原理图交付页路径覆盖与生成落点不符")
     declared = _page_members(landings)
+    pcb = {}
     for landing in landings:
         try:
-            _verify_page(_sch_page(sections(paths[landing.path], "SCH_PAGE", saved=True)), landing, declared)
+            docs = sections(paths[landing.path], "SCH_PAGE", saved=True, _exact_devices=bool(landing.devices))
+            _verify_page(_sch_page(docs), landing, declared)
+            if landing.devices:
+                _verify_devices(docs, "SCH_PAGE", {b.ref: (b, sch) for b, sch, _ in landing.devices})
+                pcb.update((b.ref, (b, board)) for b, _, board in landing.devices)
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             raise ValueError(f"原理图交付页 {landing.sheet}（{landing.path}）：{exc}") from exc
+    if pcb:
+        boards = [path for path in native_files(root) if path.suffix.lower() == ".epcb2"]
+        if len(boards) != 1:
+            raise ValueError("DEVICE 保全 UNKNOWN（PCB）：交付缺少唯一 PCB 文档")
+        _verify_devices(sections(boards[0], "PCB", saved=True, _exact_devices=True), "PCB", pcb)
 
 
 _DEVICE_ESCAPES = str.maketrans({"|": r"\u007c", "\u0085": r"\u0085",
@@ -434,9 +504,10 @@ def materialize_with_pages(stage: Path, dest: Path, circuit, *, plan=None):
         raise ValueError("生成器原理图页原生 UUID 重复")
     expected = {page.path: page for page in landings}
     declared = _page_members(landings)
-    shared, outputs = {}, {}
+    shared, outputs, sch_devices, pcb_devices = {}, {}, {}, {}
     for relative, domain, docs, bindings, sheet in documents:
-        bind(docs, domain, circuit["parts"], shared, plan, bindings, sheet=sheet)
+        bind(docs, domain, circuit["parts"], shared, plan, bindings, sheet=sheet,
+             _device_landings=sch_devices if domain == "SCH_PAGE" else pcb_devices)
         if domain == "SCH_PAGE":
             landing = expected[relative.as_posix()]
             try:
@@ -447,6 +518,8 @@ def materialize_with_pages(stage: Path, dest: Path, circuit, *, plan=None):
             outputs[relative] = "".join(_encode_document(d) for d in docs).encode("utf-8")
         except UnicodeError:
             raise ValueError("生成器文档包含无法写入的 Unicode 字符") from None
+    landings = tuple(PageLanding(p.sheet, p.path, p.uuid, p.bindings, tuple(
+        (b, sch_devices[b.ref][1], pcb_devices[b.ref][1]) for b in p.bindings)) for p in landings)
     shutil.copytree(stage, dest)
     for relative, content in outputs.items():
         (dest / relative).write_bytes(content)

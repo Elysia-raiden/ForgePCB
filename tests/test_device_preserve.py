@@ -71,6 +71,47 @@ def mutate(path, uuid, *, changes=None, token=None, extra=None, reverse=False, r
     path.write_bytes(b"".join(raw for d in docs for raw in d))
 
 
+def part_attrs(path, ref, update=None):
+    """Edit/read the attached raw COMPONENT and Device ATTR."""
+    docs = raw_docs(path)
+    main, = (d for d in docs if read_row(d[0])[1]["docType"] in ("SCH_PAGE", "PCB"))
+    rows = [read_row(raw) for raw in main]
+    parent, = (b["parentId"] for h,b in rows if h["type"] == "ATTR" and b.get("key") == "Designator"
+               and b.get("value") == ref)
+    which, = (i for i,(h,_) in enumerate(rows) if h["type"] == "COMPONENT" and h["id"] == parent)
+    device, = (i for i,(h,b) in enumerate(rows) if h["type"] == "ATTR" and b.get("parentId") == parent
+               and b.get("key") == "Device")
+    native, outer = rows[which][1]["attrs"], rows[device][1]
+    if update is not None:
+        update(native, outer)
+        main[which], main[device] = row(*rows[which]), row(*rows[device])
+        path.write_bytes(b"".join(raw for d in docs for raw in d))
+    return native, outer["value"]
+
+
+DISPLAY = "中 English\n||\u0085\u2028\u2029"
+
+
+def describe(uuid, name="unverified display", source=""):
+    return json.dumps(dict(uuid=uuid, name=name, source=source), ensure_ascii=True)
+
+
+def companion(path, addon):
+    """An independent inline library document, never a bound producer."""
+    path.write_bytes(path.read_bytes() + row({"type": "DOCHEAD"},
+                     {"docType": "DEVICE", "uuid": "unbound-companion"}) +
+                     row({"type": "META", "id": "META", "ticket": 1},
+                         {"attributes": {"preserved": [{"parentDevice": addon}]},
+                          "title": "decorative"}))
+
+
+def encoded_reference(identity):
+    # Both key and UUID value actually carry escapes *inside* the encoded object.
+    first = r"\u%04x" % ord(identity[0])
+    tail = json.dumps(identity[1:])[1:]
+    return r'{"data":[[{"\u0075uid":"' + first + tail + '}]],"notes":"' + identity + ' in notes"}'
+
+
 def extension(h, d, mh, m):
     h["stamp"] = {"Value": "not managed", "rank": [True, 1, "x"]}
     d["extension"] = {"uuid": "opaque-identifier", "ticket": 17}
@@ -250,6 +291,143 @@ class DeviceMaterializeTests(unittest.TestCase):
             mutate(path, uuid, changes=lambda h,d,mh,m: m.update(extension={"link": "b-Q2-1"}))
         self.rejected("归属不明")
 
+    def test_each_original_binding_synchronizes_all_three_forms(self):
+        for path, original in ((self.sch, "a-X9-0"), (self.pcb, "b-X9-0")):
+            part_attrs(path, "X9", lambda n,a: n.update(
+                Device=original, DeviceName=describe(original, source="source:" + DISPLAY)))
+        before = snapshot(self.stage)
+        paths, landings = emit.materialize_with_pages(self.stage, self.dest, self.circuit, plan=self.plan)
+        for path in paths:
+            native, outer = part_attrs(path, "X9")
+            self.assertEqual((outer, native["Device"]), ("a-X9-0", "a-X9-0"))
+            self.assertEqual(json.loads(native["DeviceName"]),
+                             {"uuid": "a-X9-0", "name": "Reviewed name", "source": "source:" + DISPLAY})
+        emit.verify_pages(self.dest, landings)
+        self.assertEqual(snapshot(self.stage), before)
+
+    def test_plain_display_equal_to_another_uuid_is_not_a_claim(self):
+        part_attrs(self.sch, "X9", lambda n,a: n.update(DeviceName="b-X9-0"))
+        part_attrs(self.pcb, "X9", lambda n,a: n.update(DeviceName="[0603] " + DISPLAY))
+        for path in emit.materialize(self.stage, self.dest, self.circuit, plan=self.plan):
+            native, outer = part_attrs(path, "X9")
+            self.assertNotIn("Device", native)
+            self.assertEqual((outer, json.loads(native["DeviceName"])),
+                             ("a-X9-0", {"uuid": "a-X9-0", "name": "Reviewed name", "source": ""}))
+
+    def test_original_forms_cannot_disagree_or_hide_ambiguous_data(self):
+        for path, local in ((self.sch, "a-X9-0"), (self.pcb, "b-X9-0")):
+            for key, bad, reason in (
+                ("Device", "sensitive-raw-value", r"attrs\.Device 与本侧"),
+                ("Device", False, r"attrs\.Device 与本侧"),
+                ("Device", None, r"attrs\.Device 与本侧"),
+                ("DeviceName", describe("sensitive-raw-value"), r"DeviceName\.uuid"),
+                ("DeviceName", '{"uuid":"sensitive-raw-value","\\u0075uid":"'+local+'"}', "键重复"),
+                ("DeviceName", '{"uuid":"'+local+'","extra":{"source":"sensitive-raw-value"}}', "未知字段"),
+                ("DeviceName", '{"uuid":"'+local+'","source":{"link":"sensitive-raw-value"}}', "未知字段"),
+                ("DeviceName", {"uuid": local}, "形态无效"),
+                ("DeviceName", "[{}]", "未知字段"),
+            ):
+                with self.subTest(path=path, key=key, reason=reason):
+                    self.reset()
+                    part_attrs(path, "X9", lambda n,a: n.update({key: bad}))
+                    self.rejected(reason)
+
+    def test_unpaired_nested_alias_rejected_but_unrelated_device_retained(self):
+        companion(self.pcb, {"unrelated-key": ["b-X9-0"]})
+        self.rejected("未配对 DEVICE.*旧 UUID")
+        self.reset()
+        companion(self.pcb, {"unrelated-key": ["unbound-companion", "b-X9-00"]})
+        before = snapshot(self.stage)
+        _, board = emit.materialize(self.stage, self.dest, self.circuit, plan=self.plan)
+        self.assertEqual(snapshot(self.stage), before)
+        record, = [d for d in raw_docs(board) if read_row(d[0])[1].get("uuid") == "unbound-companion"]
+        self.assertEqual(read_row(record[1])[1]["attributes"]["preserved"],
+                         [{"parentDevice": {"unrelated-key": ["unbound-companion", "b-X9-00"]}}])
+
+    def test_encoded_reference_requires_exact_decoded_identity_not_display_text(self):
+        dangling = encoded_reference("b-X9-0")
+        similar = encoded_reference("b-X9-01")
+        self.assertEqual(json.loads(dangling)["data"][0][0], {"uuid": "b-X9-0"})
+
+        def attach(encoded):
+            def apply(h,d,mh,m):
+                m["attributes"]["embedded-extension"] = {"native": [encoded, similar],
+                    "notes": ["description includes b-X9-0", "b-X9-0-suffix", "prefix|b-X9-0"]}
+            return apply
+
+        for path, uuid in ((self.sch, "a-X9-0"), (self.pcb, "b-X9-0")):
+            mutate(path, uuid, changes=attach(dangling))
+        self.rejected("META.attributes.*归属不明")
+        self.reset()
+        companion(self.pcb, [[dangling]])
+        self.rejected("未配对 DEVICE.*归属不明")
+        self.reset()
+        for path, uuid in ((self.sch, "a-X9-0"), (self.pcb, "b-X9-0")):
+            mutate(path, uuid, changes=attach(similar))
+        companion(self.pcb, [[similar, "description includes b-X9-0"]])
+        before = snapshot(self.stage)
+        paths, landings = emit.materialize_with_pages(self.stage, self.dest, self.circuit, plan=self.plan)
+        emit.verify_pages(self.dest, landings)
+        self.assertEqual(snapshot(self.stage), before)
+        for path in paths:
+            dev, = (d for d in raw_docs(path) if read_row(d[0])[1].get("uuid") == "a-X9-0")
+            kept = read_row(dev[1])[1]["attributes"]["embedded-extension"]
+            self.assertEqual(kept["native"], [similar, similar])
+            self.assertEqual(kept["notes"],
+                             ["description includes b-X9-0", "b-X9-0-suffix", "prefix|b-X9-0"])
+
+    def test_saved_device_content_keeps_framing_and_legal_lexical_normalization(self):
+        values = ["ASCII", "中文", "ordinary\nline", "a||b", "\u0085", "\u2028", "\u2029"]
+        def ext(h,d,mh,m):
+            h["samples"] = values
+            m["nested"] = {"values": values, "number": "RAW-NUMBER"}
+
+        mutate(self.sch, "a-X9-0", changes=ext, token=b"0.125")
+        mutate(self.pcb, "b-X9-0", changes=ext, token=b"1.25e-1")
+        paths, landings = emit.materialize_with_pages(self.stage, self.dest, self.circuit, plan=self.plan)
+        emit.verify_pages(self.dest, landings)
+        pcb = paths[-1]
+        dev = next(d for d in raw_docs(pcb) if read_row(d[0])[1]["docType"] == "DEVICE")
+        self.assertEqual(read_row(dev[0])[0]["samples"], values)
+        self.assertEqual(read_row(dev[1], parse_float=Decimal)[1]["nested"],
+                         {"values": values, "number": Decimal("0.125")})
+        def normalize(h,d,mh,m):
+            d.update(client="other-writer", updateTime=321, version="321")
+            m["nested"] = {"number": "RAW-NUMBER", "values": values}
+        mutate(pcb, "a-X9-0", changes=normalize, token=b"0.1250", reverse=True)
+        emit.verify_pages(self.dest, landings)
+        mutate(pcb, "a-X9-0", changes=normalize, token=b"0.125000000000000000000001")
+        with self.assertRaisesRegex(ValueError, r"同 UUID 的 DEVICE 内容"):
+            emit.verify_pages(self.dest, landings)
+
+    def test_saved_valid_uuid_permutation_can_never_hide_wrong_owner(self):
+        sch2 = self.stage/"schematic/z.esch2"
+        fragment(sch2, ["Q2"])
+        fragment(self.pcb, ["X9", "Q2"])
+        mutate(self.sch, "a-X9-0", rename="b-Q2-1")
+        mutate(sch2, "z-Q2-0", rename="b-X9-0")
+        plan = emit.Plan((*self.plan.pages, emit.Page("other", (emit.Binding("Q2", "uid-z", "channel-z"),))),
+                         {}, None, None)
+        self.circuit["parts"]["Q2"] = {"value": "second"}
+        for ref in ("X9", "Q2"):
+            part_attrs(self.pcb, ref, lambda n,a: n.update(Device=a["value"]))
+        paths, landings = emit.materialize_with_pages(self.stage, self.dest, self.circuit, plan=plan)
+        emit.verify_pages(self.dest, landings)
+        pcb = paths[-1]
+        self.assertEqual(part_attrs(pcb, "X9")[0]["Device"], "b-Q2-1")
+        self.assertEqual(part_attrs(pcb, "Q2")[0]["Device"], "b-X9-0")
+        part_attrs(pcb, "X9", lambda n,a: n.pop("Device"))
+        with self.assertRaisesRegex(ValueError, r"缺少原有 COMPONENT.attrs.Device"):
+            emit.verify_pages(self.dest, landings)
+        # The library UUID set is exact, but all representations now point
+        # to the other already existing owner's DEVICE.
+        part_attrs(pcb, "X9", lambda n,a: (n.update(Device="b-X9-0",
+                   DeviceName=describe("b-X9-0", "Reviewed name")), a.update(value="b-X9-0")))
+        self.assertEqual({read_row(d[0])[1]["uuid"] for d in raw_docs(pcb)
+                          if read_row(d[0])[1]["docType"] == "DEVICE"}, {"b-X9-0", "b-Q2-1"})
+        with self.assertRaisesRegex(ValueError, r"交付外置 ATTR.Device 未指向"):
+            emit.verify_pages(self.dest, landings)
+
     def reset_extra_page(self):
         sch2 = self.stage/"schematic/z.esch2"
         fragment(sch2, ["Q2"])
@@ -394,6 +572,175 @@ class DeviceBuilderTests(unittest.TestCase):
                 case.tables()
                 self.assertEqual(set(fabrication.assembly(case.out, case.result())),
                                  {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    def test_both_modes_refuse_original_identity_and_unpaired_conflicts_before_effects(self):
+        for deferred in (False, True):
+            for mode, reason in (("inline", r"attrs\.Device 与本侧"),
+                                 ("structure", r"DeviceName\.uuid 与本侧"),
+                                 ("duplicate", "键重复"),
+                                 ("extra", "未知字段"),
+                                 ("unpaired", "未配对 DEVICE.*旧 UUID"),
+                                 ("encoded", "META.attributes.*归属不明"),
+                                 ("encoded-unpaired", "未配对 DEVICE.*旧 UUID")):
+                with self.subTest(deferred=deferred, mode=mode):
+                    case = self.case
+                    case.set_case()
+                    kept = case.out/"existing-notes.txt"
+                    kept.write_bytes(b"keep")
+                    ref = case.ref["uid-b"]
+
+                    def customize(stage):
+                        board = stage/"b.epcb2"
+                        if mode == "inline":
+                            part_attrs(board, ref, lambda n,a: n.update(Device="device:uid-1"))
+                        elif mode == "structure":
+                            part_attrs(board, ref, lambda n,a: n.update(DeviceName=describe("device:uid-1")))
+                        elif mode == "duplicate":
+                            part_attrs(board, ref, lambda n,a: n.update(DeviceName=
+                                '{"uuid":"device:uid-1","uuid":"device:uid-b"}'))
+                        elif mode == "extra":
+                            part_attrs(board, ref, lambda n,a: n.update(DeviceName=
+                                '{"uuid":"device:uid-b","extra":{"unreviewed":"sensitive-raw-value"}}'))
+                        else:
+                            sch = stage/"s-a.esch2"
+                            if mode == "encoded":
+                                def same_extension(h,d,mh,m):
+                                    m["attributes"]["nested"] = [encoded_reference("device:uid-b"),
+                                                                 encoded_reference("device:uid-b-longer")]
+                                mutate(board, "device:uid-b", changes=same_extension)
+                                mutate(sch, "device:uid-b", changes=same_extension, rename="sch-uid-b")
+                            else:
+                                alias = encoded_reference("device:uid-b") if mode == "encoded-unpaired" else (
+                                    {"container": "device:uid-b"})
+                                companion(board, [alias])
+                                mutate(sch, "device:uid-b", rename="sch-uid-b")
+
+                    effects, generator, copy = self._edges(customize)
+                    with (patch.object(case, "generator", side_effect=generator),
+                          patch.object(case, "client", wraps=case.client) as reopen,
+                          patch.object(emit, "materialize_with_pages", side_effect=copy),
+                          self.assertRaisesRegex(ValueError, f"DEVICE 保全 UNKNOWN.*{reason}") as caught):
+                        case.run_join(escape=None, defer_ground=deferred)
+                    reopen.assert_not_called()
+                    self.assertNotIn("sensitive-raw-value", str(caught.exception))
+                    self.assertEqual((effects["native"], effects["copy"]), ([], [False]))
+                    self.assertEqual(len(effects["source"]), 1)
+                    self.assertEqual(*effects["source"][0])
+                    self.assertEqual(list(case.out.iterdir()), [kept])
+                    self.assertEqual(kept.read_bytes(), b"keep")
+
+    @unittest.skipUnless(NODE, "需要 Node.js 执行真实覆铜脚本")
+    def test_actual_builder_both_modes_sync_three_forms_and_saved_owner(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                case = self.case
+                case.set_case(rename=deferred)
+                ref = case.ref["uid-b"]
+
+                def customize(stage):
+                    sch = stage/"s-a.esch2"
+                    mutate(sch, "device:uid-b", rename="sch-owned-uid-b")
+                    part_attrs(sch, ref, lambda n,a: n.update(Device=a["value"], DeviceName="old display"))
+                    part_attrs(stage/"b.epcb2", ref, lambda n,a: n.update(
+                        Device=a["value"], DeviceName=describe(a["value"], source=DISPLAY)))
+                    companion(stage/"b.epcb2", "device:uid-b-longer")
+
+                effects, generator, copy = self._edges(customize, node=True)
+                with (patch.object(case, "generator", side_effect=generator),
+                      patch.object(emit, "materialize_with_pages", side_effect=copy)):
+                    result = case.run_join(escape=None, defer_ground=deferred)
+                    if deferred:
+                        self.assertIsInstance(result, builder.PendingGroundBuild)
+                        self.assertFalse(case.final.exists())
+                        frozen = project.snapshot(case.out/"project")
+                        pinned, evidence = case.late_ground("actual-fill")
+                        result = result.complete(metrology=pinned, ground_evidence=evidence)
+                        self.assertEqual(project.snapshot(case.out/"project"), frozen)
+                self.assertTrue(case.final.is_file())
+                self.assertEqual(result["ground_audit"]["physical"]["status"], "PASS")
+                self.assertEqual(effects["copy"], [True])
+                self.assertEqual(len(effects["source"]), 1)
+                self.assertEqual(*effects["source"][0])
+                self.assertEqual([n for n in effects["node"] if n in ("create", "save")], ["create", "save"])
+                for filename, source in (("s-a.esch2", ""), ("b.epcb2", DISPLAY)):
+                    actual = case.out/"project"/filename
+                    native, outer = part_attrs(actual, ref)
+                    self.assertEqual((outer, native["Device"]), ("sch-owned-uid-b", "sch-owned-uid-b"))
+                    self.assertEqual(json.loads(native["DeviceName"]),
+                                     {"uuid": "sch-owned-uid-b", "name": "equal", "source": source})
+                    self.assertEqual(len([d for d in raw_docs(actual)
+                                          if read_row(d[0])[1].get("uuid") == outer]), 1)
+                case.tables()
+                self.assertEqual(set(fabrication.assembly(case.out, case.result())),
+                                 {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    def test_saved_copy_owning_mismatch_cannot_become_pending_or_publish(self):
+        for deferred in (False, True):
+            for remove in (False, True):
+                with self.subTest(deferred=deferred, remove=remove):
+                    case = self.case
+                    case.set_case()
+                    ref = case.ref["uid-b"]
+
+                    def customize(stage):
+                        mutate(stage/"s-a.esch2", "device:uid-b", rename="sch-owned-uid-b")
+                        part_attrs(stage/"b.epcb2", ref, lambda n,a: n.update(Device=a["value"]))
+
+                    def after_pour(path):
+                        self.assertEqual(part_attrs(path, ref)[0]["Device"], "sch-owned-uid-b")
+                        if remove:
+                            part_attrs(path, ref, lambda n,a: n.pop("Device"))
+                        else:
+                            part_attrs(path, ref, lambda n,a: n.update(Device="device:uid-1"))
+
+                    case.after_pour = after_pour
+                    effects, generator, copy = self._edges(customize)
+                    with (patch.object(case, "generator", side_effect=generator),
+                          patch.object(emit, "materialize_with_pages", side_effect=copy),
+                          self.assertRaisesRegex(ValueError, "交付缺少原有" if remove else
+                                                 "交付 COMPONENT.attrs.Device 未指向")):
+                        case.run_join(escape=None, defer_ground=deferred)
+                    self.assertEqual(effects["copy"], [True])
+                    self.assertEqual(len(effects["native"]), 1)
+                    self.assertEqual(*effects["source"][0])
+                    self.assertTrue((case.out/"project"/"b.epcb2").is_file())
+                    self.assertFalse(case.final.exists())
+                    self.assertFalse((case.out/"assembly-bom.tsv").exists())
+
+
+    def test_same_uuid_saved_library_substitution_cannot_deliver(self):
+        for deferred in (False, True):
+            for mode in ("symbol", "opaque"):
+                with self.subTest(deferred=deferred, mode=mode):
+                    case = self.case
+                    case.set_case()
+
+                    def add_sample(h,d,mh,m):
+                        m["extension"] = {"nested": [True, "original"]}
+
+                    def customize(stage):
+                        for name in ("s-a.esch2", "b.epcb2"):
+                            mutate(stage/name, "device:uid-b", changes=add_sample)
+
+                    def after_pour(path):
+                        def edit(h,d,mh,m):
+                            if mode == "symbol":
+                                m["attributes"]["Symbol"] = "sensitive-raw-value"
+                            else:
+                                m["extension"]["nested"][1] = "sensitive-raw-value"
+                        mutate(path, "device:uid-b", changes=edit)
+
+                    case.after_pour = after_pour
+                    effects, generator, copy = self._edges(customize)
+                    with (patch.object(case, "generator", side_effect=generator),
+                          patch.object(emit, "materialize_with_pages", side_effect=copy),
+                          self.assertRaisesRegex(ValueError, r"同 UUID 的 DEVICE 内容") as caught):
+                        case.run_join(escape=None, defer_ground=deferred)
+                    self.assertNotIn("sensitive-raw-value", str(caught.exception))
+                    self.assertEqual(effects["copy"], [True])
+                    self.assertEqual(len(effects["native"]), 1)
+                    self.assertEqual(*effects["source"][0])
+                    self.assertFalse(case.final.exists())
 
 
 if __name__ == "__main__":
