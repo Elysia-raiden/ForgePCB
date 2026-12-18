@@ -4,15 +4,17 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import json
+import math
 import os
 import stat
+from subprocess import TimeoutExpired
 from pathlib import Path
 import tempfile
 from threading import Lock
 from typing import Callable
 
 from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing
-from .probe import read, run
+from .probe import run
 
 
 def save(path, data):
@@ -60,12 +62,85 @@ def _check_ground_input(design):
             raise ValueError(f"覆铜构建保留选项：{field}.{reserved[0]}；不能由设计声明")
 
 
+def _generator_number(token, convert):
+    number = convert(token)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite generator number")
+    return number
+
+
+def _generator_json(raw, stage):
+    # The runner decodes stdout as UTF-8 with an optional BOM. Use the same
+    # decoding for report bytes rather than accepting JSON's UTF-16 inference.
+    try:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8-sig")
+        value = json.loads(raw, object_pairs_hook=nets.unique_object,
+                           parse_int=lambda token: _generator_number(token, int),
+                           parse_float=lambda token: _generator_number(token, float),
+                           parse_constant=lambda token: _generator_number(token, float))
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        # Duplicate names, decoder details, and input fragments are untrusted.
+        raise ValueError(f"生成器 {stage} 证据 UNKNOWN：需要键唯一且数值有限的合法 UTF-8 JSON") from None
+    if type(value) is not dict:
+        raise ValueError(f"生成器 {stage} 证据 UNKNOWN：顶层必须是对象")
+    return value
+
+
+def _generator_run(command, stage):
+    try:
+        return run(command)
+    except (OSError, UnicodeError, RuntimeError, TimeoutExpired):
+        # The generic runner can quote raw stdout/stderr on failure.
+        raise ValueError(f"生成器 {stage} 证据 UNKNOWN：未取得可读取的生成结果") from None
+
+
+def _generator_report(path):
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise ValueError("生成器 report 证据 UNKNOWN：未取得可读取的报告文件") from None
+    report = _generator_json(raw, "report")
+    fields = (("audit", "ok", bool), ("netcheck", "match", bool),
+              ("validate", "errors", int), ("drc", "errors", int), ("lint", "errors", int),
+              ("erc", "errors", int), ("pcb", "rats", int))
+
+    def field(section, key, expected):
+        part = report.get(section)
+        if type(part) is not dict:
+            raise ValueError(f"生成器 report 证据 UNKNOWN：{section} 必须是对象")
+        value = part.get(key)
+        if type(value) is not expected or (expected is int and value < 0):
+            kind = {bool: "布尔值", int: "非负整数", list: "数组"}[expected]
+            raise ValueError(f"生成器 report 证据 UNKNOWN：{section}.{key} 必须是{kind}")
+        return value
+
+    failed = []
+    for section, key, kind in fields:
+        value = field(section, key, kind)
+        if (value is False if kind is bool else value != 0):
+            failed.append(f"{section}.{key}")
+
+    for section, key in (("drc", "findings"), ("lint", "findings"),
+                         ("erc", "warnings"), ("validate", "warnings")):
+        for i, row in enumerate(field(section, key, list)):
+            # Rule records can have additional fields. The validator also
+            # emits text warnings; neither diagnostic style implies failure.
+            if not ((type(row) is dict and row)
+                    or (section == "validate" and type(row) is str and row.strip())):
+                raise ValueError(f"生成器 report 证据 UNKNOWN：{section}.{key}[{i}] 不是有效诊断")
+    if failed:
+        raise ValueError(f"生成器审查、连接或静态规则检查失败：{', '.join(failed)}")
+    return report
+
+
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
              *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
-    geometry = json.loads(run([*build, str(tmp/"shape.json"), "--geometry"]))
+    geometry = _generator_json(_generator_run([*build, str(tmp/"shape.json"), "--geometry"],
+                                             "geometry"), "geometry")
     design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd else geometry)
     _check_ground_input(design)
     build_binding.check_inputs(design, constraints)
@@ -90,12 +165,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     save(tmp/"design.json", design)
     build.append(str(tmp/"design.json"))
     run([*build, "--plan"])
-    run([*build, "--report", str(tmp/"report.json"), "--quiet"])
-    review = read(tmp/"report.json")
-    if (not review["audit"]["ok"] or not review["netcheck"]["match"] or review["validate"]["errors"]
-            or review["drc"]["errors"] or review["lint"]["errors"] or review["erc"]["errors"]
-            or review["pcb"]["rats"] != 0):
-        raise ValueError("生成器审查、连接或静态规则检查失败")
+    review_path = tmp/"report.json"
+    _generator_run([*build, "--report", str(review_path), "--quiet"], "report")
+    review = _generator_report(review_path)
     files, landings = emit.materialize_with_pages(stage, dest, circuit, plan=emit_plan)
     if _page_landings is not None:
         _page_landings.extend(landings)
