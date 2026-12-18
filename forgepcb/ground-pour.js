@@ -63,7 +63,21 @@ function nativeRows(netlist) {
       typeof netlist.components !== "object" || Array.isArray(netlist.components)) {
     throw Error("覆铜目标缺少当前原生网表");
   }
-  return Object.values(netlist.components);
+  const rows = Object.values(netlist.components);
+  const record = value => value && typeof value === "object" && !Array.isArray(value);
+  const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+  // 键本身就是逐件原生脚号；任何条目不一致都不能靠另一条正确端点放行。
+  for (const row of rows) {
+    const pins = record(row) && own(row, "pinInfoMap") && row.pinInfoMap;
+    if (!record(pins)) throw Error("PCB 原生网表的引脚映射无效");
+    for (const [key, pin] of Object.entries(pins)) {
+      if (!key || !record(pin) || !own(pin, "number") || pin.number !== key ||
+          !own(pin, "net") || typeof pin.net !== "string") {
+        throw Error("PCB 原生网表的引脚标识或网络格式不符");
+      }
+    }
+  }
+  return rows;
 }
 function groundEndpoint(rows, target) {
   const matches = rows.filter(row => row?.props?.["Unique ID"] === target.object_id);
