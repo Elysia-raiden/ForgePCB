@@ -11,6 +11,53 @@ const target = (() => {
 })();
 const defaultBottom = Object.prototype.hasOwnProperty.call(__args, "require_bottom_gnd");
 if (defaultBottom && (__args.require_bottom_gnd !== true || target)) throw Error("双面默认 GND 声明冲突");
+async function readNativeNetlist(api, label, side) {
+  let text;
+  try {
+    const file = await api.getNetlistFile(label, "JLCEDA");
+    text = await file?.text();
+  } catch {
+    throw Error(side + " 原生网表 读取失败");
+  }
+  if (typeof text !== "string") throw Error(side + " 原生网表 未返回文本");
+  const invalid = () => {throw Error(side + " 原生网表 JSON 格式无效");};
+  // 先扫描 JSON 结构：对象各自拥有键集合，数组只标记层级。合法 JSON 中，
+  // 对象内紧接冒号的字符串 token 才是键；其余语法交给原生解析器。
+  const frames = [];
+  for (let i = 0; i < text.length;) {
+    const token = text[i++];
+    if (token === "{") frames.push(new Set());
+    else if (token === "[") frames.push(null);
+    else if (token === "}") {
+      if (!frames.pop()) invalid();
+    } else if (token === "]") {
+      if (frames.pop() !== null) invalid();
+    } else if (token === '"') {
+      const start = i - 1;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === "\\") i++;
+        i++;
+      }
+      if (i >= text.length) invalid();
+      i++;
+      const keys = frames[frames.length - 1];
+      if (!keys) continue;
+      let next = i;
+      while (next < text.length && " \t\r\n".includes(text[next])) next++;
+      if (text[next] !== ":") continue;
+      let key;
+      // 只解码单个键 token；此时尚未解析对象，不会丢失任何键。
+      try { key = JSON.parse(text.slice(start, i)); }
+      catch { invalid(); }
+      if (keys.has(key)) throw Error(side + " 原生网表 JSON 对象键重复");
+      keys.add(key);
+    }
+  }
+  if (frames.length) invalid();
+  try { return JSON.parse(text); }
+  catch { invalid(); }
+}
+
 function nativeRows(netlist) {
   if (netlist?.version !== "2.0.0" || !netlist.components ||
       typeof netlist.components !== "object" || Array.isArray(netlist.components)) {
@@ -45,9 +92,7 @@ if ((await editor.waitForDocumentReady(tab)) !== true) throw Error("PCB 就绪�
 const {width, height} = __args;
 if (![width,height].every(v => Number.isFinite(v) && v > 100)) throw Error("板框尺寸无效");
 if (target || defaultBottom) {
-  const native = await eda.pcb_ManufactureData.getNetlistFile("board", "JLCEDA");
-  if (!native) throw Error("未读到实际 PCB 的覆铜目标网表");
-  const rows = nativeRows(JSON.parse(await native.text()));
+  const rows = nativeRows(await readNativeNetlist(eda.pcb_ManufactureData, "board", "PCB"));
   // UID + exact pin prove the endpoint; the unique display reference only
   // joins a native instance to its separately observed copper face.
   const refs = new Set();

@@ -60,10 +60,51 @@ async function activate(uuid, label) {
   if ((await editor.activateDocument(tab)) !== true) throw Error(label + "激活未确认");
   if ((await editor.waitForDocumentReady(tab)) !== true) throw Error(label + "就绪未确认");
 }
-async function exportFile(api, label) {
-  const file = await api.getNetlistFile(label, "JLCEDA");
-  if (!file) throw new Error(label + " 未返回网表");
-  return JSON.parse(await file.text());
+async function readNativeNetlist(api, label, side) {
+  let text;
+  try {
+    const file = await api.getNetlistFile(label, "JLCEDA");
+    text = await file?.text();
+  } catch {
+    throw Error(side + " 原生网表 读取失败");
+  }
+  if (typeof text !== "string") throw Error(side + " 原生网表 未返回文本");
+  const invalid = () => {throw Error(side + " 原生网表 JSON 格式无效");};
+  // 先扫描 JSON 结构：对象各自拥有键集合，数组只标记层级。合法 JSON 中，
+  // 对象内紧接冒号的字符串 token 才是键；其余语法交给原生解析器。
+  const frames = [];
+  for (let i = 0; i < text.length;) {
+    const token = text[i++];
+    if (token === "{") frames.push(new Set());
+    else if (token === "[") frames.push(null);
+    else if (token === "}") {
+      if (!frames.pop()) invalid();
+    } else if (token === "]") {
+      if (frames.pop() !== null) invalid();
+    } else if (token === '"') {
+      const start = i - 1;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === "\\") i++;
+        i++;
+      }
+      if (i >= text.length) invalid();
+      i++;
+      const keys = frames[frames.length - 1];
+      if (!keys) continue;
+      let next = i;
+      while (next < text.length && " \t\r\n".includes(text[next])) next++;
+      if (text[next] !== ":") continue;
+      let key;
+      // 只解码单个键 token；此时尚未解析对象，不会丢失任何键。
+      try { key = JSON.parse(text.slice(start, i)); }
+      catch { invalid(); }
+      if (keys.has(key)) throw Error(side + " 原生网表 JSON 对象键重复");
+      keys.add(key);
+    }
+  }
+  if (frames.length) invalid();
+  try { return JSON.parse(text); }
+  catch { invalid(); }
 }
 async function review(api) {
   const pass = await api.check(true, false, false);
@@ -77,10 +118,10 @@ if (!stable || typeof stable !== "object" || Array.isArray(stable) ||
     !Object.prototype.hasOwnProperty.call(stable, "ok") || stable.ok !== true || stable.timeout === true) {
   throw Error(stable?.timeout === true ? "原理图同步超时" : "原理图一致性未确认");
 }
-const sch = await exportFile(eda.sch_ManufactureData, "schematic");
+const sch = await readNativeNetlist(eda.sch_ManufactureData, "schematic", "原理图");
 const schematic = __args.drc ? await review(eda.sch_Drc) : null;
 await activate(board, "PCB");
-const pcb = await exportFile(eda.pcb_ManufactureData, "board");
+const pcb = await readNativeNetlist(eda.pcb_ManufactureData, "board", "PCB");
 if (target) {
   groundEndpoint(sch);
   groundEndpoint(pcb);
