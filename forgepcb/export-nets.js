@@ -68,14 +68,23 @@ if (__args.ground) {
   const border = pours[0];
   const filled = border && await border.getCopperRegion();
   const fills = filled && filled.getState_PourFills();
-  if (!Array.isArray(fills) || !fills.length) throw Error("重新打开后未读到底面地铜记录数组");
-  for (let i = 0; i < fills.length; i++) {
-    const row = fills[i];
-    if (!Object.prototype.hasOwnProperty.call(fills, i) || !row || typeof row !== "object" || Array.isArray(row)) {
-      throw Error("底面地铜记录含空位或非记录项");
+  if (!Array.isArray(fills)) throw Error("重新打开后未读到底面地铜记录数组");
+  const count = fills.length;
+  if (!count) throw Error("重新打开后未读到底面地铜记录数组");
+  const members = [];
+  for (let i = 0; i < count; i++) {
+    const slot = Object.getOwnPropertyDescriptor(fills, i);
+    const row = slot && fills[i];
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw Error("底面地铜记录含空位或非记录项");
+    members.push(row);
+  }
+  function checkMembers() {
+    if (fills.length !== count || members.some((row, i) =>
+        !Object.prototype.hasOwnProperty.call(fills, i) || fills[i] !== row)) {
+      throw Error("底面地铜集合在观察期间变化");
     }
   }
-  let groundGeometry;
+  let groundGeometry, checkFields;
   if (__args.ground_geometry) {
     // 只用重新打开的客户端对象；不从保存文件、请求或计数拼出观测。
     // 先核自有索引，再逐项复制。保留原始层级和顺序，不让序列化补洞，
@@ -100,20 +109,71 @@ if (__args.ground) {
       return snapshot;
     };
     // 命令、参数、坐标和覆盖仍由封存前门禁判定；这里不重算几何。
-    const src = (polygon, field) => copyPath(polygon?.getSource?.(), field, true);
+    // 逐项先绑定同次实铺记录的字段/取源方法。复查可见字段槽，不为比对再触发
+    // accessor（合法 getter 可返回新包装对象），也不把复查值或第二次读回当证据。
+    function capture(object, key) {
+      function locate() {
+        for (let owner = object; owner; owner = Object.getPrototypeOf(owner)) {
+          const slot = Object.getOwnPropertyDescriptor(owner, key);
+          if (slot) return {owner, slot};
+        }
+        return {owner:null, slot:{}};
+      }
+      const {owner, slot} = locate();
+      const data = "value" in slot;
+      return {data, read() {return data ? slot.value : slot.get?.call(object);}, unchanged() {
+        const current = locate();
+        return current.owner === owner && ("value" in current.slot) === ("value" in slot) &&
+          Object.is(current.slot.value, slot.value) && current.slot.get === slot.get && current.slot.set === slot.set;
+      }};
+    }
+    const bindings = members.map(row => ({
+      id:capture(row, "id"), fill:capture(row, "fill"),
+      width:capture(row, "lineWidth"), path:capture(row, "path")
+    }));
+    // 常规的数据字段没有 getter；先绑定其中已经可见的方法，再解析访问器。
+    const sources = [];
+    const bindPath = (path, i) => {
+      const polygon = path.read();
+      if (!polygon || typeof polygon !== "object") throw Error("缺少原生实铺路径对象");
+      sources[i] = {polygon, method:capture(polygon, "getSource")};
+    };
+    for (const data of [true, false]) {
+      bindings.forEach(({path}, i) => {if (path.data === data) bindPath(path, i);});
+    }
+    const records = bindings.map(({id, fill, width}, i) => {
+      const {polygon, method} = sources[i];
+      const item = {id:id.read(), fill:fill.read(), strokeWidth:width.read()};
+      const readSource = method.read();
+      if (typeof item.id !== "string" || typeof item.fill !== "boolean" ||
+          typeof item.strokeWidth !== "number" || typeof readSource !== "function") {
+        throw Error("缺少明确的原生实铺字段或路径");
+      }
+      return {...item, path:() => readSource.call(polygon)};
+    });
+    checkFields = () => {
+      if (bindings.some(row => Object.values(row).some(field => !field.unchanged())) ||
+          sources.some(({method}) => !method.unchanged())) {
+        throw Error("底面地铜记录字段在观察期间变化");
+      }
+    };
+    checkMembers();
+    checkFields();
     groundGeometry = {
       schema:1, pour_id:border.getState_PrimitiveId(), parent_id:filled.getState_PourPrimitiveId(),
       net:border.getState_Net(), layer:border.getState_Layer(),
-      boundary:src(border.getState_ComplexPolygon(), "groundGeometry.boundary"),
-      fills:fills.map((row, i) => ({id:row.id, fill:row.fill, strokeWidth:row.lineWidth,
-                                   path:src(row.path, "groundGeometry.fills[" + i + "].path")}))
+      boundary:copyPath(border.getState_ComplexPolygon()?.getSource?.(), "groundGeometry.boundary", true),
+      fills:records.map(({id, fill, strokeWidth, path}, i) => ({id, fill, strokeWidth,
+                         path:copyPath(path(), "groundGeometry.fills[" + i + "].path", true)}))
     };
   }
   const poses = (await eda.pcb_PrimitiveComponent.getAll()).map(p => ({
     ref:p.getState_Designator(), layer:p.getState_Layer(), locked:p.getState_PrimitiveLock(),
     x:p.getState_X(), y:p.getState_Y(), angle:p.getState_Rotation()
   }));
-  return {sch, pcb, poses, drc:{schematic, layout, ratlines}, groundFills:fills.length,
+  checkMembers();
+  checkFields?.();
+  return {sch, pcb, poses, drc:{schematic, layout, ratlines}, groundFills:count,
           ...(groundGeometry ? {groundGeometry} : {})};
 }
 return {sch, pcb, drc:{schematic, layout, ratlines}};

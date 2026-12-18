@@ -192,6 +192,29 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
   const other = JSON.parse(JSON.stringify(side));
   if (fixture.connectionFail) other.components.one.pinInfoMap["01"].net = "N2";
   const drc = bad => ({check:async (_,__,issues) => issues ? [] : !bad});
+  function mutateFills(stage) {
+    if (fixture.changeAt !== stage) return;
+    const changedPath = {getSource:() => ["R", 10, 20, 30, 40, 0, 0]};
+    const replacement = {id:"alternate",fill:false,lineWidth:0.75,path:changedPath};
+    switch (fixture.change) {
+      case "append": fills.push(replacement); break;
+      case "delete": fills.pop(); break;
+      case "replace": fills[1] = replacement; break;
+      case "inherited": {
+        const prototype = Object.create(Array.prototype);
+        prototype[1] = replacement;
+        delete fills[1];
+        Object.setPrototypeOf(fills, prototype);
+        break;
+      }
+      case "reorder": fills.reverse(); break;
+      case "id": fills[1].id = replacement.id; break;
+      case "fill": fills[1].fill = !fills[1].fill; break;
+      case "width": fills[1].lineWidth = replacement.lineWidth; break;
+      case "path": Object.defineProperty(fills[1], "path", {value:changedPath}); break;
+      case "method": polygons[1].getSource = changedPath.getSource; break;
+    }
+  }
   const shapeFor = (key, raw) => {
     if (fixture.hole?.key === key) {
       const indices = fixture.hole.at;
@@ -210,6 +233,7 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
     let reads = 0;
     return {getSource:() => {
       if (fixture.noGeometry || ++reads !== 1) throw Error("unexpected geometry read");
+      mutateFills(key);
       if (fixture.changeEarlier && key === "fills[1]") {
         // 仍是语法合法的路径，更能区分取值瞬间的观测与序列化时的内容。
         fixture.boundary[3] = 402.5;
@@ -220,15 +244,29 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
   };
   const shape = shapeFor("boundary", fixture.boundary ?? fixture.path);
   const fills = fixture.sparse ? Array(2) : fixture.fills;
+  const polygons = [];
   if (Array.isArray(fills) && fixture.withGeometry) {
     for (let i = 0; i < fills.length; i++) {
       const path = shapeFor("fills["+i+"]", fixture.paths?.[i] ?? fixture.path);
-      Object.defineProperty(fills[i], "path", {get:() => {
-        if (fixture.noGeometry) throw Error("unexpected fill path read");
-        return path;
+      polygons.push(path);
+      if (fixture.noGeometry) {
+        for (const key of ["id","fill","lineWidth"]) {
+          Object.defineProperty(fills[i], key, {get:() => {throw Error("unexpected fill field read");}});
+        }
+      }
+      if (fixture.dataSecondPath && i === 1) {
+        fills[i].path = path;
+        continue;
+      }
+      let pathReads = 0;
+      Object.defineProperty(fills[i], "path", {configurable:true, get:() => {
+        if (fixture.noGeometry || ++pathReads !== 1) throw Error("unexpected fill path read");
+        mutateFills("path["+i+"]");
+        return fixture.freshWrapper ? {...path} : path;
       }});
     }
   }
+  let collectionReads = 0;
   const pour = {
     getState_PrimitiveId:() => "ground",
     getState_Net:() => "GND",
@@ -238,7 +276,10 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
       return shape;
     },
     getCopperRegion:async () => ({
-      getState_PourPrimitiveId:() => "ground",getState_PourFills:() => fills,
+      getState_PourPrimitiveId:() => "ground", getState_PourFills:() => {
+        if (++collectionReads !== 1) throw Error("unexpected second collection read");
+        return fills;
+      },
     }),
   };
   const eda = {
@@ -249,7 +290,7 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
     sch_Drc:drc(false), pcb_Drc:drc(fixture.drcFail),
     pcb_Document:{getCalculatingRatlineStatus:async () => "active",
                   getRatlines:async () => ({items:[],hasMore:false,total:0})},
-    pcb_PrimitiveComponent:{getAll:async () => []},
+    pcb_PrimitiveComponent:{getAll:async () => {mutateFills("poses"); return [];}},
     pcb_PrimitivePour:{getAll:async (...filters) => {
       if (!opts.ground || JSON.stringify(filters) !== JSON.stringify(opts.ground_geometry ? [] : ["GND",2])) {
         throw Error("unexpected native selection");
@@ -385,3 +426,44 @@ class NativeCollectionCoverage(TestCase):
         data = self.observed_paths() | {"drift": True, "hole": {
             "key": "fills[0]", "at": [1, 4], "inherit": True}}
         self.rejected(opts, data, r"重开副本已变化.*\.ecfg")
+
+
+    def test_geometry_never_seals_changed_members_or_order(self):
+        opts = COUNT | {"ground_geometry": True}
+        for at, changes in (
+                ("boundary", ("append", "delete", "replace", "inherited", "reorder")),
+                ("fills[0]", ("replace",)),
+                ("poses", ("append", "delete", "reorder"))):
+            for change in changes:
+                with self.subTest(at=at, change=change):
+                    data = self.observed_paths() | {"changeAt": at, "change": change}
+                    self.rejected(opts, data, "客户端导出失败")
+
+    def test_geometry_never_seals_changed_record_fields(self):
+        opts = COUNT | {"ground_geometry": True}
+        for at, changes in (("boundary", ("id", "fill", "width", "path", "method")),
+                            ("path[0]", ("id", "path")),
+                            ("fills[0]", ("path", "method")),
+                            ("poses", ("id", "width"))):
+            for change in changes:
+                with self.subTest(at=at, change=change):
+                    data = self.observed_paths() | {"changeAt": at, "change": change}
+                    self.rejected(opts, data, "客户端导出失败")
+        self.rejected(opts, self.observed_paths() | {
+            "dataSecondPath": True, "changeAt": "path[0]", "change": "method"}, "客户端导出失败")
+
+    def test_stable_accessor_may_return_a_fresh_wrapper_without_a_second_read(self):
+        opts = COUNT | {"ground_geometry": True}
+        data = self.observed_paths()
+        raw, _, got = self.export_paths(opts, data)
+        self.assertEqual(got["status"], "PASS")
+        observed, _, _ = self.export_paths(opts, data | {"freshWrapper": True})
+        self.assertEqual(observed, raw)
+
+    def test_count_mode_pins_even_late_collection_changes_without_touching_geometry(self):
+        data = self.observed_paths() | {"noGeometry": True}
+        _, native, _ = self.export_paths(COUNT, data)
+        self.assertNotIn("groundGeometry", native)
+        for change in ("append", "delete", "replace", "inherited", "reorder"):
+            with self.subTest(change=change):
+                self.rejected(COUNT, data | {"changeAt": "poses", "change": change}, "客户端导出失败")
