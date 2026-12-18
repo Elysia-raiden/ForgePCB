@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from forgepcb import builder, emit, fabrication, grid, probe
+from forgepcb import builder, control, emit, fabrication, grid, probe
 
 if __package__:
     from . import test_build_binding as single
@@ -43,7 +43,7 @@ class GeneratorGateFixture(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
 
     @contextmanager
-    def producer(self, *, geometry=lambda s: s, report=lambda b: b, node=False):
+    def producer(self, *, geometry=lambda s: s, report=lambda b: b, node=False, wire_fn=lambda d, g: {}):
         case = self.case
         build_js = case.generator
         called = []
@@ -83,16 +83,17 @@ class GeneratorGateFixture(unittest.TestCase):
 
         def wire(design, observed):
             called.append("wire")
-            return {}
+            return wire_fn(design, observed)
 
         with patch.object(case, "generator", side_effect=generator), patch.object(
                 grid, "route", wraps=grid.route) as route, patch.object(
                 emit, "materialize_with_pages", wraps=emit.materialize_with_pages) as materialize:
             yield wire, called, effects, route, materialize
 
-    def rejected(self, stage, message, *, deferred=False, **inputs):
+    def rejected(self, stage, message, *, deferred=False, setup=lambda case: None, **inputs):
         case = self.case
         case.set_case(rename=deferred)
+        setup(case)
         with self.producer(**inputs) as (wire, called, effects, route, materialize):
             with self.assertRaisesRegex(ValueError, message) as error:
                 case.run_join(escape=None, wire=wire, defer_ground=deferred)
@@ -431,3 +432,213 @@ class GeneratorGateR2Tests(GeneratorGateFixture):
                 case.build(legacy=True, wire=wire)
         self.assertFalse(case.final.exists())
         self.assertFalse((case.out/"project").exists())
+
+
+class GeneratorGateR3Tests(GeneratorGateFixture):
+    @staticmethod
+    def declare(case, *, explicit=True):
+        case.design["sch"] = {
+            "place": {case.ref[uid]: [200 + 100*i, 200, 0] for i, uid in enumerate(mixed.UIDS)},
+            "wires": [], "ports": [], "flags": []}
+        if explicit:
+            for plan in case.plan.pages:
+                for b in plan.bindings:
+                    case.circuit["parts"][b.ref]["sheet"] = plan.sheet
+
+    def placed(self, raw, *, alter=lambda data: None, explicit=True, units=False):
+        case = self.case
+        sheet_of = {b.ref: page.sheet for page in case.plan.pages for b in page.bindings}
+
+        def amend(geometry):
+            geometry["units"]["schematic"] = "sheet units"
+            parts = []
+            for i, (uid, pins) in enumerate(zip(mixed.UIDS, mixed.PINS)):
+                row = {"ref": case.ref[uid], "pins": [
+                    {"num": num, "at": [-20, 10*j], "sheetAt": [180 + 100*i, 200 + 10*j], "net": net}
+                    for j, (num, net) in enumerate(pins.items())]}
+                if explicit:
+                    row["sheet"] = sheet_of[row["ref"]]
+                parts.append(row)
+            if units:
+                # One device has independent "01", "1", "2" pins. Split
+                # it into two disjoint units instead of deriving a new ref.
+                base = parts[2]
+                pin_rows = base["pins"]
+                base["pins"] = pin_rows[::2]
+                parts.append(base | {"pins": pin_rows[1::2]})
+                parts.reverse()
+            geometry["parts"] = parts
+            alter(geometry)
+
+        return geometry_change(raw, amend)
+
+    def test_actual_control_wire_consumes_exact_page_and_pin_inventory_in_both_paths(self):
+        for deferred in (False, True):
+            case = self.case
+            case.set_case(rename=deferred)
+            self.declare(case)
+            with self.subTest(deferred=deferred), self.producer(
+                    geometry=lambda raw: self.placed(raw, units=deferred),
+                    report=lambda raw: record_report(raw), node=bool(NODE), wire_fn=control.wire) as proof:
+                wire, called, effects, route, materialize = proof
+                result = case.run_join(escape=None, wire=wire, defer_ground=deferred)
+                if deferred:
+                    self.assertFalse(case.final.exists())
+                    original, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
+                    result.complete(metrology=original, ground_evidence=receipt)
+                route.assert_called_once()
+                materialize.assert_called_once()
+            self.assertEqual(called, ["geometry", "wire", "plan", "report", "pour"])
+            self.assertEqual(effects, ["create", "save"])
+            wires = case.result()["sch"]["wires"]
+            expected = {}
+            for i, (uid, pins) in enumerate(zip(mixed.UIDS, mixed.PINS)):
+                sheet = case.circuit["parts"][case.ref[uid]]["sheet"]
+                expected.update({(sheet, 180 + 100*i, 200 + 10*j): net
+                                 for j, net in enumerate(pins.values())})
+            self.assertEqual(len(wires), len(expected))
+            self.assertEqual({(r["sheet"], *r["points"][0]): r["net"] for r in wires}, expected)
+            case.tables()
+            self.assertEqual(set(fabrication.assembly(case.out, case.result())),
+                             {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    def test_malformed_or_conflicting_placed_parts_do_not_reach_actual_control_wire(self):
+        def replace_first_pin(g):
+            items = g["parts"][2]["pins"]
+            # Without a network observation, only the exact endpoint
+            # inventory can detect the substitution.
+            items[0].pop("net")
+            items[0]["num"] = items[1]["num"]
+
+        for i, (change, path) in enumerate((
+                (lambda g: g.pop("parts"), r"parts"),
+                (lambda g: g["parts"].pop(), r"parts\.pins"),
+                (lambda g: g["parts"][0].pop("ref"), r"\.ref"),
+                (lambda g: g["parts"][0].update(ref="SENSITIVE_RAW_MARKER"), r"\.ref"),
+                (lambda g: g["parts"][0].update(sheet={"raw": 1}), r"\.sheet"),
+                (lambda g: g["parts"][0].update(sheet=True), r"\.sheet"),
+                (lambda g: g["parts"][0].pop("sheet"), r"\.sheet"),
+                (lambda g: g["parts"][0].update(sheet="edge"), r"\.sheet"),
+                (replace_first_pin, r"\.num"),
+                (lambda g: g["parts"][2]["pins"][0].pop("num"), r"\.num"),
+                (lambda g: g["parts"][2]["pins"][0].update(num=1), r"\.num"),
+                (lambda g: g["parts"][2]["pins"][0].update(num="SENSITIVE_RAW_MARKER"), r"\.num"),
+                (lambda g: g["parts"][2]["pins"].pop(), r"parts\.pins"),
+                (lambda g: g["parts"][2]["pins"][0].update(net="wrong"), r"\.net"),
+                (lambda g: g["parts"][2]["pins"][0].pop("sheetAt"), r"\.sheetAt"),
+                (lambda g: g["parts"][2]["pins"][0].update(sheetAt=None), r"\.sheetAt"),
+                (lambda g: g["parts"][2]["pins"][0].update(sheetAt=[80, True]), r"\.sheetAt"),
+                (lambda g: g["parts"].append(g["parts"][0]), r"\.num"),
+        )):
+            with self.subTest(case=i):
+                self.rejected("geometry", rf"geometry 证据 UNKNOWN：.*{path}", deferred=bool(i % 2),
+                              setup=self.declare, geometry=lambda raw: self.placed(raw, alter=change),
+                              wire_fn=control.wire)
+
+    def test_implicit_sheet_is_optional_for_a_consumer_without_a_page_claim(self):
+        case = self.case
+        case.set_case()
+        self.declare(case, explicit=False)
+
+        def wire(design, geometry):
+            self.assertTrue(all("sheet" not in row for row in geometry["parts"]))
+            self.assertTrue(all("sheetAt" in pin for row in geometry["parts"] for pin in row["pins"]))
+            return {}
+
+        with self.producer(geometry=lambda raw: self.placed(raw, explicit=False), wire_fn=wire) as proof:
+            self.assertEqual(case.run_join(escape=None, wire=proof[0])["ground_geometry"]["status"], "PASS")
+        self.assertTrue(case.final.exists())
+
+    @staticmethod
+    def sch_report(raw, counts, sample, *, passed=True, total=None):
+        def amend(record):
+            record["schDrc"] = {"passed": passed, "counts": counts, "violations": sample,
+                                "total": sum(counts.values()) if total is None else total}
+        return record_report(raw, amend=amend)
+
+    def test_schematic_drc_rejects_masked_samples_and_keeps_unseen_real_failure(self):
+        warns = [{"type": "warn", "id": i} for i in range(80)]
+        clear = {"fatalError": 0, "error": 0, "warn": 1}
+        for i, (counts, sample, total, pattern) in enumerate((
+                (clear, [{"type": "error"}], None, r"schDrc\.passed / violations"),
+                (clear, [{"type": "fatalError"}], None, r"schDrc\.passed / violations"),
+                (clear, [{"type": "warn"}, {"type": "warn"}], None, r"schDrc\.violations / total"),
+                (clear, [], None, r"schDrc\.violations / total"),
+                (clear | {"warn": 81}, warns[:-1], None, r"schDrc\.violations / total"),
+                (clear, [{"type": "warn"}], 2, r"schDrc\.total / counts"),
+                (clear, [{"type": False}], None, r"schDrc\.violations\[0\]\.type"),
+                (clear, [{"type": "other"}], None, r"schDrc\.violations\[0\]\.type"),
+                (clear | {"warn": 81}, [*warns, {"type": "warn"}], None, r"schDrc\.violations / total"),
+        )):
+            with self.subTest(index=i):
+                self.rejected("report", rf"report 证据 UNKNOWN：{pattern}", deferred=bool(i % 2),
+                              report=lambda raw: self.sch_report(raw, counts, sample, total=total))
+        self.rejected("report", r"静态规则检查失败：schDrc\.passed", deferred=True,
+                      report=lambda raw: self.sch_report(raw, clear | {"warn": 80, "fatalError": 1},
+                                                         warns, passed=False))
+        self.rejected("report", r"report 证据 UNKNOWN：schDrc\.passed / counts",
+                      report=lambda raw: self.sch_report(raw, clear, [{"type": "warn"}], passed=False))
+
+    @staticmethod
+    def lint_children():
+        a = {"level": "warn", "sheet": "core", "code": "note"}
+        b = {"level": "warn", "sheet": "edge", "code": "note"}
+        return [{"sheet": "core", "findings": [a, dict(a)], "errors": 0, "warnings": 2},
+                {"sheet": "edge", "findings": [b], "errors": 0, "warnings": 1}]
+
+    def test_sample_truncation_and_ordered_lint_members_preserve_valid_warnings(self):
+        case = self.case
+        for deferred in (False, True):
+            case.set_case(rename=deferred)
+
+            def report(raw):
+                def amend(r):
+                    r["schDrc"] = {"passed": True, "counts": {"fatalError": 0, "error": 0, "warn": 81},
+                                   "total": 81, "violations": [{"type": "warn", "id": i} for i in range(80)]}
+                    child = self.lint_children()
+                    if deferred:
+                        # Unlabeled children are supported; warning multiplicity remains.
+                        for sheet in child:
+                            del sheet["sheet"]
+                            for row in sheet["findings"]:
+                                del row["sheet"]
+                    r["lint"] = {"sheets": child, "findings": [item for sheet in child for item in sheet["findings"]],
+                                 "errors": 0, "warnings": 3}
+                return record_report(raw, amend=amend)
+
+            with self.subTest(deferred=deferred), self.producer(report=report) as proof:
+                result = case.run_join(escape=None, wire=proof[0], defer_ground=deferred)
+                if deferred:
+                    self.assertFalse(case.final.exists())
+                    m, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
+                    result = result.complete(metrology=m, ground_evidence=receipt)
+                self.assertEqual(proof[2], ["create", "save"])
+            self.assertEqual(len(result["before_pour"]), 3)
+            self.assertEqual(result["before_pour"][0], result["before_pour"][1])
+            self.assertTrue(case.final.exists())
+
+    def test_lint_children_cannot_replace_global_members_multiplicity_order_or_level(self):
+        def raw_report(raw, change):
+            def amend(r):
+                child = self.lint_children()
+                r["lint"] = {"sheets": child,
+                             "findings": [dict(item) for sheet in child for item in sheet["findings"]],
+                             "errors": 0, "warnings": 3}
+                change(r["lint"])
+            return record_report(raw, amend=amend)
+
+        for i, (change, pattern) in enumerate((
+                (lambda r: r.update(sheets={}), r"lint\.sheets"),
+                (lambda r: r["sheets"][1].update(findings=False), r"lint\.sheets\[1\]\.findings"),
+                (lambda r: r["sheets"][0]["findings"][0].update(level=False), r"lint\.sheets\[0\].*level"),
+                (lambda r: r["sheets"][0]["findings"][0].update(level="error"), r"lint\.sheets\[0\].*(errors|warnings)"),
+                (lambda r: r["sheets"][1]["findings"][0].update(sheet="core"), r"lint\.sheets\[1\].*sheet"),
+                (lambda r: r["sheets"][1].update(warnings=0), r"lint\.sheets\[1\]\.warnings"),
+                (lambda r: r["findings"].reverse(), r"lint\.findings / sheets\.findings"),
+                (lambda r: r["findings"].pop(0), r"lint\.findings / sheets\.findings"),
+                (lambda r: r["findings"][2].update(code="different"), r"lint\.findings / sheets\.findings"),
+                (lambda r: r.update(errors=1), r"lint\.errors / warnings / findings"),
+        )):
+            with self.subTest(index=i):
+                self.rejected("report", rf"report 证据 UNKNOWN：{pattern}", deferred=bool(i % 2),
+                              report=lambda raw: raw_report(raw, change))
