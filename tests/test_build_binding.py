@@ -18,6 +18,9 @@ else:
     from test_emit_plan import fragment as document, read
 
 
+_MISSING = object()
+
+
 def rewrite_document(path, edit):
     domain = "PCB" if path.suffix == ".epcb2" else "SCH_PAGE"
     docs = emit.sections(path, domain)
@@ -460,6 +463,97 @@ class BuildBindingTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.build(export)
             self.assertFalse(self.final.exists())
+
+    def old_count_export(self, observed, reported):
+        """合成旧导出器：实际使用保存的生成副本与同版封存，但不替消费者检查计数。"""
+        def export(args):
+            self.assertTrue(args.drc and args.ground)
+            self.assertFalse(getattr(args, "ground_geometry", False))
+            raw = json.loads(self.client(["synthetic", "eda.js", "run", "--dir", str(args.project)]))
+            value = raw["value"]
+            if observed is _MISSING:
+                del value["groundFills"]
+            else:
+                value["groundFills"] = observed
+            fingerprint = project.digest(project.snapshot(args.project))
+            raw["forgepcb"] = nets.seal(raw, fingerprint, self.editor)
+            content = project.canonical(raw).encode("utf-8")
+            with args.out.open("xb") as file:
+                file.write(content)
+            sch, pcb, evidence = nets.decode(content)
+            check = nets.check(sch, pcb)
+            native = nets.review(value["drc"])
+            self.assertEqual((check["connectivity"], check["properties"], native["status"]),
+                             ("PASS", "MATCH", "PASS"))
+            report = dict(status="PASS", native=native) | evidence
+            if reported is not _MISSING:
+                report["ground_fills"] = reported
+            return report
+        return export
+
+    def test_bound_build_rejects_invalid_independently_sealed_count_sources(self):
+        for sent, reported, reason in (
+                (True, 1, r"value\.groundFills"), (1, True, "报告 ground_fills"),
+                (1.0, 1, r"value\.groundFills"), (1, 1.0, "报告 ground_fills"),
+                (-1, -1, r"value\.groundFills"), (1, -1, "报告 ground_fills"),
+                ("nonempty", "nonempty", r"value\.groundFills"), (1, "1", "报告 ground_fills"),
+                (0, 0, r"value\.groundFills"), (1, 0, "报告 ground_fills"),
+                (2, 1, "计数不一致"), (_MISSING, 1, r"value\.groundFills")):
+            with self.subTest(sent=sent, reported=reported):
+                self.inputs(MIXED)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.build(self.old_count_export(sent, reported))
+                self.assertFalse(self.final.exists())
+                self.assertFalse((self.out/"project").exists())
+                self.assertFalse(list(self.out.rglob("delivery.json")))
+                diagnostic = (self.out/"nets.json").read_bytes()
+                _, _, evidence = nets.decode(diagnostic)
+                self.assertEqual(evidence["editor"], self.editor)
+                value = json.loads(diagnostic)["value"]
+                if sent is _MISSING:
+                    self.assertNotIn("groundFills", value)
+                else:
+                    self.assertIs(type(value["groundFills"]), type(sent))
+                    self.assertEqual(value["groundFills"], sent)
+
+        self.inputs(MIXED)
+        # 构建器既有报告读取先于绑定门禁：缺键时同样不出交付，不更动入口协议。
+        with self.assertRaisesRegex(KeyError, "ground_fills"):
+            self.build(self.old_count_export(1, _MISSING))
+        self.assertTrue((self.out/"nets.json").is_file())
+        self.assertFalse(self.final.exists())
+        self.assertFalse((self.out/"project").exists())
+
+    def test_matching_positive_counts_preserve_bound_top_and_legacy_delivery(self):
+        for legacy, count in ((False, 2), (True, 1)):
+            with self.subTest(legacy=legacy):
+                self.inputs(MIXED)
+                if legacy:
+                    for part in self.parts:
+                        del part["object_id"]
+                report = self.build(self.old_count_export(count, count), legacy=legacy)
+                payload = json.loads((self.out/"nets.json").read_bytes())["value"]
+                self.assertEqual((report["ground_fills"], payload["groundFills"]), (count, count))
+                self.assertEqual(report.get("ground_geometry", {"status": "UNKNOWN"})["status"], "UNKNOWN")
+                design = json.loads(self.final.read_bytes())
+                self.assertEqual("assembly" in design, not legacy)
+
+    def test_export_without_requested_ground_does_not_require_a_count(self):
+        def export(args):
+            outside = args.out.with_name("no-ground.json")
+            request = Namespace(**(vars(args) | dict(out=outside, ground=False)))
+            with patch.object(self, "mutate", lambda value: value.pop("groundFills")):
+                report = cli.export(request)
+            data = outside.read_bytes()
+            _, _, evidence = nets.decode(data)
+            self.assertEqual(report["status"], "PASS")
+            self.assertNotIn("ground_fills", report)
+            self.assertNotIn("groundFills", json.loads(data)["value"])
+            self.assertEqual(report["fingerprint"], evidence["fingerprint"])
+            return self.old_count_export(1, 1)(args)
+
+        self.build(export)
+        self.assertTrue(self.final.is_file())
 
     def test_no_delivery_after_copy_drift_or_interrupted_write(self):
         save = builder.save

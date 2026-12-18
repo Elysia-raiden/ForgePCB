@@ -8,7 +8,7 @@ assembly_plan 的约定。设计独立给出 parts[].object_id 和 pcb.place；
 from dataclasses import asdict, dataclass
 import json
 
-from . import assembly_plan, emit, mechanical, nets, project
+from . import assembly_plan, emit, export_coverage, mechanical, nets, project
 from .source_checks import Source
 
 
@@ -219,9 +219,16 @@ def verify_export(value, evidence, native, indexed, sides, source, parts, footpr
     if (not evidence or evidence["fingerprint"] != source
             or any(native.get(k) != evidence[k] for k in ("fingerprint", "editor", "sha256"))
             or nets.review(value["drc"])["status"] != "PASS"
-            or not value["groundFills"] or value["groundFills"] != native["ground_fills"]
             or check["connectivity"] != "PASS"):
         raise ValueError("原生网表版本或验收证据不符")
+    # 不能由发布端的 PASS 代替此处核对；封存摘要只绑定原始值，并不证明类型或覆盖。
+    raw_count = export_coverage.ground_count(value)
+    try:
+        reported_count = export_coverage.ground_count({"groundFills": native.get("ground_fills")})
+    except ValueError:
+        raise ValueError("构建证据 UNKNOWN：报告 ground_fills 必须是正整数") from None
+    if raw_count != reported_count:
+        raise ValueError("原始 groundFills 与报告 ground_fills 计数不一致")
     if footprint_plan.editor is not None and footprint_plan.editor != evidence["editor"]:
         raise ValueError("封装映射不适用于当前客户端版本")
     for name, side in zip(("sch", "pcb"), sides, strict=True):
