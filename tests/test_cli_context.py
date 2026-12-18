@@ -242,6 +242,61 @@ class CLITests(unittest.TestCase):
         self.assertEqual(self.cli("config", env_adjust={"FORGEPCB_CONTEXT_HOST": str(fake)}, code=2)["status"], "ERROR")
         self.assertEqual(self.cfg.recover(), self.initial)
 
+    def test_deployment_rejects_untrusted_writes_and_recovers(self):
+        # 只放宽临时合成目录/文件的一项权限，不改系统或项目权限。
+        self.assertEqual(self.cli("config")["status"], "CURRENT")
+        for path, reason in (
+            (self.root, "启动器目录必须由部署人控制"),
+            (self.host_path, "不信任可被替换的部署文件"),
+            (self.root / self.host["configuration"]["file"], "不信任可被替换的部署文件"),
+        ):
+            with self.subTest(name=path.name):
+                if os.name == "nt":
+                    def change(*args):
+                        subprocess.run(["icacls", str(path), *args], check=True, capture_output=True)
+                    change("/grant", "*S-1-1-0:(W)")  # Everyone；不受系统显示语言影响。
+                    try:
+                        self.assertEqual(self.cli("config", code=2)["reason"], reason)
+                    finally:
+                        change("/remove:g", "*S-1-1-0")
+                else:
+                    mode = path.stat().st_mode & 0o777
+                    path.chmod(mode | 0o020)
+                    try:
+                        self.assertEqual(self.cli("config", code=2)["reason"], reason)
+                    finally:
+                        path.chmod(mode)
+                self.assertEqual(self.cli("config")["status"], "CURRENT")
+
+    @unittest.skipUnless(os.name == "nt", "需真实 Windows 访问控制")
+    def test_deployment_rejects_windows_replaceable_ancestor(self):
+        outer = self.root  # 仅本测试专属临时目录，不更改全局 TMP。
+        filename = self.host["configuration"]["file"]
+        self.root = outer / "deployment"
+        self.root.mkdir()
+        (self.root / filename).write_bytes((outer / filename).read_bytes())
+        self.assertEqual(self.cli("config")["status"], "CURRENT")
+        subprocess.run(["icacls", str(outer), "/grant", "*S-1-1-0:(DC)"],
+                       check=True, capture_output=True)
+        try:
+            self.assertEqual(self.cli("config", code=2)["reason"], "启动器目录必须由部署人控制")
+        finally:
+            subprocess.run(["icacls", str(outer), "/remove:g", "*S-1-1-0"],
+                           check=True, capture_output=True)
+        self.assertEqual(self.cli("config")["status"], "CURRENT")
+
+    def test_deployment_still_requires_pin_and_regular_configuration(self):
+        allowed = self.cli("config")
+        self.assertEqual(allowed["status"], "CURRENT")
+        for pin in (None, "0"*64):
+            with self.subTest(pin=pin):
+                self.assertEqual(self.cli("config", code=2,
+                    env_adjust={"FORGEPCB_CONTEXT_HOST_SHA256": pin})["status"], "ERROR")
+        (self.root / "not-a-file").mkdir()
+        self.host["configuration"]["file"] = "not-a-file"
+        self.assertEqual(self.cli("config", code=2)["reason"], "不信任可被替换的部署文件")
+        self.assertEqual(self.cfg.recover(), self.initial)
+
     def test_z04_z06_z07_bounded_same_facts_through_actual_cli(self):
         left, right, ground = self.capture()
         args = ("query", "--task", "local-route", "--limit", "50")

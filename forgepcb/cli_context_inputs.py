@@ -1,7 +1,8 @@
 """P03 的部署边界和有限 JSON 解码；不接收请求者自报的身份、授权或采集锚。
 
 启动器控制 FORGEPCB_CONTEXT_HOST 和 FORGEPCB_CONTEXT_HOST_SHA256；普通请求只
-选择已配置操作/任务。信任目录须位于启动器控制的本地文件系统。不要将任意
+选择已配置操作/任务。信任目录须位于启动器控制的本地文件系统；POSIX 检查属主和权限位，Windows
+检查实际属主和 DACL（含可替换目录的祖先）。不要将任意
 shell/环境变量权限和受信启动器授给同一个不受信请求者；这里不是 OS 隔离器。
 """
 from dataclasses import MISSING, fields, is_dataclass
@@ -80,15 +81,128 @@ def typed(cls, value):
         return value
     raise ValueError("JSON 值的类型与声明不符")
 
+def ordinary(info, kind):
+    return (kind(info.st_mode)
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+@lru_cache(maxsize=1)
+def windows_acl():
+    """返回 Win32 DACL 检查器；只缓存进程身份和 API，不缓存任何权限结果。"""
+    from ctypes import (POINTER, WinDLL, WinError, byref, c_void_p, cast, create_string_buffer,
+                        string_at, wstring_at)
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR
+    from struct import unpack
+
+    security = WinDLL("advapi32", use_last_error=True)
+    kernel = WinDLL("kernel32", use_last_error=True)
+    pointer = POINTER(c_void_p)
+
+    def api(dll, name, result, *arguments):
+        fn = getattr(dll, name)
+        fn.restype, fn.argtypes = result, arguments
+        return fn
+
+    current_process = api(kernel, "GetCurrentProcess", HANDLE)
+    free = api(kernel, "LocalFree", c_void_p, c_void_p)
+    close = api(kernel, "CloseHandle", BOOL, HANDLE)
+    drive_type = api(kernel, "GetDriveTypeW", DWORD, LPCWSTR)
+    dword_pointer = POINTER(DWORD)
+    volume_info = api(kernel, "GetVolumeInformationW", BOOL, LPCWSTR, c_void_p, DWORD,
+                      dword_pointer, dword_pointer, dword_pointer, c_void_p, DWORD)
+    token_for = api(security, "OpenProcessToken", BOOL, HANDLE, DWORD, POINTER(HANDLE))
+    token_info = api(security, "GetTokenInformation", BOOL, HANDLE, DWORD, c_void_p,
+                     DWORD, POINTER(DWORD))
+    sid_to_string = api(security, "ConvertSidToStringSidW", BOOL, c_void_p, pointer)
+    security_info = api(security, "GetNamedSecurityInfoW", DWORD, LPCWSTR, DWORD, DWORD,
+                        pointer, pointer, pointer, pointer, pointer)
+    get_ace = api(security, "GetAce", BOOL, c_void_p, DWORD, pointer)
+
+    def sid(value):
+        address = c_void_p()
+        if not value or not sid_to_string(value, byref(address)):
+            raise ValueError("缺少有效的 Windows 部署身份")
+        try:
+            return wstring_at(address.value)
+        finally:
+            free(address)
+
+    token = HANDLE()
+    if not token_for(current_process(), 0x0008, byref(token)):  # TOKEN_QUERY
+        raise WinError()
+    try:
+        length = DWORD()
+        token_info(token, 1, None, 0, byref(length))  # TokenUser
+        user = create_string_buffer(length.value)
+        if not length.value or not token_info(token, 1, user, length, byref(length)):
+            raise WinError()
+        trusted = {sid(cast(user, pointer)[0]), "S-1-5-18", "S-1-5-32-544",
+                   "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
+        # 当前启动账号、SYSTEM、Administrators 及 Windows 维护服务 TrustedInstaller。
+    finally:
+        close(token)
+
+    def check(path, *, ancestor=False):
+        if drive_type(path.anchor) != 3:  # DRIVE_FIXED；不把映射盘或 UNC 当成本地信任锚。
+            return False
+        flags = DWORD()
+        if not volume_info(path.anchor, None, 0, None, None, byref(flags), None, 0):
+            raise WinError()
+        if not flags.value & 0x00000008:  # FILE_PERSISTENT_ACLS
+            return False
+        owner, acl, descriptor = c_void_p(), c_void_p(), c_void_p()
+        error = security_info(str(path), 1, 5, byref(owner), None, byref(acl), None,
+                              byref(descriptor))  # SE_FILE_OBJECT，OWNER | DACL
+        try:
+            if error:
+                raise WinError(error)
+            if not acl.value or sid(owner) not in trusted:
+                return False
+            # OWNER RIGHTS 按内核语义只代表刚刚核过的此对象属主。
+            permitted = trusted | {"S-1-3-4"}
+            # DELETE、DELETE_CHILD、WRITE_DAC、WRITE_OWNER 和 GENERIC_ALL 都可以
+            # 破坏绑定。根目录和部署文件另外不允他人写内容、添加目录项或改属性。
+            mutation = 0x100d0040
+            if not ancestor:
+                mutation |= 0x40000116
+            _, _, _, count, _ = unpack("<BBHHH", string_at(acl.value, 8))  # ACL
+            entry = c_void_p()
+            for i in range(count):
+                if not get_ace(acl, i, byref(entry)):
+                    raise WinError()
+                kind, flags, size = unpack("<BBH", string_at(entry.value, 4))
+                if flags & 0x08 or kind in (1, 6, 10, 12):  # INHERIT_ONLY 或拒绝项
+                    continue
+                if kind != 0 or size < 16:  # 未实现的允许项不推测权限。
+                    return False
+                mask, = unpack("<I", string_at(entry.value + 4, 4))
+                if mask & mutation and sid(entry.value + 8) not in permitted:
+                    return False
+            return True
+        finally:
+            if descriptor.value:
+                free(descriptor)
+
+    return check
+
+
+def deployment_controlled(path, info):
+    if os.name == "nt":
+        return windows_acl()(path)
+    return (not info.st_mode & 0o022
+            and (not hasattr(os, "geteuid") or info.st_uid in (0, os.geteuid())))
+
 
 def read_limited(path, maximum):
     # 文件输入仍是普通请求：不能因设备、FIFO 或符号链接改变读取方式。
-    if not stat.S_ISREG(path.lstat().st_mode):
+    before = path.lstat()
+    if not ordinary(before, stat.S_ISREG):
         raise ValueError("只支持普通输入文件")
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise ValueError("只支持普通输入文件")
+        opened = os.fstat(file.fileno())
+        if not ordinary(opened, stat.S_ISREG) or not os.path.samestat(before, opened):
+            raise ValueError("打开的普通输入文件与检查时不符")
         value = file.read(maximum + 1)
     if len(value) > maximum:
         raise ValueError("超出输入字节上限")
@@ -100,9 +214,10 @@ def local_file(root, name):
             or name in (".", "..")):
         raise ValueError("需要目录内已登记的普通文件名")
     path = root / name
+    if os.name == "nt" and (name.endswith(".") or path.is_reserved()):
+        raise ValueError("需要目录内已登记的普通文件名")
     info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
-            or (hasattr(os, "geteuid") and info.st_uid not in (0, os.geteuid()))):
+    if not ordinary(info, stat.S_ISREG) or not deployment_controlled(path, info):
         raise ValueError("不信任可被替换的部署文件")
     return path
 
@@ -112,14 +227,16 @@ class Host:
     def __init__(self):
         path = Path(os.environ.get("FORGEPCB_CONTEXT_HOST", ""))
         expected = os.environ.get("FORGEPCB_CONTEXT_HOST_SHA256")
-        if not path.is_absolute():
+        if not path.is_absolute() or (os.name == "nt" and not re.fullmatch(r"[A-Za-z]:", path.drive)):
             raise ValueError("缺受信启动器配置")
         sha(expected)
         self.root = path.parent
-        owner = self.root.stat()
-        if (self.root.resolve() != self.root or not stat.S_ISDIR(owner.st_mode)
-                or owner.st_mode & 0o022
-                or (hasattr(os, "geteuid") and owner.st_uid not in (0, os.geteuid()))):
+        owner = self.root.lstat()
+        if (self.root.resolve(strict=True) != self.root or not ordinary(owner, stat.S_ISDIR)
+                or not deployment_controlled(self.root, owner)
+                or (os.name == "nt" and any(not ordinary(p.lstat(), stat.S_ISDIR)
+                                            or not windows_acl()(p, ancestor=True)
+                                            for p in self.root.parents))):
             raise ValueError("启动器目录必须由部署人控制")
         raw = read_limited(local_file(self.root, path.name), 512 * 1024)
         if sha256(raw).hexdigest() != expected:
