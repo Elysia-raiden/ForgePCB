@@ -1,4 +1,5 @@
 """Actual ContinuousVerification, Workspace and sealed Ledger, all publicly synthetic."""
+from contextlib import closing
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -467,7 +468,7 @@ class ReservationAuditTests(TestCase):
                 result = audit.audit(service, authority=authority)
                 self.assertEqual(result, {"status": "UNKNOWN", "reason": why, "jobs": (),
                                           "unassigned": (), "totals": None})
-        with sqlite3.connect(self.path / "budget.db") as conn:
+        with closing(sqlite3.connect(self.path / "budget.db")) as conn, conn:
             conn.execute("UPDATE calls SET target_hash='private tamper string'")
         failed = audit.audit(service, authority=fresh)
         self.assertEqual((failed["status"], failed["reason"], failed["jobs"]),
