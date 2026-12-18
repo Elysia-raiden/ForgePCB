@@ -1,9 +1,12 @@
 """Real static adapter projections, explicit independent native stack and outline variants."""
 from dataclasses import replace
+from decimal import Decimal
+from hashlib import sha256
 import json
 import unittest
+from unittest.mock import patch
 
-from forgepcb import adapters, board_delta, jlc_adapter
+from forgepcb import adapters, board_delta, frame_audit, jlc_adapter, original_index, source_locator
 
 if __package__:
     from . import test_jlc_adapter as native
@@ -17,7 +20,7 @@ REVERSED = [100, 0, "L", 100, 80, 0, 80, 0, 0, 100, 0]
 
 
 def capture(*, stack=STACK, path=RECT, version="pre", pcb_id="board-id", body_extra="", composite=False,
-            frame=native.FRAME, order=None, project=native.PROJECT):
+            frame=native.FRAME, order=None, project=native.PROJECT, admit=None):
     entry, _, sheet = native.files()
     if pcb_id != "board-id":
         obj = json.loads(entry.text())
@@ -44,6 +47,11 @@ def capture(*, stack=STACK, path=RECT, version="pre", pcb_id="board-id", body_ex
     original = jlc_adapter.artifact(saved.encode("utf-16"), location="Document without a file suffix: 板")
     group = (entry, original, sheet)
     pin = jlc_adapter.Binding(project, version, "4.1.128", tuple((a.location, a.sha256) for a in group), frame)
+    if admit is not None:
+        # The fixture's trusted side freezes the authored native artifacts
+        # and frame before adapter output exists; never derive permission or
+        # expected checksums from the returned Observation.
+        admit(pin, group)
     adapter = jlc_adapter.CompositeJLC if composite else jlc_adapter.StaticJLC
     observation = adapters.read(adapter(pin, group[1:]), entry, jlc_adapter.GEOMETRY,
                                 project_id=project, revision=version)
@@ -212,3 +220,330 @@ class BoardDeltaTests(unittest.TestCase):
         self.assertEqual(result["stack"]["issues"][0]["code"], "unverified_layer_mapping_or_thickness_source")
         self.assertEqual(self.compare(before, (replace(obs, status="STALE"), raw))["issues"][0]["code"],
                          "stale_or_invalid_capture")
+
+
+class BoardDeltaSourceTests(unittest.TestCase):
+    def fixture(self, *, frame_scope="project-physical-origin-and-axes", **options):
+        reviews = []
+
+        def admit(binding, originals):
+            entries = tuple(source_locator.Entry(
+                data.location, original_index.OriginalBinding(
+                    binding.project_id, binding.revision,
+                    f"local-private-path/not-printed-{binding.revision}/{i}", data.sha256))
+                for i, data in enumerate(originals))
+            grants = {entry.binding.artifact_id:
+                      original_index.OriginalGrant(entry.binding, 1, 200, 200, 1_000_000)
+                      for entry in entries}
+            manifest = source_locator.Manifest(binding.project_id, binding.revision, entries)
+            reviews.append(board_delta.SourceReview(binding, frame_scope, entries, manifest, grants))
+
+        observation, original = capture(admit=admit, **options)
+        return observation, original, reviews[0]
+
+    def compare(self, before, after):
+        outs = board_delta.compare_with_sources(before[0], after[0], before_review=before[2], after_review=after[2])
+        self.assertFalse(outs["write_authorized"])
+        rendered = json.dumps(outs, ensure_ascii=False)
+        for obs, original, review in (before, after):
+            self.assertNotIn(original.location, rendered)
+            self.assertNotIn(obs.artifact.location, rendered)
+            self.assertNotIn("local-private-path", rendered)
+        self.assertNotIn('"locator":', rendered)
+        self.assertNotIn('"offset":', rendered)
+        self.assertNotIn('"physical_source":', rendered)
+        self.assertNotIn('"layer_source":', rendered)
+        return outs
+
+    def true_line(self, proof, original, key, fields, source_review):
+        self.assertEqual(proof["status"], "BOUND")
+        self.assertEqual(proof["artifact_sha256"], original.sha256)
+        self.assertEqual(proof["subkeys"], fields)
+        proper = next(e.binding for e in source_review.whole_read if e.location == original.location)
+        self.assertEqual(proof["artifact_id_sha256"], sha256(proper.artifact_id.encode()).hexdigest())
+        text = original.text().splitlines(keepends=True)[proof["line"] - 1]
+        head, body = text.rstrip("\r\n").split("||")
+        self.assertEqual(json.loads(head)["id"], key)
+        values = json.loads(body[:-1])
+        self.assertTrue(all(field[1:] in values for field in fields))
+        codec = "utf-16-le" if original.raw[:2] == b"\xff\xfe" else "utf-16-be"
+        self.assertEqual(proof["fragment_sha256"], sha256(text.encode(codec)).hexdigest())
+        return values
+
+    def test_actual_adapters_frames_and_exact_field_proofs_with_old_only_default_preserved(self):
+        before = self.fixture()
+        changed = (STACK[0], (16, "SIGNAL", 1, 0.17), *STACK[2:])
+        after = self.fixture(path=["R", 0, 80, 101, 80, 0, 0], stack=changed, version="post",
+                             composite=True, order=(3, 2, 1, 0))
+        _real = frame_audit.audit
+        with patch.object(frame_audit, "audit", wraps=_real) as audited, patch.object(
+                source_locator, "locate", wraps=source_locator.locate) as located:
+            result = self.compare(before, after)
+        self.assertEqual([call.args[0] for call in audited.call_args_list], [before[0], after[0]])
+        self.assertEqual(located.call_count, 4)
+        self.assertTrue(all(c.kwargs["include_bytes"] is False for c in located.call_args_list))
+        self.assertEqual((result["status"], result["evidence_status"]), ("CHANGED", "BOUND"))
+        layer, = result["stack"]["changes"]
+        self.assertEqual(layer["fields"], ["thickness_nm"])
+        for side, case in (("before", before), ("after", after)):
+            _, original, review = case
+            self.true_line(result["outline"]["evidence"][side], original, "original-edge", ["/path"], review)
+            item, = layer["evidence"][side]
+            substantiated = self.true_line(item, original, native.encode(["LAYER_PHYS", 16]),
+                                           ["/zIndex", "/thickness"], review)
+            self.assertEqual(substantiated["zIndex"], 1)
+            self.assertEqual(substantiated["thickness"], 0.16 if side == "before" else 0.17)
+        legacy = board_delta.compare(before[0], after[0])
+        self.assertIn("locator", legacy["outline"]["before"]["source"])
+        self.assertNotIn("evidence", legacy["outline"])
+
+    def test_same_numbers_with_different_frame_domains_are_not_necessarily_comparable(self):
+        before = self.fixture()
+        # Same canonical rectangle reached by a different independent origin
+        # and handedness, not by accepting equal raw X/Y as a common frame.
+        other_frame = adapters.Frame((2_000_000 - 100*25_400, 3_000_000), (1, 0), (0, 1), "front")
+        after = self.fixture(frame=other_frame, version="post")
+        self.assertNotEqual(before[0].frame, after[0].frame)
+        a = self.compare(before, after)
+        self.assertEqual((a["status"], a["evidence_status"]), ("MATCH", "NOT_APPLICABLE"))
+        alternate_scope = (*after[:2], replace(after[2], frame_scope="other-zero-and-axes"))
+        b = self.compare(before, alternate_scope)
+        self.assertEqual(b["issues"], [{"code": "canonical_frame_scope_mismatch"}])
+        c = self.compare(before, (*after[:2], replace(after[2], binding=replace(after[2].binding, frame=native.FRAME))))
+        self.assertEqual(c["issues"], [{"side": "after", "code": "review_frame_mismatch"}])
+        self.assertEqual((b["status"], c["status"]), ("UNKNOWN", "UNKNOWN"))
+
+    def test_old_original_replacement_and_no_read_authority_keep_side_unverified(self):
+        before = self.fixture()
+        after = self.fixture(path=["R", 0, 80, 101, 80, 0, 0], version="post")
+        old_bytes = replace(after[0], related=(before[1], after[0].related[1]))
+        with patch.object(frame_audit, "audit", wraps=frame_audit.audit) as checked:
+            held = self.compare(before, (old_bytes, before[1], after[2]))
+        self.assertEqual(checked.call_count, 1)  # only the approved original side
+        self.assertEqual(held["issues"], [{"side": "after", "code": "original_digest_or_scope_mismatch"}])
+        denied = self.compare(before, (*after[:2], replace(after[2], whole_read=())))
+        self.assertEqual(denied["issues"], [{"side": "after", "code": "original_read_not_authorized"}])
+        self.assertNotIn(after[1].sha256, json.dumps(denied))
+        no_review = self.compare(before, (*after[:2], None))
+        self.assertEqual(no_review["issues"], [{"side": "after", "code": "independent_source_review_required"}])
+
+    def test_two_stable_placements_at_same_position_are_not_two_objects_at_one_locator(self):
+        before = self.fixture()
+        same_xy = native.row("COMPONENT", "peer-key", dict(
+            x=12.5, y=-5, angle=90, layerId=2, attrs={"Unique ID": "peer-placement"}), 5)
+        real = self.fixture(body_extra=same_xy, version="post")
+        placement, another = real[0].placements
+        self.assertEqual(placement.pose, another.pose)
+        self.assertNotEqual(placement.source.locator, another.source.locator)
+        self.assertEqual(self.compare(before, real)["status"], "MATCH")
+        swapped = replace(another, source=replace(another.source, locator=placement.source.locator))
+        fabricated = replace(real[0], placements=(placement, swapped))
+        self.assertEqual(frame_audit.audit(fabricated)["status"], "MATCH")
+        result = self.compare(before, (fabricated, *real[1:]))
+        self.assertEqual((result["status"], result["issues"]),
+                         ("UNKNOWN", [{"side": "after", "code": "unproven_native_record_ownership"}]))
+
+    def test_known_outline_delta_outweighs_unknown_or_corrupt_stack_without_filling(self):
+        for stack_mode in ("homogeneous", "missing-thickness", "bad-thickness-observation"):
+            with self.subTest(stack_mode=stack_mode):
+                alike = (STACK[0], (16, "SIGNAL", 1, 0.16), (17, "SIGNAL", 2, 0.16), STACK[-1])
+                before = self.fixture(stack=alike if stack_mode == "homogeneous" else STACK)
+                after_stack = (alike[0], (31, "SIGNAL", 1, 0.16), (32, "SIGNAL", 2, 0.16), alike[-1])
+                if stack_mode != "homogeneous":
+                    after_stack = (STACK[0], (16, "SIGNAL", 1, None), *STACK[2:]) if (
+                        stack_mode == "missing-thickness") else STACK
+                after = self.fixture(stack=after_stack, path=["R", 0, 80, 101, 80, 0, 0], version="post")
+                if stack_mode == "bad-thickness-observation":
+                    corrupt = tuple(replace(item, source=adapters.Quantity("1.34", "0.1mm"))
+                                    if item.layer == "16" else item for item in after[0].thicknesses)
+                    after = (replace(after[0], thicknesses=corrupt), *after[1:])
+                result = self.compare(before, after)
+                self.assertEqual((result["status"], result["stack"]["status"], result["outline"]["status"],
+                                  result["evidence_status"]), ("CHANGED", "UNKNOWN", "CHANGED", "BOUND"))
+                self.assertEqual(result["outline"]["evidence"]["after"]["subkeys"], ["/path"])
+
+    def test_current_grant_denial_and_ambiguous_locator_only_affect_line_evidence(self):
+        before = self.fixture()
+        after = self.fixture(path=["R", 0, 80, 101, 80, 0, 0], version="post")
+        _, original, review = after
+        own = next(e for e in review.whole_read if e.location == original.location)
+        for policy, reason in (
+            (replace(review, grants=None), "not_authorized"),
+            (replace(review, grants={own.binding.artifact_id: original_index.OriginalGrant(
+                own.binding, 1, 2, 2, 1_000_000)}), "outside_scope"),
+            (replace(review, manifest=replace(review.manifest, entries=(*review.manifest.entries,
+                replace(own, binding=replace(own.binding, artifact_id="ambiguous-other-id"))))), "ambiguous_locator"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.compare(before, (*after[:2], policy))
+                self.assertEqual((result["status"], result["evidence_status"]), ("CHANGED", "UNKNOWN"))
+                self.assertEqual(result["outline"]["evidence"]["before"]["status"], "BOUND")
+                self.assertEqual(result["outline"]["evidence"]["after"], {"status": "UNKNOWN", "reason": reason})
+                self.assertNotIn(original.sha256, json.dumps(result))
+
+        alternate_binding = replace(own.binding, artifact_id="rebinding-same-hash-to-another-owner")
+        substituted = replace(review, manifest=replace(review.manifest, entries=tuple(
+            replace(e, binding=alternate_binding) if e == own else e for e in review.manifest.entries)),
+            grants={alternate_binding.artifact_id:
+                    original_index.OriginalGrant(alternate_binding, 1, 200, 200, 1_000_000)})
+        bad = self.compare(before, (*after[:2], substituted))
+        self.assertEqual(bad["outline"]["evidence"]["after"],
+                         {"status": "UNKNOWN", "reason": "original_artifact_binding_mismatch"})
+
+    def test_single_line_budget_cannot_be_multiplied_but_its_distinct_fields_share_the_proof(self):
+        before = self.fixture()
+        changed = (STACK[0], (16, "SIGNAL", 1, 0.17), *STACK[2:])
+        after = self.fixture(stack=changed, path=["R", 0, 80, 101, 80, 0, 0], version="post")
+        entry = next(e for e in after[2].whole_read if e.location == after[1].location)
+        grant = original_index.OriginalGrant(entry.binding, 1, 200, 1, 1_000_000)
+        review = replace(after[2], grants={entry.binding.artifact_id: grant})
+        result = self.compare(before, (*after[:2], review))
+        self.assertEqual(result["outline"]["evidence"]["after"]["status"], "BOUND")
+        self.assertEqual(result["stack"]["changes"][0]["evidence"]["after"],
+                         [{"status": "UNKNOWN", "reason": "response_budget"}])
+        outline_id = result["outline"]["evidence"]["after"]["line"]
+        outline_length = len(after[1].text().splitlines(keepends=True)[outline_id - 1].encode("utf-16-le"))
+        limited_bytes = replace(grant, max_lines=200, max_bytes=outline_length)
+        byte_test = self.compare(before, (*after[:2], replace(review, grants={entry.binding.artifact_id: limited_bytes})))
+        self.assertEqual(byte_test["outline"]["evidence"]["after"]["status"], "BOUND")
+        self.assertEqual(byte_test["stack"]["changes"][0]["evidence"]["after"],
+                         [{"status": "UNKNOWN", "reason": "response_budget"}])
+        only_thickness = self.fixture(stack=changed, version="post")
+        entry2 = next(e for e in only_thickness[2].whole_read if e.location == only_thickness[1].location)
+        grant2 = replace(grant, binding=entry2.binding)
+        only = self.compare(before, (*only_thickness[:2],
+            replace(only_thickness[2], grants={entry2.binding.artifact_id: grant2})))
+        self.assertEqual(only["evidence_status"], "BOUND")
+        self.assertEqual(only["stack"]["changes"][0]["evidence"]["after"][0]["subkeys"], ["/zIndex", "/thickness"])
+
+    def test_equal_uuid_duplicate_document_does_not_give_an_independent_host(self):
+        before = self.fixture()
+        repeated = self.fixture(body_extra=native.doc("PCB", "board-id"), version="post")
+        self.assertEqual(repeated[0].status, "READ")  # legacy format reader can merge repeated headers
+        result = self.compare(before, repeated)
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["issues"][0]["code"], "unverified_native_scope_or_sources")
+        self.assertEqual(result["issues"][0]["upstream_reason"], "duplicate_document_uuid")
+
+    def test_native_local_stack_diagnostics_preserve_independent_outline_and_grant(self):
+        before = self.fixture(path=["R", 0, 80, 107, 80, 0, 0])
+        expected = before[0].outline.outer_nm
+        orphan = native.row("LAYER_PHYS", ["LAYER_PHYS", 881],
+                            dict(zIndex=955, thickness=0.60), 17)
+        for mode, options in (
+            ("negative-copper-thickness", dict(stack=(STACK[0], (16, "SIGNAL", 1, -0.02), *STACK[2:]))),
+            ("orphan-physical-row", dict(body_extra=orphan, composite=True)),
+        ):
+            with self.subTest(mode=mode):
+                after = self.fixture(path=["R", 0, 80, 116, 80, 0, 0], version=mode, **options)
+                self.assertEqual(after[0].status, "UNKNOWN")
+                self.assertEqual([gap.reason for gap in after[0].gaps], ["invalid_layer"])
+                self.assertTrue(after[0].outline.rectangular)
+                self.assertEqual(abs(min(x for x, _ in expected) - min(x for x, _ in after[0].outline.outer_nm)), 228600)
+                self.assertEqual(frame_audit.audit(after[0])["status"], "UNKNOWN")
+                self.assertEqual(board_delta.compare(before[0], after[0])["outline"]["status"], "UNKNOWN")
+                result = self.compare(before, after)
+                self.assertEqual((result["status"], result["stack"]["status"], result["stack"]["numeric_status"],
+                                  result["outline"]["status"], result["evidence_status"]),
+                                 ("CHANGED", "UNKNOWN", "UNKNOWN", "CHANGED", "BOUND"))
+                for side, scene in (("before", before), ("after", after)):
+                    self.true_line(result["outline"]["evidence"][side], scene[1],
+                                   "original-edge", ["/path"], scene[2])
+                denied = self.compare(before, (*after[:2], replace(after[2], grants=None)))
+                self.assertEqual((denied["status"], denied["stack"]["status"], denied["evidence_status"]),
+                                 ("CHANGED", "UNKNOWN", "UNKNOWN"))
+                self.assertEqual(denied["outline"]["evidence"]["after"],
+                                 {"status": "UNKNOWN", "reason": "not_authorized"})
+                self.assertNotIn(after[1].sha256, json.dumps(denied))
+                same = self.fixture(path=["R", 0, 80, 107, 80, 0, 0], version=mode + "-same", **options)
+                unchanged_outline = self.compare(before, same)
+                self.assertEqual((unchanged_outline["status"], unchanged_outline["outline"]["status"],
+                                  unchanged_outline["evidence_status"]), ("UNKNOWN", "MATCH", "NOT_APPLICABLE"))
+
+    def test_physical_stack_gap_thickness_uses_exact_native_tenths_of_mm(self):
+        before = self.fixture(path=["R", 0, 80, 107, 80, 0, 0])
+        changed_path = ["R", 0, 80, 116, 80, 0, 0]
+        for raw, expected_nm in ((-0.00001, -1), (-0.20001, -20001), (0.00001, 1), (0.60001, 60001)):
+            with self.subTest(raw=raw):
+                if raw < 0:
+                    options = {"stack": (STACK[0], (16, "SIGNAL", 1, raw), *STACK[2:])}
+                else:
+                    orphan = native.row("LAYER_PHYS", ["LAYER_PHYS", 881],
+                                        dict(zIndex=955, thickness=raw), 17)
+                    options = {"body_extra": orphan, "composite": True}
+                after = self.fixture(path=changed_path, version=f"raw-{expected_nm}", **options)
+                observation, original, review = after
+                gap, = observation.gaps
+                self.assertEqual((observation.status, gap.reason), ("UNKNOWN", "invalid_layer"))
+                self.assertTrue(observation.outline.rectangular)
+                line = original.text().splitlines()[int(gap.locator.rsplit(":", 1)[1]) - 1]
+                operand = json.loads(line.split("||")[1][:-1], parse_float=Decimal)["thickness"]
+                self.assertEqual(operand * 100_000, expected_nm)  # one native unit is 100,000 nm
+                out = self.compare(before, after)
+                self.assertEqual((out["status"], out["outline"]["status"], out["stack"]["status"],
+                                  out["stack"]["numeric_status"], out["evidence_status"]),
+                                 ("CHANGED", "CHANGED", "UNKNOWN", "UNKNOWN", "BOUND"))
+                self.assertEqual(out["stack"]["changes"], [])
+                xs_before, xs_after = ([x for x, _ in out["outline"][side]["outline_nm"]]
+                                       for side in ("before", "after"))
+                self.assertEqual((max(xs_after) - min(xs_after)) - (max(xs_before) - min(xs_before)), 228600)
+                self.assertEqual(self.true_line(out["outline"]["evidence"]["after"], original,
+                                                "original-edge", ["/path"], review)["path"], changed_path)
+                self.assertEqual(board_delta.compare(before[0], observation)["outline"]["status"], "UNKNOWN")
+
+    def test_unrepresentable_physical_thickness_remains_unknown(self):
+        before = self.fixture()
+        # One tenth of a nanometre beyond the representable values, not a
+        # licence to round or to widen the original physical-only exception.
+        orphan = native.row("LAYER_PHYS", ["LAYER_PHYS", 881], dict(zIndex=955, thickness=0.600001), 17)
+        for options in ({"stack": (STACK[0], (16, "SIGNAL", 1, -0.200001), *STACK[2:])},
+                        {"body_extra": orphan, "composite": True}):
+            with self.subTest(options=options):
+                after = self.fixture(path=["R", 0, 80, 116, 80, 0, 0], version="unrepresentable", **options)
+                self.assertEqual([gap.reason for gap in after[0].gaps], ["invalid_layer"])
+                self.assertTrue(after[0].outline.rectangular)
+                out = self.compare(before, after)
+                self.assertEqual((out["status"], out["outline"]["status"], out["evidence_status"]),
+                                 ("UNKNOWN", "UNKNOWN", "UNKNOWN"))
+                self.assertNotIn("evidence", out["outline"])
+
+    def test_not_every_invalid_layer_is_isolated_to_a_recognized_physical_field(self):
+        before = self.fixture()
+        variants = (
+            # Bad zIndex on the actual outline layer is an invalid_layer
+            # diagnostic although the native view still retains its rectangle.
+            (native.row("LAYER_PHYS", ["LAYER_PHYS", 11], dict(zIndex="unresolved"), 17), False),
+            # Same copper-layer key and negative number as the positive
+            # control, but a presently unrecognized extra field.
+            (native.row("LAYER_PHYS", ["LAYER_PHYS", 16],
+                        dict(zIndex=1, thickness=-0.02, unresolvedAction="unknown"), 17), False),
+            # Another active unsupported board object, even alongside a
+            # genuine bad thickness, cannot be swept into the local case.
+            (native.row("LAYER_PHYS", ["LAYER_PHYS", 16], dict(zIndex=1, thickness=-0.02), 17)
+             + native.row("ARC", "unknown-geometry", dict(layerId=11), 18), False),
+        )
+        for raw, compound in variants:
+            with self.subTest(records=raw):
+                after = self.fixture(path=["R", 0, 80, 116, 80, 0, 0], version="not-local",
+                                     body_extra=raw, composite=compound)
+                self.assertEqual(after[0].status, "UNKNOWN")
+                self.assertEqual(after[0].outline.rectangular, True)
+                excluded = self.compare(before, after)
+                self.assertEqual((excluded["status"], excluded["outline"]["status"], excluded["evidence_status"]),
+                                 ("UNKNOWN", "UNKNOWN", "UNKNOWN"))
+                self.assertNotIn("evidence", excluded["outline"])
+                self.assertNotIn(after[1].sha256, json.dumps(excluded))
+
+    def test_local_recovery_demands_exact_fresh_gap_projection_and_original_frame(self):
+        before = self.fixture()
+        after = self.fixture(path=["R", 0, 80, 116, 80, 0, 0], version="isolated",
+                             stack=(STACK[0], (16, "SIGNAL", 1, -0.02), *STACK[2:]))
+        ob, source, review = after
+        gap, = ob.gaps
+        forged = replace(ob, gaps=(replace(gap, locator=ob.outline.source.locator),))
+        invalid = self.compare(before, (forged, source, review))
+        self.assertEqual((invalid["status"], invalid["outline"]["status"]), ("UNKNOWN", "UNKNOWN"))
+        wrong_frame = replace(review, binding=replace(review.binding, frame=replace(review.binding.frame,
+                                                                                      observed_face="front")))
+        invalid = self.compare(before, (ob, source, wrong_frame))
+        self.assertEqual(invalid["issues"], [{"side": "after", "code": "review_frame_mismatch"}])
