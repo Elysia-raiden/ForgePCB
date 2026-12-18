@@ -8,9 +8,11 @@ from unittest.mock import patch
 from forgepcb import builder, emit, fabrication, grid, probe
 
 if __package__:
+    from . import test_build_binding as single
     from . import test_build_join as mixed
     from .test_ground_pour import NODE, observe_ground_command
 else:
+    import test_build_binding as single
     import test_build_join as mixed
     from test_ground_pour import NODE, observe_ground_command
 
@@ -34,7 +36,7 @@ def replace_raw(old, new):
     return change
 
 
-class GeneratorGateTests(unittest.TestCase):
+class GeneratorGateFixture(unittest.TestCase):
     def setUp(self):
         self.case = mixed.BuildJoinTests()
         self.case.setUp()
@@ -106,6 +108,8 @@ class GeneratorGateTests(unittest.TestCase):
         self.assertEqual(effects, [])
         self.assertEqual(list(case.out.iterdir()), [])
 
+
+class GeneratorGateTests(GeneratorGateFixture):
     def test_geometry_bytes_are_rejected_before_wire_route_or_next_generator(self):
         for label, change in (
                 ("root null", lambda _: "null"),
@@ -224,3 +228,206 @@ class GeneratorGateTests(unittest.TestCase):
             with self.subTest(program=program):
                 self.rejected("geometry", "生成器 geometry 证据 UNKNOWN",
                               geometry=lambda _: probe.run([NODE, "-e", program]))
+
+
+def record_report(raw, *, amend=lambda report: None, warnings=False):
+    """A synthetic report in the independently reported RC record-emitter structure."""
+    value = json.loads(raw)
+    value["validate"] = {"errors": [], "warnings": ["保留格式提示"] if warnings else []}
+    value["erc"] = {"errors": [], "warnings": [{"id": "noConnect", "message": "未连接的提示"}] if warnings else []}
+    value["drc"] = {"errors": 0, "warnings": int(warnings),
+                    "findings": [{"code": "clearanceNote", "level": "warn", "message": "净距提示"}] if warnings else []}
+    value["lint"] = {"errors": 0, "warnings": 0, "findings": []}
+    value["netcheck"] = {"match": True, "issues": []}
+    value["audit"] = {"ok": True, "netcheck": {"match": True, "issues": []}, "diff": {"ok": True},
+                      "missingPins": [], "pinTwice": {"spec": [], "built": []}, "ncViolations": []}
+    value["schDrc"] = {"passed": True, "counts": {"fatalError": 0, "error": 0, "warning": 1}}
+    value["intent"] = {"errors": [], "suggestions": ["无需修改决策"]}
+    amend(value)
+    return json.dumps(value, ensure_ascii=False).encode()
+
+
+def geometry_change(raw, amend):
+    data = json.loads(raw)
+    amend(data)
+    return json.dumps(data, ensure_ascii=False)
+
+
+def add_schematic(data):
+    data["units"]["schematic"] = "sheet units"
+    data["parts"] = [
+        {"ref": "R1", "pins": [{"num": "01", "net": None, "at": [-20, 0]},
+                              {"num": "1", "net": "GND", "at": [20, 0], "sheetAt": [400, 540]}]},
+        {"ref": "C1", "pins": [{"num": "1", "net": "RTN", "at": [5, 10], "sheetAt": None}]},
+    ]
+
+
+class GeneratorGateR2Tests(GeneratorGateFixture):
+    def test_record_emitter_report_warnings_are_preserved_in_both_mixed_consumers(self):
+        for deferred in (False, True):
+            case = self.case
+            case.set_case(rename=deferred)
+            with self.subTest(deferred=deferred), self.producer(
+                    geometry=lambda raw: geometry_change(raw, add_schematic),
+                    report=lambda raw: record_report(raw, warnings=True), node=bool(NODE)) as proof:
+                wire, called, effects, route, materialize = proof
+
+                def observe(design, geometry):
+                    self.assertEqual(geometry["units"], {"pcb": "mil", "schematic": "sheet units"})
+                    self.assertIsNone(geometry["parts"][0]["pins"][0]["net"])
+                    self.assertNotIn("sheetAt", geometry["parts"][0]["pins"][0])
+                    self.assertIsNone(geometry["parts"][1]["pins"][0]["sheetAt"])
+                    return wire(design, geometry)
+
+                result = case.run_join(escape=None, wire=observe, defer_ground=deferred)
+                if deferred:
+                    self.assertFalse(case.final.exists())
+                    self.assertEqual(result.report["status"], "UNKNOWN")
+                    pinned, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
+                    result = result.complete(metrology=pinned, ground_evidence=receipt)
+                route.assert_called_once()
+                materialize.assert_called_once()
+            self.assertEqual(called, ["geometry", "wire", "plan", "report", "pour"])
+            self.assertEqual(effects, ["create", "save"])
+            self.assertEqual(result["before_pour"], [{"code": "clearanceNote", "level": "warn", "message": "净距提示"}])
+            self.assertEqual(result["validation_warnings"], ["保留格式提示"])
+            self.assertEqual(result["erc_warnings"], [{"id": "noConnect", "message": "未连接的提示"}])
+            case.tables()
+            self.assertEqual(set(fabrication.assembly(case.out, case.result())),
+                             {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    def test_native_valid_failures_and_inconsistent_counts_are_not_interchangeable(self):
+        for change, path in (
+                (lambda r: r["validate"].update(errors=["bad record"]), "validate.errors"),
+                (lambda r: r["erc"].update(errors=[{"id": "actualEr"}]), "erc.errors"),
+                (lambda r: r["drc"].update(errors=1, findings=[{"level": "error", "code": "short"}]), "drc.errors"),
+                (lambda r: r["lint"].update(errors=1, findings=[{"level": "error", "code": "spacing"}]), "lint.errors"),
+                (lambda r: r.update(schDrc={"passed": False, "counts": {"fatalError": 1}}), "schDrc.passed"),
+                (lambda r: r.update(intent={"errors": [{"code": "undriven"}]}), "intent.errors")):
+            with self.subTest(path=path):
+                self.rejected("report", rf"静态规则检查失败：{path}",
+                              report=lambda raw: record_report(raw, amend=change), deferred=True)
+        for i, (change, path) in enumerate((
+                (lambda r: r["drc"].update(findings=[{"level": "error", "code": "short"}]), r"drc\.errors"),
+                (lambda r: r["drc"].update(warnings=1), r"drc\.errors"),
+                (lambda r: r["lint"].update(errors=1), r"lint\.errors"),
+                (lambda r: r["lint"].update(findings=[{"level": "warn", "code": "hint"}]), r"lint\.errors"),
+                (lambda r: r["lint"].update(findings=[{"level": "warning"}]), r"lint\.findings"),
+                (lambda r: r["lint"].update(warnings=True), r"lint\.warnings"),
+                (lambda r: r["drc"].update(warnings=0.0), r"drc\.warnings"),
+                (lambda r: r["validate"].update(errors=0), r"validate\.errors"),
+                (lambda r: r["erc"].update(errors=0), r"erc\.errors"),
+                (lambda r: r["drc"].update(warnings=[]), r"drc\.warnings"),
+                (lambda r: r["validate"].update(errors=[None]), r"validate\.errors"),
+                (lambda r: r["erc"].update(errors=["not a diagnostic record"]), r"erc\.errors"),
+        )):
+            with self.subTest(path=path, item=i):
+                self.rejected("report", rf"report 证据 UNKNOWN：.*{path}",
+                              report=lambda raw: record_report(raw, amend=change), deferred=bool(i % 2))
+
+    def test_nested_checks_are_consistent_or_block_before_native_effects(self):
+        for i, (change, path) in enumerate((
+                (lambda r: r["netcheck"].update(issues=[{"code": "missing"}]), r"netcheck\.match"),
+                (lambda r: r["netcheck"].update(match=False), r"netcheck\.match"),
+                (lambda r: r["audit"]["netcheck"].update(issues=[{"code": "missing"}]), r"audit\.netcheck"),
+                (lambda r: r["audit"]["netcheck"].update(match=False, issues=["missing"]), r"audit\.netcheck"),
+                (lambda r: r["audit"]["diff"].update(ok=False), r"audit\.diff\.ok"),
+                (lambda r: r["audit"].update(missingPins=[["R1", "01"]]), r"audit\.missingPins"),
+                (lambda r: r["audit"]["pinTwice"].update(spec=["R1"]), r"audit\.pinTwice\.spec"),
+                (lambda r: r["audit"]["pinTwice"].update(built=["R1"]), r"audit\.pinTwice\.built"),
+                (lambda r: r["audit"].update(ncViolations=[{"code": "not-nc"}]), r"audit\.ncViolations"),
+                (lambda r: r["audit"].update(ncViolations=False), r"audit\.ncViolations"),
+                (lambda r: r["schDrc"]["counts"].update(error=2), r"schDrc\.passed"),
+                (lambda r: r["schDrc"]["counts"].update(fatalError=True), r"schDrc\.counts\.fatalError"),
+                (lambda r: r["schDrc"].update(passed="true"), r"schDrc\.passed"),
+                (lambda r: r["intent"].update(errors=False), r"intent\.errors"),
+                (lambda r: r.update(intent={}), r"intent\.errors"),
+                (lambda r: r.update(schDrc={}), r"schDrc"),
+        )):
+            with self.subTest(path=path, item=i):
+                self.rejected("report", rf"report 证据 UNKNOWN：.*{path}",
+                              report=lambda raw: record_report(raw, amend=change), deferred=bool(i % 2))
+        self.rejected("report", r"静态规则检查失败：audit\.ok",
+                      report=lambda raw: record_report(raw, amend=lambda r: r["audit"].update(
+                          ok=False, diff={"ok": False})))
+        self.rejected("report", r"静态规则检查失败：netcheck\.match",
+                      report=lambda raw: record_report(raw, amend=lambda r: r.update(
+                          netcheck={"match": False, "issues": [{"code": "missing"}]},
+                          audit={"ok": True})))
+        self.rejected("report", r"report 证据 UNKNOWN：drc\.errors / findings",
+                      report=alter("drc", "findings", [{"level": "error", "code": "also wrong in legacy"}]))
+
+    def test_geometry_projection_is_checked_before_wire(self):
+        for i, (change, path) in enumerate((
+                (lambda g: g.update(units=[]), r"units"),
+                (lambda g: g["units"].update(pcb="mm"), r"units\.pcb"),
+                (lambda g: g["units"].update(schematic="mil"), r"units\.schematic"),
+                (lambda g: g.update(parts={}), r"parts"),
+                (lambda g: g["parts"][0].update(pins=None), r"parts\[0\]\.pins"),
+                (lambda g: g["parts"][0]["pins"][0].update(at=[True, 0]), r"parts\[0\]\.pins\[0\]\.at"),
+                (lambda g: g["parts"][0]["pins"][0].update(at=[0]), r"parts\[0\]\.pins\[0\]\.at"),
+                (lambda g: g["parts"][0]["pins"][1].update(sheetAt=[1, "2"]), r"parts\[0\]\.pins\[1\]\.sheetAt"),
+                (lambda g: g["parts"][0]["pins"][0].update(net=False), r"parts\[0\]\.pins\[0\]\.net"),
+                (lambda g: g.update(footprints=None), r"footprints"),
+                (lambda g: g["footprints"][0].update(pads={}), r"footprints\[0\]\.pads"),
+                (lambda g: g["footprints"][0]["pads"][0].update(at=[False, 1]), r"\.at"),
+                (lambda g: g["footprints"][0]["pads"][0].update(boardAt=["360", 160]), r"\.boardAt"),
+                (lambda g: g["footprints"][0]["pads"][0].update(width=False), r"\.width"),
+                (lambda g: g["footprints"][0]["pads"][0].update(height="30"), r"\.height"),
+                (lambda g: g["footprints"][0]["pads"][0].update(layer="2"), r"\.layer"),
+        )):
+            def change_raw(raw):
+                def amend(g):
+                    add_schematic(g)
+                    change(g)
+                return geometry_change(raw, amend)
+
+            with self.subTest(path=path, item=i):
+                self.rejected("geometry", rf"geometry 证据 UNKNOWN：.*{path}",
+                              geometry=change_raw, deferred=bool(i % 2))
+
+    def test_double_side_independent_native_membership_is_checked_before_wire(self):
+        def local_only(pad):
+            pad["at"] = [0, 0]
+            del pad["boardAt"]
+
+        for i, (edit, diagnostic) in enumerate((
+                (local_only, r"\.boardAt"),
+                (lambda pad: pad.update(at=[0, 0], boardAt=None), r"\.boardAt"),
+                (lambda pad: pad.update(layer=1 if pad["layer"] == 2 else 2), "实际层"),
+                (lambda pad: pad.update(num="SENSITIVE_RAW_MARKER"), "焊盘脚号"))):
+            def amend(g):
+                edit(g["footprints"][0]["pads"][0])
+            with self.subTest(item=i):
+                self.rejected("geometry", rf"geometry 证据 UNKNOWN：.*{diagnostic}",
+                              geometry=lambda raw: geometry_change(raw, amend), deferred=bool(i % 2))
+        self.rejected("geometry", "geometry 证据 UNKNOWN：.*稳定身份", deferred=True,
+                      geometry=lambda raw: geometry_change(raw, lambda g: g["footprints"][0].update(
+                          native_id="SENSITIVE_RAW_MARKER")))
+
+    def test_ordinary_local_coordinates_can_reach_wire_without_claiming_world_placement(self):
+        case = single.BuildBindingTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        original = case.generator
+        compact = {"units": {"pcb": "mil", "schematic": "sheet units"}, "parts": [
+            {"ref": "R1", "pins": [{"num": "01", "net": None, "at": [-10, 0]}]}],
+            "footprints": [{"ref": "R1", "pads": [{"num": "01", "net": None, "at": [0, 0],
+                                                    "width": 25, "height": 20, "layer": 1}]}]}
+
+        class ReachedWire(ValueError):
+            pass
+
+        def generator(cmd):
+            return emit.encode(compact) if "--geometry" in cmd else original(cmd)
+
+        def wire(design, observed):
+            self.assertEqual(observed, compact)
+            self.assertNotIn("boardAt", observed["footprints"][0]["pads"][0])
+            raise ReachedWire("ordinary wire accepted the local-only shape")
+
+        with patch.object(case, "generator", side_effect=generator):
+            with self.assertRaises(ReachedWire):
+                case.build(legacy=True, wire=wire)
+        self.assertFalse(case.final.exists())
+        self.assertFalse((case.out/"project").exists())

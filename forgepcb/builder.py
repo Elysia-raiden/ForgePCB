@@ -95,41 +95,212 @@ def _generator_run(command, stage):
         raise ValueError(f"生成器 {stage} 证据 UNKNOWN：未取得可读取的生成结果") from None
 
 
+def _generator_unknown(stage, path, reason):
+    raise ValueError(f"生成器 {stage} 证据 UNKNOWN：{path} {reason}")
+
+
+def _generator_geometry(raw, *, two_sided_smd):
+    geometry = _generator_json(raw, "geometry")
+
+    def require(condition, path, reason):
+        if not condition:
+            _generator_unknown("geometry", path, reason)
+
+    # Older callers may supply no geometry projection here. This does not
+    # make it routable: the existing route/clearance checks still apply.
+    if not two_sided_smd and not any(k in geometry for k in ("units", "parts", "footprints")):
+        return geometry
+
+    units = geometry.get("units")
+    require(type(units) is dict, "units", "必须是对象")
+    require(units.get("pcb") == "mil", "units.pcb", "必须是 mil")
+    if "schematic" in units:
+        require(units["schematic"] == "sheet units", "units.schematic", "必须是 sheet units")
+
+    def rows(parent, key, path):
+        values = parent.get(key)
+        require(type(values) is list, path, "必须是数组")
+        for i, row in enumerate(values):
+            place = f"{path}[{i}]"
+            require(type(row) is dict, place, "必须是对象")
+            yield place, row
+
+    def coordinate(value, path):
+        require(type(value) is list and len(value) == 2 and all(clearance.finite(x) for x in value),
+                path, "必须是有限数值坐标对")
+
+    if "parts" in geometry:
+        for loc, row in rows(geometry, "parts", "parts"):
+            if "ref" in row:
+                require(type(row["ref"]) is str and bool(row["ref"].strip()), f"{loc}.ref", "必须是非空位号")
+            for path, pin in rows(row, "pins", f"{loc}.pins"):
+                coordinate(pin.get("at"), f"{path}.at")
+                if "sheetAt" in pin and pin["sheetAt"] is not None:
+                    coordinate(pin["sheetAt"], f"{path}.sheetAt")
+                if "net" in pin:
+                    require(pin["net"] is None or type(pin["net"]) is str, f"{path}.net", "必须是网络名或 null")
+
+    for loc, row in rows(geometry, "footprints", "footprints"):
+        for path, pad in rows(row, "pads", f"{loc}.pads"):
+            # A compact observation can have just world coordinates; an
+            # unplaced footprint can report just local coordinates.
+            if "at" in pad:
+                coordinate(pad["at"], f"{path}.at")
+            if two_sided_smd or pad.get("boardAt") is not None or "at" not in pad:
+                coordinate(pad.get("boardAt"), f"{path}.boardAt")
+            for key in ("width", "height"):
+                value = pad.get(key)
+                require(clearance.finite(value) and value > 0, f"{path}.{key}", "必须是有限正数")
+            layer = pad.get("layer")
+            require(type(layer) is int and layer in (1, 2), f"{path}.layer", "必须是受支持的焊盘整数铜层")
+            if pad.get("hole") is not None:
+                hole = pad["hole"]
+                require(clearance.finite(hole) and hole >= 0, f"{path}.hole", "必须是有限非负数或 null")
+            if "net" in pad:
+                require(pad["net"] is None or type(pad["net"]) is str, f"{path}.net", "必须是网络名或 null")
+    return geometry
+
+
 def _generator_report(path):
     try:
         raw = path.read_bytes()
     except OSError:
         raise ValueError("生成器 report 证据 UNKNOWN：未取得可读取的报告文件") from None
     report = _generator_json(raw, "report")
-    fields = (("audit", "ok", bool), ("netcheck", "match", bool),
-              ("validate", "errors", int), ("drc", "errors", int), ("lint", "errors", int),
-              ("erc", "errors", int), ("pcb", "rats", int))
+    failed = []
 
-    def field(section, key, expected):
-        part = report.get(section)
-        if type(part) is not dict:
-            raise ValueError(f"生成器 report 证据 UNKNOWN：{section} 必须是对象")
-        value = part.get(key)
-        if type(value) is not expected or (expected is int and value < 0):
-            kind = {bool: "布尔值", int: "非负整数", list: "数组"}[expected]
-            raise ValueError(f"生成器 report 证据 UNKNOWN：{section}.{key} 必须是{kind}")
+    def bad(path, reason):
+        _generator_unknown("report", path, reason)
+
+    def field(parent, key, kind, path):
+        value = parent.get(key)
+        if type(value) is not kind or (kind is int and value < 0):
+            label = {dict: "对象", list: "数组", bool: "布尔值", int: "非负整数"}[kind]
+            bad(path, f"必须是{label}")
         return value
 
-    failed = []
-    for section, key, kind in fields:
-        value = field(section, key, kind)
-        if (value is False if kind is bool else value != 0):
-            failed.append(f"{section}.{key}")
+    def diagnostics(parent, key, path, *, text=False):
+        values = field(parent, key, list, path)
+        for i, row in enumerate(values):
+            if not ((type(row) is dict and row) or (text and type(row) is str and row.strip())):
+                bad(f"{path}[{i}]", "不是有效诊断")
+        return values
 
-    for section, key in (("drc", "findings"), ("lint", "findings"),
-                         ("erc", "warnings"), ("validate", "warnings")):
-        for i, row in enumerate(field(section, key, list)):
-            # Rule records can have additional fields. The validator also
-            # emits text warnings; neither diagnostic style implies failure.
-            if not ((type(row) is dict and row)
-                    or (section == "validate" and type(row) is str and row.strip())):
-                raise ValueError(f"生成器 report 证据 UNKNOWN：{section}.{key}[{i}] 不是有效诊断")
+    def conflict(path):
+        bad(path, "声明与同一报告的事实矛盾")
+
+    def mark(path, failed_check):
+        if failed_check:
+            failed.append(path)
+
+    sections = {name: field(report, name, dict, name)
+                for name in ("audit", "netcheck", "validate", "drc", "lint", "erc", "pcb")}
+    audit, netcheck = sections["audit"], sections["netcheck"]
+
+    def matched(record, path, *, required):
+        match = field(record, "match", bool, f"{path}.match") if required or "match" in record else None
+        if "issues" in record:
+            clean = not diagnostics(record, "issues", f"{path}.issues", text=True)
+            if match is not None and match != clean:
+                conflict(f"{path}.match / issues")
+            return clean
+        return match
+
+    match = matched(netcheck, "netcheck", required=True)
+    audit_ok = field(audit, "ok", bool, "audit.ok")
+    audit_failed = []
+    if "netcheck" in audit:
+        inner = matched(field(audit, "netcheck", dict, "audit.netcheck"), "audit.netcheck", required=False)
+        if inner is not None:
+            if inner != match:
+                conflict("audit.netcheck / netcheck")
+            if not inner:
+                audit_failed.append("audit.netcheck")
+    if "diff" in audit and not field(field(audit, "diff", dict, "audit.diff"), "ok", bool, "audit.diff.ok"):
+        audit_failed.append("audit.diff.ok")
+    for key in ("missingPins", "ncViolations"):
+        if key in audit and field(audit, key, list, f"audit.{key}"):
+            audit_failed.append(f"audit.{key}")
+    if "pinTwice" in audit:
+        twins = field(audit, "pinTwice", dict, "audit.pinTwice")
+        for key in ("spec", "built"):
+            if key in twins and field(twins, key, list, f"audit.pinTwice.{key}"):
+                audit_failed.append(f"audit.pinTwice.{key}")
+    if audit_ok and audit_failed:
+        conflict("audit.ok / " + ", ".join(audit_failed))
+    mark("audit.ok", not audit_ok)
+    mark("netcheck.match", not match)
+    mark("pcb.rats", field(sections["pcb"], "rats", int, "pcb.rats") != 0)
+
+    # Validate the complete format, not an independent union at every field.
+    # Array errors denote the record-emitter report; counters are the explicit
+    # legacy profile whose DRC/LINT warnings are arrays rather than counters.
+    profiles = (("validate", "errors"), ("erc", "errors"), ("drc", "warnings"), ("lint", "warnings"))
+    types = tuple(type(sections[area].get(key)) for area, key in profiles)
+    for (area, key), kind in zip(profiles, types, strict=True):
+        if kind not in (int, list):
+            bad(f"{area}.{key}", "必须是该格式的整数计数或诊断数组")
+    if types == (list, list, int, int):
+        native = True
+    elif types == (int, int, list, list):
+        native = False
+    else:
+        names = ", ".join(f"{area}.{key}" for area, key in profiles)
+        bad(names, "需要完整的 record-emitter 或旧计数格式，不能混用")
+
+    for area in ("validate", "erc"):
+        section = sections[area]
+        where = f"{area}.errors"
+        errors = (diagnostics(section, "errors", where, text=area == "validate") if native
+                  else field(section, "errors", int, where))
+        diagnostics(section, "warnings", f"{area}.warnings", text=area == "validate")
+        mark(where, bool(errors))
+
+    for area in ("drc", "lint"):
+        section = sections[area]
+        where = f"{area}.errors"
+        errors = field(section, "errors", int, where)
+        finding_levels = Counter()
+        for i, row in enumerate(diagnostics(section, "findings", f"{area}.findings")):
+            if native or "level" in row:
+                level = row.get("level")
+                if level not in ("error", "warn"):
+                    bad(f"{area}.findings[{i}].level", "必须是 error 或 warn")
+                finding_levels[level] += 1
+        if native:
+            warnings = field(section, "warnings", int, f"{area}.warnings")
+            if finding_levels["error"] != errors or finding_levels["warn"] != warnings:
+                conflict(f"{area}.errors / warnings / findings")
+        else:
+            warnings = diagnostics(section, "warnings", f"{area}.warnings")
+            if any("level" in row and row["level"] != "warn" for row in warnings):
+                conflict(f"{area}.warnings / level")
+            if finding_levels["error"] > errors:
+                conflict(f"{area}.errors / findings")
+        mark(where, errors != 0)
+
+    if "schDrc" in report:
+        sch = field(report, "schDrc", dict, "schDrc")
+        passed = field(sch, "passed", bool, "schDrc.passed") if "passed" in sch else None
+        if passed is False:
+            mark("schDrc.passed", True)
+        counts = {}
+        if "counts" in sch:
+            raw_counts = field(sch, "counts", dict, "schDrc.counts")
+            counts = {key: field(raw_counts, key, int, f"schDrc.counts.{key}")
+                      for key in ("fatalError", "error") if key in raw_counts}
+            if passed is True and any(counts.values()):
+                conflict("schDrc.passed / counts")
+            for key, value in counts.items():
+                mark(f"schDrc.counts.{key}", value != 0)
+        if passed is None and not counts:
+            bad("schDrc", "缺少 passed 或已声明的 fatalError/error 计数")
+    if "intent" in report:
+        intent = field(report, "intent", dict, "intent")
+        mark("intent.errors", bool(diagnostics(intent, "errors", "intent.errors", text=True)))
     if failed:
+        # Preserve the old primary path for explicitly reported failures while
+        # keeping malformed/contradictory reports distinct from a valid FAIL.
         raise ValueError(f"生成器审查、连接或静态规则检查失败：{', '.join(failed)}")
     return report
 
@@ -139,15 +310,22 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
-    geometry = _generator_json(_generator_run([*build, str(tmp/"shape.json"), "--geometry"],
-                                             "geometry"), "geometry")
+    geometry = _generator_geometry(_generator_run([*build, str(tmp/"shape.json"), "--geometry"],
+                                                 "geometry"), two_sided_smd=two_sided_smd)
+    capability = {}
+    if two_sided_smd:
+        # Reconcile actual world pads against independently frozen design
+        # before exposing them to callbacks. The callback only sees a copy;
+        # check_inputs still protects the independent design after it returns.
+        try:
+            routed_pads = build_routing.check_geometry(design, geometry, route_options.get("escape"))
+        except ValueError:
+            raise ValueError("生成器 geometry 证据 UNKNOWN：footprints 稳定身份、镜像、"
+                             "焊盘脚号、实际层或位置与独立声明不符") from None
+        capability["two_sided_smd"] = True
     design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd else geometry)
     _check_ground_input(design)
     build_binding.check_inputs(design, constraints)
-    capability = {}
-    if two_sided_smd:
-        routed_pads = build_routing.check_geometry(design, geometry, route_options.get("escape"))
-        capability["two_sided_smd"] = True
     tracks, vias, expanded = grid.route(design["board"], geometry, widths, list(widths), rules,
                                         **capability, **route_options)
     physical = clearance.verify(design["board"], geometry, tracks, vias, rules, **capability)
