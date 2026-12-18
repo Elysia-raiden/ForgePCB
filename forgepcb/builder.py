@@ -13,7 +13,7 @@ import tempfile
 from threading import Lock
 from typing import Callable
 
-from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing, symbol_source
+from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing, sch_scope, symbol_source
 from .probe import run
 
 
@@ -555,7 +555,8 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     review_path = tmp/"report.json"
     _generator_run([*build, "--report", str(review_path), "--quiet"], "report")
     review = _generator_report(review_path)
-    files, landings = emit.materialize_with_pages(stage, dest, circuit, plan=emit_plan)
+    scoped_plan = sch_scope.admitted_plan(stage, circuit, emit_plan)
+    files, landings = emit.materialize_with_pages(stage, dest, circuit, plan=scoped_plan)
     if _page_landings is not None:
         _page_landings.extend(landings)
     script = Path(__file__).with_name("ground-pour.js")
