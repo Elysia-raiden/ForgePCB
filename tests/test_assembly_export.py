@@ -41,6 +41,7 @@ def fragment(rows, *, bottom=False, circuit=None):
     return design, raw
 
 
+_MISSING_GROUND_COUNT = object()
 TIMER_REFS = ("U1", "J1", "R1", "R2", "C1", "C2", "C3", "C4")
 
 
@@ -191,7 +192,7 @@ class AssemblyExportTests(unittest.TestCase):
     def export(self, folder, rows, *, stale=False, swap=False, missing=False, bottom=False, replacement=None,
                timer_candidate=False, saved_changes=None, include_poses=True, preserve_output=False,
                saved_pose_changes=None, observed_poses=None, prior_export=False, same_xy=False,
-               reorder=False, cam_position_change=None, bottom_x=100):
+               reorder=False, cam_position_change=None, bottom_x=100, ground_count=1):
         circuit = timer.design(timer.Spec(5, 1, [40, 30], 15))["parts"] if timer_candidate else None
         design, raw = fragment(rows, bottom=bottom, circuit=circuit)
         saved_changes = saved_changes or {}
@@ -282,11 +283,13 @@ class AssemblyExportTests(unittest.TestCase):
                                  "Device": "library:"+p["footprint"]["name"]},
                           pinInfoMap={k: dict(number=k, net=v) for k, v in p["pins"].items()})
             for p in parts})
-        evidence = dict(ok=True, value=dict(sch=native, pcb=native, groundFills=True, drc={
+        evidence = dict(ok=True, value=dict(sch=native, pcb=native, drc={
             "schematic": {"pass": True, "issues": []},
             "layout": {"pass": True, "issues": []},
             "ratlines": {"items": [], "hasMore": False, "total": 0},
         }))
+        if ground_count is not _MISSING_GROUND_COUNT:
+            evidence["value"]["groundFills"] = ground_count
         if include_poses:
             evidence["value"]["poses"] = observed_poses(poses) if observed_poses else poses
         evidence["forgepcb"] = nets.seal(evidence, export_fingerprint, "synthetic")
@@ -534,6 +537,57 @@ class AssemblyExportTests(unittest.TestCase):
         self.assertEqual(set(p.name for p in (case/"out").iterdir()), set(fabrication.FILES.values()))
         self.assertNotEqual(project.digest(project.snapshot(case/"candidate"/"project")),
                             previous_report["fingerprint"])
+
+    def test_legacy_sealed_positive_ground_counts_allow_current_proven_saved_poses(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        for count in (1, 3):
+            case = self.root/f"positive-{count}"
+            with self.subTest(count=count):
+                out, report = self.export(case, rows, bottom=True, timer_candidate=True,
+                                          include_poses=False, ground_count=count)
+                raw = (case/"candidate"/"nets.json").read_bytes()
+                _, _, receipt = nets.decode(raw)
+                value = json.loads(raw)["value"]
+                self.assertEqual(receipt["fingerprint"], report["fingerprint"])
+                self.assertIs(type(value["groundFills"]), int)
+                self.assertEqual(value["groundFills"], count)
+                self.assertNotIn("poses", value)
+                self.assertNotIn("groundGeometry", value)
+                self.assertEqual(report["assembly_parts"], 8)
+                self.assertCountEqual(refs((out/"assembly-positions.tsv").read_bytes()), TIMER_REFS)
+
+    def test_legacy_sealed_invalid_ground_counts_block_before_cam_and_leave_no_outputs(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        baseline = self.root/"control"
+        _, report = self.export(baseline, rows, bottom=True, timer_candidate=True, include_poses=False)
+        control = json.loads((baseline/"candidate"/"nets.json").read_bytes())["value"]
+        del control["groundFills"]
+        cases = (("missing", _MISSING_GROUND_COUNT), ("null", None), ("zero", 0), ("negative", -1),
+                 ("true", True), ("false", False), ("integer-float", 1.0), ("fraction", 1.5),
+                 ("numeric-text", "1"), ("text", "fills"), ("empty-list", []), ("list", [1]),
+                 ("empty-object", {}), ("object", {"count": 1}))
+        for label, count in cases:
+            for preserve in (False, True):
+                case = self.root/f"{label}-{preserve}"
+                with self.subTest(count=label, preexisting=preserve):
+                    with self.assertRaisesRegex(ValueError, r"导出覆盖 UNKNOWN：value\.groundFills 必须是正整数"):
+                        self.export(case, rows, bottom=True, timer_candidate=True, include_poses=False,
+                                    ground_count=count, preserve_output=preserve)
+                    raw = (case/"candidate"/"nets.json").read_bytes()
+                    _, _, receipt = nets.decode(raw)  # The invalid value is in a valid original seal.
+                    self.assertEqual(receipt["fingerprint"], report["fingerprint"])
+                    self.assertEqual(project.digest(project.snapshot(case/"candidate"/"project")),
+                                     report["fingerprint"])
+                    value = json.loads(raw)["value"]
+                    actual = value.pop("groundFills", _MISSING_GROUND_COUNT)
+                    self.assertIs(type(actual), type(count))
+                    self.assertEqual(actual, count)
+                    self.assertEqual(value, control)
+                    out = case/"out"
+                    if preserve:
+                        self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, {"original.txt": b"keep"})
+                    else:
+                        self.assertFalse(out.exists())
 
     def test_missing_declaration_or_wrong_native_identity_or_version_block_before_export(self):
         for kwargs in (dict(stale=True), dict(swap=True), dict(missing=True)):

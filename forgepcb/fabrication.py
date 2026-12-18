@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 import tempfile
 
-from . import assembly_plan, builder, native_poses, nets, placement, plots, project, silk, timer_board
+from . import (assembly_plan, builder, export_coverage, native_poses, nets, placement,
+               plots, project, silk, timer_board)
 from .constraints import scaled_integer
 from .probe import read, run
 
@@ -81,7 +82,7 @@ def collect(args, design):
     data = json.loads(raw, parse_float=Decimal, object_pairs_hook=nets.unique_object)["value"]
     if (not evidence or type(evidence["schema"]) is not int
             or report["scope"] != "timer_candidate" or report["status"] != "PASS"
-            or nets.review(data["drc"])["status"] != "PASS" or not data["groundFills"]):
+            or nets.review(data["drc"])["status"] != "PASS"):
         raise ValueError("缺少通过原生检查的候选版本")
     circuit = read(args.source/"circuit.json")
     timer_board.verify_parts(sch, pcb, circuit["parts"])
@@ -93,6 +94,8 @@ def collect(args, design):
         project.validate(copy, source)
         if not project.digest(source) == evidence["fingerprint"] == report["fingerprint"]:
             raise ValueError("工程与已验收指纹不符，不能沿用旧证据")
+        # 旧封套也必须给出明确计数；通过不等于实铺几何或接触已核实。
+        export_coverage.ground_count(data)
         path, = copy.rglob("*.epcb2")
         _verify_saved_assembly(copy, source, path, data, plan, sch, pcb)
         builder.verify_board(path, design, timer_board.WIDTHS)
