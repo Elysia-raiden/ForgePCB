@@ -40,13 +40,22 @@ const ratlines = await doc.getRatlines({limit:100});
 if (__args.ground) {
   const pours = __args.ground_geometry ? await eda.pcb_PrimitivePour.getAll()
     : await eda.pcb_PrimitivePour.getAll("GND", 2);
-  const filled = pours.length === 1 && await pours[0].getCopperRegion();
+  if (!Array.isArray(pours) || pours.length !== 1 || !Object.prototype.hasOwnProperty.call(pours, 0)) {
+    throw Error("重新打开后未读到唯一原生覆铜对象");
+  }
+  const border = pours[0];
+  const filled = border && await border.getCopperRegion();
   const fills = filled && filled.getState_PourFills();
-  if (!fills || !fills.length) throw Error("重新打开后未读到底面地铜");
+  if (!Array.isArray(fills) || !fills.length) throw Error("重新打开后未读到底面地铜记录数组");
+  for (let i = 0; i < fills.length; i++) {
+    const row = fills[i];
+    if (!Object.prototype.hasOwnProperty.call(fills, i) || !row || typeof row !== "object" || Array.isArray(row)) {
+      throw Error("底面地铜记录含空位或非记录项");
+    }
+  }
   let groundGeometry;
   if (__args.ground_geometry) {
     // 只用重新打开的客户端对象；不从保存文件、请求或计数拼出观测。
-    const border = pours[0];
     const src = polygon => {
       const path = polygon?.getSource?.();
       if (!Array.isArray(path) || !path.length) throw Error("未读到独立原生覆铜路径");

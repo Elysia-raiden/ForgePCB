@@ -1,6 +1,7 @@
 """合成回包与现有导出入口；只替换客户端响应，不在本机运行 EDA。"""
 import json
-from unittest import TestCase
+import shutil
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from forgepcb import __main__ as cli, nets
@@ -168,3 +169,115 @@ class GroundExportCoverage(TestCase):
                 self.assertEqual(report["ground_fills"], 3)
                 self.assertEqual(payload["groundGeometry"], observed)
                 self.assertNotIn("physical", report)
+
+# 合成启动器仅向实际 export-nets.js 注入 API；真正运行 Node 与 Python export，
+# 不调用 EDA，也不伪造 Python 收到的成功结果。
+_NODE = shutil.which("node")
+_NODE_CLIENT = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+const argv = process.argv.slice(2);
+const pick = key => argv.includes(key) ? argv[argv.indexOf(key)+1] : undefined;
+const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
+(async () => {
+  if (argv[0] === "doctor") return send({ok:true,version:"synthetic-node"});
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname,"node-fixture.json"),"utf8"));
+  const opts = JSON.parse(pick("--args") || "{}");
+  const source = fs.readFileSync(pick("--file"),"utf8");
+  if (fixture.drift) fs.writeFileSync(path.join(pick("--dir"),"local.ecfg"),"changed");
+  const side = {version:"2.0.0",projectId:"synthetic",components:{one:{
+    props:{"Unique ID":"unit","Designator":"J7"},pinInfoMap:{"01":{number:"01",net:"N1"}}
+  }}};
+  const net = {getNetlistFile:async () => ({text:async () => JSON.stringify(side)})};
+  const drc = {check:async (_,__,issues) => issues ? [] : true};
+  const shape = {getSource:() => fixture.path};
+  const fills = fixture.sparse ? Array(2) : fixture.fills;
+  if (Array.isArray(fills) && fixture.withGeometry) {
+    for (const row of fills) row.path = shape;
+  }
+  const pour = {
+    getState_PrimitiveId:() => "ground",
+    getState_Net:() => "GND",
+    getState_Layer:() => 2,
+    getState_ComplexPolygon:() => shape,
+    getCopperRegion:async () => ({
+      getState_PourPrimitiveId:() => "ground",getState_PourFills:() => fills,
+    }),
+  };
+  const eda = {
+    dmt_EditorControl:{openDocument:async id => id, activateDocument:async () => true,
+                       waitForDocumentReady:async () => true},
+    sch_Document:{waitForAllDocsConsistent:async () => ({ok:true})},
+    sch_ManufactureData:net, pcb_ManufactureData:net, sch_Drc:drc, pcb_Drc:drc,
+    pcb_Document:{getCalculatingRatlineStatus:async () => "active",
+                  getRatlines:async () => ({items:[],hasMore:false,total:0})},
+    pcb_PrimitiveComponent:{getAll:async () => []},
+    pcb_PrimitivePour:{getAll:async (...filters) => {
+      if (!opts.ground || JSON.stringify(filters) !== JSON.stringify(opts.ground_geometry ? [] : ["GND",2])) {
+        throw Error("unexpected native selection");
+      }
+      return fixture.sparsePours ? Array(1) : fixture.arrayLikePours ? {length:1,0:pour} : [pour];
+    }},
+  };
+  const body = new (Object.getPrototypeOf(async function(){}).constructor)(
+    "eda","pagesOf","pcbsOf","__args",source);
+  send(await body(eda,async () => [{uuid:"sheet"}],async () => [{uuid:"board"}],opts));
+})().catch(error => {process.stderr.write(String(error)); process.exitCode=1;});
+"""
+
+
+@skipUnless(_NODE, "需要 Node.js 才能运行隔离的合成导出 API")
+class NativeCollectionCoverage(TestCase):
+    def setUp(self):
+        self.fixture = snapshot_cases.ExportSnapshotTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        (self.fixture.scripts / "eda.js").write_text(_NODE_CLIENT, encoding="utf-8")
+
+    def args(self, opts, data):
+        (self.fixture.scripts / "node-fixture.json").write_text(json.dumps(data), encoding="utf-8")
+        args = self.fixture.options(opts)
+        args.node = _NODE
+        return args
+
+    def rejected(self, opts, data, reason):
+        with patch.object(nets, "seal", wraps=nets.seal) as seal:
+            with self.assertRaisesRegex((RuntimeError, ValueError), reason):
+                cli.export(self.args(opts, data))
+            seal.assert_not_called()
+        self.assertFalse(self.fixture.out.exists())
+        self.assertEqual(self.fixture.bytes_at(self.fixture.root), self.fixture.unchanged)
+
+    def test_malformed_native_collections_are_not_positive_count_evidence(self):
+        for data in (dict(fills="not-an-array"), dict(fills={"length": 3}), dict(fills=[None]),
+                     dict(fills=[1]), dict(fills=[[]]), dict(sparse=True),
+                     dict(arrayLikePours=True, fills=[{}]), dict(sparsePours=True, fills=[{}])):
+            with self.subTest(data=data):
+                self.rejected(COUNT, data, "客户端导出失败")
+
+    def test_valid_count_unrequested_and_geometry_remain_distinct(self):
+        opts = COUNT | {"ground_geometry": True}
+        data = dict(fills=[{}, {}])
+        got = cli.export(self.args(COUNT, data))
+        payload = json.loads(self.fixture.out.read_bytes())["value"]
+        self.assertEqual((got["ground_fills"], payload["groundFills"]), (2, 2))
+        self.assertNotIn("groundGeometry", payload)
+        self.fixture.out.unlink()
+        self.rejected(opts, data, "客户端导出失败")
+
+        got = cli.export(self.args({"drc": True}, dict(fills="not-an-array")))
+        self.assertNotIn("ground_fills", got)
+        self.assertNotIn("groundFills", json.loads(self.fixture.out.read_bytes())["value"])
+        self.fixture.out.unlink()
+        paths = [["R", 1.25, 20.5, 11, 10, 0, 0], [2.125, 9, "ARC", 180, 4.5, 9]]
+        items = [dict(id="raw-stroke", fill=False, lineWidth=0.125)]
+        got = cli.export(self.args(opts, dict(fills=items, withGeometry=True, path=paths)))
+        _, _, seal = nets.decode(self.fixture.out.read_bytes())
+        value = json.loads(self.fixture.out.read_bytes())["value"]
+        self.assertEqual((got["ground_fills"], seal["editor"]), (1, "synthetic-node"))
+        self.assertEqual(value["groundGeometry"]["boundary"], paths)
+        self.assertEqual(value["groundGeometry"]["fills"],
+                         [dict(id="raw-stroke", fill=False, strokeWidth=0.125, path=paths)])
+
+    def test_native_collection_check_does_not_mask_changed_reopened_bytes(self):
+        self.rejected(COUNT, dict(fills="not-an-array", drift=True), r"重开副本已变化.*\.ecfg")
