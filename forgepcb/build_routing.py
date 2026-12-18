@@ -269,7 +269,7 @@ def _placed(body, local):
 
 
 def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
-                 observations=None, rules=None, ground_evidence=None, ground_metrology=None):
+                 observations=None, rules=None, ground_evidence=None, ground_metrology=None, ground_target=None):
     """封存版本的 PCB PAD_NET → COMPONENT UID → 嵌入 FOOTPRINT PAD 实读联结。
 
     原生字段约定见 https://prodocs.lceda.cn/en/api/guide/cli.html 和
@@ -361,7 +361,7 @@ def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
             ground = pour_evidence.audit(
                 root, fingerprint=fingerprint, observations=observations,
                 observations_sha256=proof.observations_sha256, metrology=ground_metrology,
-                checkpoint=proof.checkpoint, outline=design["board"], rules=rules)
+                checkpoint=proof.checkpoint, outline=design["board"], rules=rules, ground_target=ground_target)
             if ground["physical"]["status"] != "PASS":
                 raise pour_evidence.UnprovenGround(ground)
         _check_pcb_records(records, checked_pour=ground is not None)
