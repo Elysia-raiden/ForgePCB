@@ -352,21 +352,21 @@ class BuildJoinTests(unittest.TestCase):
 
     def run_join(self, *, escape=(ESCAPE,), via_cost=280000, two_sided_smd=True, with_intent=True,
                  pose_reader=None, export=None, wire=lambda d, g: {}, ground_reader=DEFAULT_EVIDENCE,
-                 trust=DEFAULT_EVIDENCE):
+                 trust=DEFAULT_EVIDENCE, defer_ground=False):
         args = Namespace(out=self.out, scripts=self.root, format_dir=self.root, node="unused")
         decl = self.intent if with_intent else None
         before = deepcopy((self.design, self.circuit, self.intent, self.geodata))
         if ground_reader is DEFAULT_EVIDENCE:
-            ground_reader = self.independent_ground if two_sided_smd is True else None
+            ground_reader = self.independent_ground if two_sided_smd is True and not defer_ground else None
         if trust is DEFAULT_EVIDENCE:
-            trust = self.admit_metrology() if two_sided_smd is True else None
+            trust = self.admit_metrology() if two_sided_smd is True and not defer_ground else None
         with patch.object(builder, "run", self.generator), patch.object(cli, "run", self.client):
             try:
                 return builder.build(args, export or self.export, self.circuit, self.design, WIDTHS, RULES,
                                      wire, lambda a,b,_: nets.check(a,b), emit_plan=self.plan,
                                      assembly_intent=decl, escape=escape, via_cost=via_cost,
                                      two_sided_smd=two_sided_smd, pose_reader=pose_reader,
-                                     ground_evidence_reader=ground_reader, ground_trust=trust)
+                                     ground_evidence_reader=ground_reader, ground_trust=trust, defer_ground=defer_ground)
             finally:
                 self.assertEqual(before, (self.design, self.circuit, self.intent, self.geodata))
 
@@ -790,6 +790,230 @@ class BuildJoinTests(unittest.TestCase):
                 self.assertEqual(pin.path.read_bytes(), changed)
                 self.assertEqual((self.out/"nets.json").read_bytes(), self.original_receipt)
                 self.assertFalse(self.final.exists())
+
+    def prepare_late_fill(self, *, native_fill="assigned-on-save", reopen_as_rectangle=True):
+        calls = []
+        original = self.generator
+        assigned = []
+
+        def producer(cmd):
+            if "--file" in cmd and Path(cmd[cmd.index("--file")+1]).name == "ground-pour.js":
+                self.assertFalse(assigned)
+                self.assertFalse(self.metrology_path.exists())
+                assigned.append(native_fill)
+                self.ground_rows[1][2]["pourFill"][0]["id"] = native_fill
+                row = self.reopened_ground["fills"][0]
+                row["id"] = native_fill
+                if reopen_as_rectangle:
+                    row["path"] = ["R", 72, 268, 27, 16, 0, 0]
+                calls.append("native-save")
+            return original(cmd)
+
+        with patch.object(self, "generator", side_effect=producer):
+            pending = self.run_join(escape=None, defer_ground=True)
+        self.assertEqual(calls, ["native-save"])
+        self.assertEqual(assigned, [native_fill])
+        self.assertEqual(pending.report["status"], "UNKNOWN")
+        self.assertEqual(pending.report["ground_geometry"]["status"], "UNKNOWN")
+        self.assertFalse(self.final.exists())
+        self.assertFalse((self.out/"assembly-bom.tsv").exists())
+        self.assertFalse((self.out/"assembly-positions.tsv").exists())
+        return pending, assigned[0]
+
+    def late_ground(self, fill_id, *, label="ground", pcb_id="p-b", edit=None, inside=False):
+        # The independently held synthetic calibration supplies literal world values.
+        # Only the identity of the measured fill is discovered after the editor save.
+        checkpoint = json.loads(self.checkpoint)
+        name = f"{self.out.name}-{label}.json"
+        path = (self.out if inside else self.root)/name
+        evidence = json.loads(self.metrology_original(pcb_id=pcb_id))
+        evidence["rectangles_mil"]["fill_id"] = fill_id
+        if edit is not None:
+            edit(evidence)
+        raw = project.canonical(evidence).encode()
+        path.write_bytes(raw)
+        metrology = pour_evidence.pin_metrology(pour_evidence.GroundTrust(path, sha256(raw).hexdigest()))
+        checkpoint["metrology_sha256"] = sha256(raw).hexdigest()
+        return metrology, pour_evidence.GroundEvidence(sha256(self.original_receipt).hexdigest(),
+                                                       project.canonical(checkpoint).encode())
+
+    def test_deferred_ground_finishes_original_candidate_without_save_or_reroute(self):
+        for rectangle, raw_status in ((True, "MATCH"), (False, "MISMATCH")):
+            self.set_case(library_first=True)
+            with patch.object(grid, "route", wraps=grid.route) as route, patch.object(
+                    self, "client", wraps=self.client) as client:
+                pending, fill_id = self.prepare_late_fill(reopen_as_rectangle=rectangle)
+            self.assertEqual(route.call_count, 1)
+            self.assertEqual(client.call_count, 2)  # readiness + one independent reopen
+            project_before = project.snapshot(self.out/"project")
+            original = (self.out/"nets.json").read_bytes()
+            self.assertEqual(original, self.original_receipt)
+            early = pour_evidence.audit(self.out/"project", fingerprint=pending.fingerprint, observations=original,
+                                         observations_sha256=sha256(self.original_receipt).hexdigest())
+            self.assertEqual((early["raw"]["status"], early["equivalence"]["status"], early["physical"]["status"]),
+                             (raw_status, "UNKNOWN", "UNKNOWN"))
+            pending.report["status"] = "PASS"
+            self.assertEqual(pending.report["status"], "UNKNOWN")
+
+            wrong, old_proof = self.late_ground("actual-fill", label="previous")
+            with self.assertRaises(pour_evidence.UnprovenGround) as old:
+                pending.complete(metrology=wrong, ground_evidence=old_proof)
+            self.assertEqual(old.exception.report["physical"]["location"], "basis.rectangles_mil.solid")
+            self.assertFalse(self.final.exists())
+
+            metrology, proof = self.late_ground(fill_id)
+            for substitution in (dict(rules=grid.Rules()), dict(design=self.design),
+                                 dict(assembly_intent=self.intent), dict(project=self.root)):
+                with self.assertRaises(TypeError):
+                    pending.complete(metrology=metrology, ground_evidence=proof, **substitution)
+            # An unrelated caller edit is not a new authority; the originally frozen intent wins.
+            self.intent["variant"] = "different-request"
+            with patch.object(builder, "run") as native, patch.object(cli, "run") as reopen, patch.object(
+                    builder, "generate") as generate, patch.object(grid, "route") as reroute:
+                result = pending.complete(metrology=metrology, ground_evidence=proof)
+                for edge in (native, reopen, generate, reroute):
+                    edge.assert_not_called()
+            audit = result["ground_audit"]
+            self.assertEqual((audit["raw"]["status"], audit["equivalence"]["status"], audit["physical"]["status"]),
+                             (raw_status, "EQUIVALENT", "PASS"))
+            self.assertEqual(result["fingerprint"], pending.fingerprint)
+            self.assertEqual(project.snapshot(self.out/"project"), project_before)
+            self.assertEqual((self.out/"nets.json").read_bytes(), original)
+            contract = self.result()
+            self.assertEqual((contract["variant"], contract["assembly"]["variant"]), ("sparse", "sparse"))
+            self.tables()
+            tables = fabrication.assembly(self.out, contract)
+            self.assertEqual(set(tables), {"assembly-bom.tsv", "assembly-positions.tsv"})
+            machine = next(i for i in contract["assembly"]["items"] if i["object_id"] == "uid-b")
+            self.assertEqual((machine["installation"], machine["layer"]), ("machine", "B"))
+            self.final.unlink()
+            with self.assertRaisesRegex(FileExistsError, "已发布"):
+                pending.complete(metrology=metrology, ground_evidence=proof)
+            self.assertFalse(self.final.exists())
+
+    def test_deferred_ground_does_not_admit_candidate_or_late_callback_as_metrology(self):
+        self.set_case()
+        with patch.object(self, "independent_ground") as callback:
+            with self.assertRaisesRegex(ValueError, "不接受构建期"):
+                self.run_join(escape=None, defer_ground=True, ground_reader=callback)
+            callback.assert_not_called()
+        self.assertFalse((self.out/"nets.json").exists())
+        pending, fill_id = self.prepare_late_fill()
+        outside, proof = self.late_ground(fill_id)
+        with patch.object(self, "independent_ground") as callback:
+            with self.assertRaisesRegex(ValueError, "独立覆铜凭证"):
+                pending.complete(metrology=outside, ground_evidence=callback)
+            with self.assertRaisesRegex(ValueError, "must pin"):
+                pending.complete(metrology=callback, ground_evidence=proof)
+            callback.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "must pin"):
+            pending.complete(metrology=None, ground_evidence=proof)
+        inside, claimed = self.late_ground(fill_id, label="inside", inside=True)
+        with self.assertRaisesRegex(ValueError, "outside candidate"):
+            pending.complete(metrology=inside, ground_evidence=claimed)
+
+        # A request or raw observation cannot be repurposed by giving it its own new digest.
+        for content in (project.canonical(self.design).encode(), self.original_receipt):
+            source = self.root/"not-metrology.json"
+            source.write_bytes(content)
+            with self.assertRaisesRegex(ValueError, r"basis\.source\.format"):
+                pour_evidence.pin_metrology(pour_evidence.GroundTrust(source, sha256(content).hexdigest()))
+        self.assertFalse(self.final.exists())
+
+    def test_deferred_ground_requires_current_board_original_and_absolute_world_evidence(self):
+        self.set_case(library_first=True)
+        old, old_id = self.prepare_late_fill(native_fill="different-save")
+        _, old_proof = self.late_ground(old_id, label="earlier")
+        self.set_case(library_first=False)
+        pending, fill_id = self.prepare_late_fill()
+        good, proof = self.late_ground(fill_id)
+        self.assertNotEqual(old.fingerprint, pending.fingerprint)
+        old_checkpoint = json.loads(old_proof.checkpoint)
+        # The earlier checkpoint has the actual current digest and pin but still the earlier version.
+        current_binding = json.loads(proof.checkpoint)
+        old_checkpoint.update(observation_sha256=current_binding["observation_sha256"],
+                              metrology_sha256=current_binding["metrology_sha256"])
+        stale = replace(old_proof, observations_sha256=proof.observations_sha256,
+                        checkpoint=project.canonical(old_checkpoint).encode())
+        with self.assertRaises(pour_evidence.UnprovenGround) as prior:
+            pending.complete(metrology=good, ground_evidence=stale)
+        self.assertEqual(prior.exception.report["physical"]["location"], "basis.binding")
+        for label, scope, location in (
+            ("board", dict(pcb_id="somewhere-else"), "basis.binding"),
+            ("layer", dict(edit=lambda m: m.update(world_layer=1)), "basis.world_layer"),
+            ("absolute", dict(edit=lambda m: m["rectangles_mil"].update(solid=[7.2, 25.2, 9.9, 26.8])),
+             "basis.rectangles_mil.solid"),
+            ("pads", dict(edit=lambda m: m["world_pads"].pop()), "basis.world_pads"),
+        ):
+            with self.subTest(case=label):
+                metrology, bound = self.late_ground(fill_id, label=label, **scope)
+                with self.assertRaises(pour_evidence.UnprovenGround) as blocked:
+                    pending.complete(metrology=metrology, ground_evidence=bound)
+                self.assertEqual(blocked.exception.report["physical"]["location"], location)
+                self.assertFalse(self.final.exists())
+        with self.assertRaises(pour_evidence.UnprovenGround) as changed_receipt:
+            pending.complete(metrology=good, ground_evidence=replace(proof, observations_sha256="f"*64))
+        self.assertEqual(changed_receipt.exception.report["raw"]["location"], "reopened.receipt")
+        substituted = json.loads(proof.checkpoint)
+        substituted["metrology_sha256"] = sha256(self.original_receipt).hexdigest()
+        with self.assertRaises(pour_evidence.UnprovenGround) as self_source:
+            pending.complete(metrology=good, ground_evidence=replace(
+                proof, checkpoint=project.canonical(substituted).encode()))
+        self.assertEqual(self_source.exception.report["physical"]["location"], "basis.source.sha256")
+        self.assertFalse(self.final.exists())
+
+    def test_deferred_ground_detects_candidate_and_metrology_drift_and_excludes_racing_output(self):
+        for mode in ("native", "same-bytes-replacement", "observation", "metrology", "late-read", "output", "draft"):
+            with self.subTest(mode=mode):
+                self.set_case()
+                pending, fill_id = self.prepare_late_fill()
+                metrology, proof = self.late_ground(fill_id)
+                if mode == "native":
+                    (self.out/"project"/"later.ecfg").write_bytes(b"changed")
+                if mode == "same-bytes-replacement":
+                    original_path = self.out/"project"
+                    parked = self.out/"original-project"
+                    original_path.rename(parked)
+                    original_path.mkdir()
+                    self.assertEqual(project.snapshot(parked, original_path), project.snapshot(parked))
+                if mode == "observation":
+                    with (self.out/"nets.json").open("ab") as f:
+                        f.write(b" ")
+                if mode == "metrology":
+                    metrology.path.write_bytes(metrology.data+b" ")
+                before_finish = pour_evidence.keep_metrology
+                original_save = builder.save
+
+                def keep(pin, **kwargs):
+                    result = before_finish(pin, **kwargs)
+                    if mode == "late-read" and not kwargs:
+                        # Source is read during publication, after physical review and draft write.
+                        (self.out/"project"/"later.ecfg").write_bytes(b"changed-during-final-evidence-read")
+                    return result
+
+                def save(path, data):
+                    if mode == "draft" and path.name == "delivery.json":
+                        path.write_bytes(b"{")
+                        raise OSError("synthetic interrupted contract write")
+                    original_save(path, data)
+                    if mode == "output" and path.name == "delivery.json":
+                        self.final.write_bytes(b"other delivery")
+
+                with patch.object(pour_evidence, "keep_metrology", side_effect=keep), patch.object(
+                        builder, "save", side_effect=save):
+                    if mode == "output":
+                        with self.assertRaises(FileExistsError):
+                            pending.complete(metrology=metrology, ground_evidence=proof)
+                        self.assertEqual(self.final.read_bytes(), b"other delivery")
+                    elif mode == "draft":
+                        with self.assertRaisesRegex(OSError, "interrupted"):
+                            pending.complete(metrology=metrology, ground_evidence=proof)
+                        self.assertFalse(self.final.exists())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "发生变化|changed since admission"):
+                            pending.complete(metrology=metrology, ground_evidence=proof)
+                        self.assertFalse(self.final.exists())
+                self.assertFalse(list(self.out.rglob("delivery.json")))
 
     def test_real_search_obeys_corridors_and_through_via_is_necessary(self):
         self.set_case()

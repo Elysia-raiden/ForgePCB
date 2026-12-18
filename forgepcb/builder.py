@@ -2,11 +2,14 @@
 from argparse import Namespace
 from collections import Counter
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 import json
 import os
+import stat
 from pathlib import Path
 import tempfile
+from threading import Lock
+from typing import Callable
 
 from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, mechanical, native_pour, nets, pour_evidence, project, routing
 from .probe import read, run
@@ -107,10 +110,135 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     return report
 
 
+@dataclass(frozen=True)
+class PendingGroundBuild:
+    """In-process, unpublished candidate; the accepting party must pin metrology separately."""
+
+    fingerprint: str
+    _diagnostic: bytes = field(repr=False)
+    _finish: Callable = field(repr=False, compare=False)
+
+    @property
+    def report(self):
+        return json.loads(self._diagnostic)
+
+    def complete(self, *, metrology, ground_evidence):
+        """Review only the original candidate, with a pre-pinned original and a non-callable receipt."""
+        return self._finish(metrology, ground_evidence)
+
+
+def _checked_ground(target, source, raw, report, design, widths, rules, netlists, footprint_plan, proof, metrology):
+    report["saved_pads"], report["ground_audit"] = build_routing.verify_saved(
+        target, source, design, report.pop("_routed_pads"), netlists, footprint_plan,
+        observations=raw, rules=rules, ground_evidence=proof, ground_metrology=metrology)
+    report["ground_geometry"] = report["ground_audit"]["physical"]
+    _verify_delivered_board(target, design, widths)
+
+
+def _verify_delivered_board(target, design, widths):
+    delivered, = (p for p in project.native_files(target) if p.suffix.lower() == ".epcb2")
+    verify_board(delivered, design, widths)
+
+
+def _final_design(target, design, report, intent, indexed, expected, footprint_plan):
+    if intent is None:
+        return design
+    build_binding.verify_delivery(target, indexed, footprint_plan)
+    report["footprint_binding"] = dict(footprint_plan.provenance, parts=len(expected),
+                                       fingerprint=report["fingerprint"])
+    return build_binding.finalize(design, intent, expected, report["fingerprint"])
+
+
+def _publish(out, design, raw, fingerprint, metrology, *, verify_candidate=None):
+    # 完整写读后以同卷硬链接排他发布，避免半写或覆盖。
+    with tempfile.TemporaryDirectory(dir=out, ignore_cleanup_errors=True) as delivery:
+        draft = Path(delivery)/"delivery.json"
+        save(draft, design)
+        if (project.canonical(json.loads(draft.read_bytes(), object_pairs_hook=nets.unique_object))
+                != project.canonical(design) or (out/"nets.json").read_bytes() != raw
+                or project.digest(project.snapshot(out/"project")) != fingerprint):
+            raise ValueError("发布前交付设计、网表或工程副本发生变化")
+        if metrology is not None:
+            pour_evidence.keep_metrology(metrology)
+        if verify_candidate is not None:
+            verify_candidate()
+        os.link(draft, out/"design.json")
+
+
+def _candidate_entries(out):
+    result = []
+    for path, check in ((out, stat.S_ISDIR), (out/"project", stat.S_ISDIR), (out/"nets.json", stat.S_ISREG)):
+        info = path.lstat()
+        if not check(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("待核候选工程或网表不是保留的原生输出")
+        result.append((info.st_dev, info.st_ino))
+    return tuple(result)
+
+
+def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, netlists, footprint_plan,
+                    intent, indexed, expected, locks, declared_sides):
+    """Keep prepared facts private; never reconstruct expected facts from files at resume time."""
+    target, output = out/"project", out/"design.json"
+    source = project.digest(frozen)
+
+    def verify_candidate():
+        try:
+            stable = (_candidate_entries(out) == entries and project.snapshot(target) == frozen
+                      and (out/"nets.json").read_bytes() == raw)
+        except OSError as exc:
+            raise ValueError("待核候选的原始工程或网表已不可用") from exc
+        if not stable:
+            raise ValueError("待核候选的原始工程或网表发生变化")
+
+    verify_candidate()
+    # Preflight saved pads, board and footprint identity. Lack of ground
+    # authority is expected here, and never marks a contract as passed.
+    try:
+        _checked_ground(target, source, raw, deepcopy(report), design, widths, rules,
+                        netlists, footprint_plan, None, None)
+    except pour_evidence.UnprovenGround as exc:
+        diagnostic = dict(status="UNKNOWN", scope="pending_ground", fingerprint=source, editor=report["editor"],
+                          ground_audit=exc.report, ground_geometry=exc.report["physical"])
+    else:
+        raise RuntimeError("待核候选没有计量依据，不得提前通过")
+    _verify_delivered_board(target, design, widths)
+    build_binding.verify_delivery(target, indexed, footprint_plan)
+    verify_candidate()
+
+    # In-process only: no paths, callbacks, new design/intent, rules or routed
+    # pads may be supplied to complete(). A failed review may be retried.
+    (report, design, widths, rules, netlists, footprint_plan, intent, indexed, expected, locks,
+     declared_sides) = deepcopy((report, design, widths, rules, netlists, footprint_plan,
+                                intent, indexed, expected, locks, declared_sides))
+    lock = Lock()
+    published = False
+
+    def complete(metrology, ground_evidence):
+        nonlocal published
+        with lock:
+            if published or output.exists() or output.is_symlink():
+                raise FileExistsError("待核候选已发布或设计输出已占用")
+            verify_candidate()
+            pour_evidence.keep_metrology(metrology, candidate_dir=out)
+            verify_candidate()
+            result = deepcopy(report)
+            result["poses"] = build_binding.verify_poses(
+                target, fingerprint=source, observations=raw, pcb=netlists[1],
+                expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=None)
+            _checked_ground(target, source, raw, result, design, widths, rules,
+                            netlists, footprint_plan, ground_evidence, metrology)
+            final = _final_design(target, design, result, intent, indexed, expected, footprint_plan)
+            _publish(out, final, raw, source, metrology, verify_candidate=verify_candidate)
+            published = True
+            return result
+
+    return PendingGroundBuild(source, project.canonical(diagnostic).encode(), complete)
+
+
 def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
           footprint_review=None, two_sided_smd=False, pose_reader=None,
-          ground_evidence_reader=None, ground_trust=None, **route_options):
+          ground_evidence_reader=None, ground_trust=None, defer_ground=False, **route_options):
     """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
 
     双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
@@ -121,6 +249,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     在生成前核实和冻结。ground_evidence_reader() 只在保存并独立重开后交原始观察
     摘要及同版绑定，不接收设计或待验回包，也不能指定计量或计量期望。
     不预知未来工程摘要，不为本次构建补封证据；物理非 PASS 不发布装配合同。
+    显式双面 defer_ground=True 改为保全本次候选并返回 PendingGroundBuild。
+    该模式不接受覆铜回调或早期依据；由验收方另行 pin_metrology 后以 complete 只读核对。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
@@ -130,9 +260,15 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         raise ValueError("独立覆铜凭证提供者仅用于显式双面构建")
     if ground_trust is not None and not two_sided_smd:
         raise ValueError("独立覆铜计量仅用于显式双面构建")
+    if type(defer_ground) is not bool or (defer_ground and (
+            not two_sided_smd or ground_trust is not None or ground_evidence_reader is not None)):
+        raise ValueError("延后覆铜复验仅用于显式双面且不接受构建期覆铜依据或回调")
     ground_metrology = (pour_evidence.pin_metrology(ground_trust, candidate_dir=args.out)
                         if ground_trust is not None else None)
-    target, path, output = args.out/"project", args.out/"nets.json", args.out/"design.json"
+    out = args.out.resolve(strict=True) if defer_ground else args.out
+    if defer_ground:
+        widths, rules, route_options = deepcopy((widths, rules, route_options))
+    target, path, output = out/"project", out/"nets.json", out/"design.json"
     for entry in (target, path, output):
         if entry.exists() or entry.is_symlink():
             raise FileExistsError(f"拒绝覆盖输出：{entry.name}")
@@ -143,7 +279,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     constraints, footprint_plan, declared_sides = build_binding.prepare(
         design, circuit, indexed, intent, deepcopy(footprint_map), footprint_review,
         two_sided_smd=two_sided_smd, locks=locks)
-    with tempfile.TemporaryDirectory(dir=args.out) as work:
+    with tempfile.TemporaryDirectory(dir=out) as work:
         tmp = Path(work)
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
                           emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd)
@@ -174,7 +310,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         if intent is not None:
             build_binding.verify_export(value, evidence, indexed, (sch, pcb), design["parts"],
                                         footprint_plan, check=check, two_sided_smd=two_sided_smd)
-        report["netlist"] = verify_parts(sch, pcb, circuit["parts"])
+        verified_parts = (sch, pcb, circuit["parts"])
+        report["netlist"] = verify_parts(*(deepcopy(verified_parts) if defer_ground else verified_parts))
         if not two_sided_smd:
             report["poses"] = mechanical.readback(value["poses"], design["pcb"]["place"], locks)
         report["fingerprint"] = evidence["fingerprint"]
@@ -188,32 +325,18 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
             raise ValueError("交付副本或原工程版本与客户端读回不一致")
     # 先退出生成工作区；即使其清理失败，也未发布装配合同。
     if two_sided_smd:
+        entries = _candidate_entries(out) if defer_ground else None
         report["poses"] = build_binding.verify_poses(
             target, fingerprint=source, observations=raw, pcb=pcb,
             expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=pose_reader)
-        ground_evidence = ground_evidence_reader() if ground_evidence_reader is not None else None
-        report["saved_pads"], report["ground_audit"] = build_routing.verify_saved(
-            target, source, design, report.pop("_routed_pads"), (sch, pcb), footprint_plan,
-            observations=raw, rules=rules, ground_evidence=ground_evidence, ground_metrology=ground_metrology)
-        report["ground_geometry"] = report["ground_audit"]["physical"]
-        delivered, = (p for p in project.native_files(target) if p.suffix.lower() == ".epcb2")
-        verify_board(delivered, design, widths)
+        if defer_ground:
+            return _pending_ground(out, entries, frozen, raw, report, design, widths, rules, (sch, pcb), footprint_plan,
+                                   intent, indexed, expected, locks, declared_sides)
+        proof = ground_evidence_reader() if ground_evidence_reader is not None else None
+        _checked_ground(target, source, raw, report, design, widths, rules,
+                        (sch, pcb), footprint_plan, proof, ground_metrology)
     else:
         report["ground_geometry"] = dict(status="UNKNOWN", reason="legacy_top_count_only")
-    if intent is not None:
-        build_binding.verify_delivery(target, indexed, footprint_plan)
-        report["footprint_binding"] = dict(footprint_plan.provenance, parts=len(expected),
-                                           fingerprint=report["fingerprint"])
-        design = build_binding.finalize(design, intent, expected, report["fingerprint"])
-    # 完整写读后以同卷硬链接排他发布，避免半写或覆盖。
-    with tempfile.TemporaryDirectory(dir=args.out, ignore_cleanup_errors=True) as delivery:
-        draft = Path(delivery)/"delivery.json"
-        save(draft, design)
-        if (project.canonical(json.loads(draft.read_bytes(), object_pairs_hook=nets.unique_object))
-                != project.canonical(design) or path.read_bytes() != raw
-                or project.digest(project.snapshot(target)) != report["fingerprint"]):
-            raise ValueError("发布前交付设计、网表或工程副本发生变化")
-        if ground_metrology is not None:
-            pour_evidence.keep_metrology(ground_metrology)
-        os.link(draft, output)
+    design = _final_design(target, design, report, intent, indexed, expected, footprint_plan)
+    _publish(out, design, raw, report["fingerprint"], ground_metrology)
     return report

@@ -276,7 +276,7 @@ def _metrology(data):
 
 
 def pin_metrology(trust, *, candidate_dir=None):
-    """Check the accepting party's pinned original before producing any candidate."""
+    """Freeze the accepting party's original before candidate admission or read-only review."""
     try:
         _require(type(trust) is GroundTrust, "basis.source", "an explicit accepting-party pin is required")
         original = Path(trust.path)
@@ -303,9 +303,13 @@ def _still_pinned(metrology):
     return True
 
 
-def keep_metrology(metrology):
-    """Final check immediately before contract publication."""
+def keep_metrology(metrology, *, candidate_dir=None):
+    """Only an already pinned, unchanged original can enter or finish review."""
     try:
+        _require(type(metrology) is _PinnedMetrology, "basis.source",
+                 "the accepting party must pin the original metrology first")
+        _require(candidate_dir is None or not metrology.path.is_relative_to(candidate_dir),
+                 "basis.source", "metrology original must be outside candidate outputs")
         _still_pinned(metrology)
     except _Gap as exc:
         raise ValueError(f"底面地铜 UNKNOWN [{exc.location}]：{exc.reason}") from exc
@@ -313,7 +317,7 @@ def keep_metrology(metrology):
 
 def _authority(metrology, checkpoint, observation_digest, fingerprint, pcb_id, saved_hashes):
     _require(type(metrology) is _PinnedMetrology, "basis.receipt",
-             "the accepting party did not pin original metrology before build")
+             "the accepting party did not pin original metrology before review")
     _still_pinned(metrology)
     _pin(metrology.data, metrology.sha256, "basis.source.sha256")
     basis = _metrology(metrology.data)
