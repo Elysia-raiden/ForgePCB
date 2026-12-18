@@ -3,10 +3,12 @@ from argparse import Namespace
 from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+import errno
 import json
 import math
 import os
 import stat
+import sys
 from subprocess import TimeoutExpired
 from pathlib import Path
 import tempfile
@@ -14,6 +16,7 @@ from threading import Lock
 from typing import Callable
 
 from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing, sch_scope, symbol_source
+from . import pcb_preflight
 from .probe import run
 
 
@@ -505,9 +508,111 @@ def _generator_report(path):
     return report
 
 
+def _preflight_snapshot(path, phase):
+    try:
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError
+        return project.snapshot(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"板面预检 UNKNOWN [{phase}] STAGE_DRIFT：原生阶段文件无法绑定") from exc
+
+
+def _assert_preflight_snapshot(path, phase, frozen):
+    if _preflight_snapshot(path, phase) != frozen:
+        raise ValueError(f"板面预检 UNKNOWN [{phase}] STAGE_DRIFT：原生阶段文件发生变化")
+
+
+def _inspect_pcb_stage(path, outline, phase):
+    frozen = _preflight_snapshot(path, phase)
+    check = pcb_preflight.preflight(path, outline=outline)
+    if check["status"] != "SUPPORTED":
+        issue = check["issue"]
+        location = issue["location"]
+        where = location["path"] or "stage"
+        if location["line"] is not None:
+            where += f":{location['line']}"
+        raise ValueError(f"板面预检 UNKNOWN [{phase}] {issue['code']} ({where})：{issue['reason']}")
+    sources = check["sources"]
+    covered = {key for key in frozen if Path(key).suffix.lower() in (".eprj3", ".epcb2")}
+    if sources != {key: frozen[key] for key in covered}:
+        raise ValueError(f"板面预检 UNKNOWN [{phase}] STAGE_DRIFT：预检原件不是待物化版本")
+    _assert_preflight_snapshot(path, phase, frozen)
+    return frozen, check
+
+
+def _linux_renameat2():
+    # Load only for explicit preflight on Linux. No plain rename fallback:
+    # Linux rename(2) permits replacing an existing empty directory.
+    from ctypes import CDLL, c_char_p, c_int, c_uint
+
+    rename = CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (c_int, c_char_p, c_int, c_char_p, c_uint)
+    rename.restype = c_int
+    return rename
+
+
+def _promote_preflight(source, dest):
+    """Move the verified sibling directory without ever replacing dest."""
+    try:
+        if os.name == "nt":
+            # Python os.rename on Windows refuses ANY existing destination.
+            os.rename(source, dest)
+        elif sys.platform == "linux":
+            from ctypes import get_errno
+
+            rename = _linux_renameat2()
+            if source.parent != dest.parent:
+                raise ValueError("板面预检 UNKNOWN [晋级]：只允许同一私有工作目录内晋级")
+            parent_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                rename_noreplace = 1  # Linux RENAME_NOREPLACE, renameat2(2).
+                if rename(parent_fd, os.fsencode(source.name),
+                          parent_fd, os.fsencode(dest.name), rename_noreplace) != 0:
+                    raise OSError(get_errno(), "renameat2")
+            finally:
+                os.close(parent_fd)
+        else:
+            raise NotImplementedError
+    except (ImportError, AttributeError, NotImplementedError):
+        raise ValueError("板面预检 UNKNOWN [晋级] PROMOTION_UNSUPPORTED：平台不支持不可覆盖晋级") from None
+    except FileExistsError:
+        raise FileExistsError("拒绝覆盖目标工程") from None
+    except OSError as exc:
+        if sys.platform == "linux" and exc.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise ValueError("板面预检 UNKNOWN [晋级] PROMOTION_UNSUPPORTED：文件系统或系统调用"
+                             "不支持不可覆盖晋级") from None
+        raise ValueError("板面预检 UNKNOWN [晋级] PROMOTION_FAILED：未确认私有工程不可覆盖晋级") from None
+
+
+def _preflight_materialize(stage, dest, circuit, emit_plan, outline):
+    original, generated = _inspect_pcb_stage(stage, outline, "生成原件")
+    scoped_plan = sch_scope.admitted_plan(stage, circuit, emit_plan)
+    _assert_preflight_snapshot(stage, "生成原件", original)
+    # The existing emitter may render the in-memory board and invoke caller
+    # callbacks before copying. Inspect the actual rewritten native bytes in
+    # private quarantine; only then promote that directory, without recopying.
+    quarantine = dest.with_name("preflight-render")
+    files, landings = emit.materialize_with_pages(stage, quarantine, circuit, plan=scoped_plan)
+    _assert_preflight_snapshot(stage, "生成原件", original)
+    rendered, checked = _inspect_pcb_stage(quarantine, outline, "物化副本")
+    _assert_preflight_snapshot(stage, "生成原件", original)
+    _assert_preflight_snapshot(quarantine, "晋级前", rendered)
+    _promote_preflight(quarantine, dest)
+    _assert_preflight_snapshot(dest, "晋级后", rendered)
+    return [dest / path.relative_to(quarantine) for path in files], landings, dict(
+        generated=generated, materialized=checked)
+
+
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
              *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None,
-             _symbol_plan=None, _wire_pages=None):
+             _symbol_plan=None, _wire_pages=None, verify_pcb_preflight=False):
+    if type(verify_pcb_preflight) is not bool:
+        raise ValueError("板面预检选项必须为布尔值")
+    dimensions = ("width", "height")
+    preflight_outline = None
+    if verify_pcb_preflight:
+        outline = design["board"]
+        preflight_outline = deepcopy({name: outline[name] for name in dimensions if name in outline})
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
@@ -543,7 +648,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     _check_ground_input(design)
     # Only outline dimensions cross into the script; design metadata is not an option channel.
     outline = design["board"]
-    pour_args = {name: outline[name] for name in ("width", "height") if name in outline}
+    pour_args = {name: outline[name] for name in dimensions if name in outline}
+    if verify_pcb_preflight and project.canonical(pour_args) != project.canonical(preflight_outline):
+        raise ValueError("板面预检 UNKNOWN [板框] STAGE_DRIFT：独立板框声明在生成中变化")
     pour_args["groundMarginMil"] = native_pour.MARGIN_MIL
     if ground_target is not None:
         pour_args["ground_target"] = ground_target.wire()
@@ -555,8 +662,11 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     review_path = tmp/"report.json"
     _generator_run([*build, "--report", str(review_path), "--quiet"], "report")
     review = _generator_report(review_path)
-    scoped_plan = sch_scope.admitted_plan(stage, circuit, emit_plan)
-    files, landings = emit.materialize_with_pages(stage, dest, circuit, plan=scoped_plan)
+    if verify_pcb_preflight:
+        files, landings, pcb_admission = _preflight_materialize(stage, dest, circuit, emit_plan, preflight_outline)
+    else:
+        scoped_plan = sch_scope.admitted_plan(stage, circuit, emit_plan)
+        files, landings = emit.materialize_with_pages(stage, dest, circuit, plan=scoped_plan)
     if _page_landings is not None:
         _page_landings.extend(landings)
     script = Path(__file__).with_name("ground-pour.js")
@@ -590,6 +700,8 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
         report["_routed_pads"] = routed_pads
     if _symbol_plan is not None:
         report["symbol_source"] = _symbol_plan.report()
+    if verify_pcb_preflight:
+        report["pcb_preflight"] = pcb_admission
     return report
 
 
@@ -690,8 +802,9 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
                           ground_audit=exc.report, ground_geometry=exc.report["physical"])
     else:
         raise RuntimeError("待核候选没有计量依据，不得提前通过")
-    if "symbol_source" in report:
-        diagnostic["symbol_source"] = report["symbol_source"]
+    for name in ("symbol_source", "pcb_preflight"):
+        if name in report:
+            diagnostic[name] = report[name]
     _verify_delivered_board(target, design, widths)
     build_binding.verify_delivery(target, indexed, footprint_plan)
     verify_candidate()
@@ -731,7 +844,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
           footprint_review=None, two_sided_smd=False, pose_reader=None,
           ground_evidence_reader=None, ground_trust=None, defer_ground=False, ground_target=None,
-          verify_symbol_source=False, symbol_review=None, require_wire_sheets=False, **route_options):
+          verify_symbol_source=False, symbol_review=None, require_wire_sheets=False,
+          verify_pcb_preflight=False, **route_options):
     """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
 
     双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
@@ -750,8 +864,12 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     交付前重读生成落点的实际原理图，按已冻结的逻辑页、路径、原生身份及成员核对。
     verify_symbol_source 与独立预固定的 symbol_review 同时选择，仅核布线前单元符号局部接点。
     require_wire_sheets=True 要求整个独立清单具有放置及真实几何页；False 不撤销已有独立页声明。
+    verify_pcb_preflight=True 显式核对原生板面 stage 和实际物化版本，默认关闭；
+    SUPPORTED 仅指受支持的静态表示，不授权写入或取代保存/重开和装配验收。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
+    if type(verify_pcb_preflight) is not bool:
+        raise ValueError("板面预检选项必须为布尔值")
     if type(require_wire_sheets) is not bool:
         raise ValueError("逐页布线投影要求必须为布尔值")
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
@@ -801,7 +919,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
                           emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd,
                           ground_target=ground_target, _page_landings=captured_pages, _symbol_plan=checked_symbol,
-                          _wire_pages=wire_pages)
+                          _wire_pages=wire_pages, verify_pcb_preflight=verify_pcb_preflight)
         page_landings = tuple(captured_pages)
         # 从实际生成输入读回，后续不与回调共享可变对象。
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
