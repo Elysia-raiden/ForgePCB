@@ -72,30 +72,67 @@ def _verify_saved_assembly(copy, source, path, export, plan, sch, pcb):
         raise ValueError(f"保存 PCB 的装配身份或位姿缺少完整原生证据：{exc}") from exc
 
 
+def _candidate_report(path):
+    """Parse exactly the persisted report, preserving UTF-8 BOM compatibility."""
+    try:
+        report = json.loads(path.read_bytes().decode("utf-8-sig"), object_pairs_hook=nets.unique_object)
+    except ValueError as exc:
+        raise ValueError(f"board.json 报告不可用：{exc}") from exc
+    if type(report) is not dict:
+        raise ValueError("board.json 需要原生候选报告对象")
+    return report
+
+
+def _verify_report_claims(report, evidence, review, reopened_count, netlist_stats):
+    """Only acceptance claims declared in the persisted report need corroboration."""
+    if "ground_fills" in report:
+        try:
+            count = export_coverage.ground_count({"groundFills": report["ground_fills"]})
+        except ValueError:
+            raise ValueError("board.json ground_fills 必须是正整数") from None
+        if count != reopened_count:
+            raise ValueError("board.json ground_fills 与同版原始 groundFills 计数不一致")
+    # generated_ground_fills is from an earlier operation, not the reopened count.
+    if "editor" in report and report["editor"] != evidence["editor"]:
+        raise ValueError("board.json editor 与同版原始导出不符")
+    for group, observed, label in (("native", review, "DRC/飞线"), ("netlist", netlist_stats, "双网表统计")):
+        if group not in report:
+            continue
+        declared = report[group]
+        if type(declared) is not dict:
+            raise ValueError(f"board.json {group} 需要 {label}报告对象")
+        for key, expected in observed.items():
+            if key in declared and (type(declared[key]) is not type(expected) or declared[key] != expected):
+                raise ValueError(f"board.json {group}.{key} 与同版原始 {label}不符")
+
+
 def collect(args, design):
     root = args.source / "project"
     if args.out.resolve().is_relative_to(args.source.resolve()):
         raise ValueError("制造资料需输出到候选工程之外的新目录")
-    report = read(args.source/"board.json")
+    report = _candidate_report(args.source/"board.json")
     raw = (args.source/"nets.json").read_bytes()
     sch, pcb, evidence = nets.decode(raw)
     data = json.loads(raw, parse_float=Decimal, object_pairs_hook=nets.unique_object)["value"]
     if (not evidence or type(evidence["schema"]) is not int
-            or report["scope"] != "timer_candidate" or report["status"] != "PASS"
-            or nets.review(data["drc"])["status"] != "PASS"):
+            or report.get("scope") != "timer_candidate" or report.get("status") != "PASS"):
+        raise ValueError("缺少通过原生检查的候选版本")
+    review = nets.review(data["drc"])
+    if review["status"] != "PASS":
         raise ValueError("缺少通过原生检查的候选版本")
     circuit = read(args.source/"circuit.json")
-    timer_board.verify_parts(sch, pcb, circuit["parts"])
+    netlist_stats = timer_board.verify_parts(sch, pcb, circuit["parts"])
     plan = assembly_plan.resolve(design, native={part.ref: uid for uid, part in pcb.items()},
                                  fingerprint=evidence["fingerprint"])
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp)/"project"
         source = project.snapshot(root, copy)
         project.validate(copy, source)
-        if not project.digest(source) == evidence["fingerprint"] == report["fingerprint"]:
+        if not project.digest(source) == evidence["fingerprint"] == report.get("fingerprint"):
             raise ValueError("工程与已验收指纹不符，不能沿用旧证据")
         # 旧封套也必须给出明确计数；通过不等于实铺几何或接触已核实。
-        export_coverage.ground_count(data)
+        reopened_count = export_coverage.ground_count(data)
+        _verify_report_claims(report, evidence, review, reopened_count, netlist_stats)
         path, = copy.rglob("*.epcb2")
         _verify_saved_assembly(copy, source, path, data, plan, sch, pcb)
         builder.verify_board(path, design, timer_board.WIDTHS)
