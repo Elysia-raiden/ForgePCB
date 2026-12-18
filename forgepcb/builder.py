@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from . import board, build_binding, clearance, emit, grid, mechanical, nets, project, routing
+from . import board, build_binding, clearance, emit, export_coverage, grid, mechanical, nets, project, routing
 from .probe import read, run
 
 
@@ -71,9 +71,13 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     script = Path(__file__).with_name("ground-pour.js")
     result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(dest),
                              "--file", str(script), "--args", json.dumps(design["board"]),
-                             "--timeout", "150000"]))
-    if result["ok"] is not True or not result["value"]["fills"]:
-        raise ValueError("底面覆铜未成功")
+                             "--timeout", "150000"]), object_pairs_hook=nets.unique_object)
+    if type(result) is not dict or result.get("ok") is not True or type(result.get("value")) is not dict:
+        raise ValueError("底面覆铜生成未成功或缺少原始回包")
+    try:
+        generated_ground_fills = export_coverage.ground_count({"groundFills": result["value"].get("fills")})
+    except ValueError:
+        raise ValueError("底面覆铜生成 UNKNOWN：value.fills 必须是正整数") from None
     fmt = args.format_dir.resolve(strict=True)
     script = Path(__file__).with_name("validate-elements.cjs")
     elements = json.loads(run([args.node, str(script), str(fmt/"validate.js"), *map(str, files)]))
@@ -88,6 +92,7 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
         saved.update(validate_files(files, circuit, geometry))
     return {"geometry": physical, "rules_mil": asdict(rules), "expanded": expanded,
             "elements": elements, "documents": summaries, "saved": saved,
+            "generated_ground_fills": generated_ground_fills,
             "before_pour": review["drc"]["findings"] + review["lint"]["findings"],
             "erc_warnings": review["erc"]["warnings"], "validation_warnings": review["validate"]["warnings"]}
 
@@ -115,32 +120,37 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
             raise ValueError("生成中设计文件发生变化")
         build_binding.check_inputs(generated, constraints)
         design = generated
-        if intent is not None:
-            source = project.digest(project.snapshot(tmp/"project"))
-        native = export(Namespace(project=tmp/"project", out=path, scripts=args.scripts,
+        native_project = tmp/"project"
+        frozen = project.snapshot(native_project)
+        project.validate(native_project, frozen)
+        source = project.digest(frozen)
+        native = export(Namespace(project=native_project, out=path, scripts=args.scripts,
                                   node=args.node, limit=3, drc=True, ground=True))
-        report["native"] = native["native"]
-        report["ground_fills"] = native["ground_fills"]
-        if native["status"] != "PASS":
-            raise ValueError("严格 DRC、飞线或网表未通过，请查阅 nets.json")
         raw = path.read_bytes()
-        sch, pcb, evidence = nets.decode(raw)
-        value = json.loads(raw)["value"]
+        try:
+            sch, pcb, evidence = nets.decode(raw)
+            value = json.loads(raw, object_pairs_hook=nets.unique_object)["value"]
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("构建证据 UNKNOWN：原始重开封套不完整") from exc
+        check, report["native"], report["ground_fills"] = build_binding.verify_receipt(
+            value, evidence, native, (sch, pcb), source)
         for name, side in (("sch", sch), ("pcb", pcb)):
             if {part.ref: uid for uid, part in side.items()} != expected:
                 raise ValueError(f"{name} 原生网表稳定身份与生成清单不一致")
         if intent is not None:
-            build_binding.verify_export(value, evidence, native, indexed, (sch, pcb), source,
-                                        design["parts"], footprint_plan)
+            build_binding.verify_export(value, evidence, indexed, (sch, pcb), design["parts"],
+                                        footprint_plan, check=check)
         report["netlist"] = verify_parts(sch, pcb, circuit["parts"])
         report["poses"] = mechanical.readback(value["poses"], design["pcb"]["place"], emit_plan.locked_mm)
-        report["fingerprint"] = native["fingerprint"]
-        report["editor"] = native["editor"]
+        report["fingerprint"] = evidence["fingerprint"]
+        report["editor"] = evidence["editor"]
         # Windows 客户端可能暂持目录句柄。只复制已验证的原生文件，再核对目标指纹。
+        if project.snapshot(native_project) != frozen:
+            raise ValueError("重开验收后原工程版本发生变化")
         target.mkdir()
-        project.snapshot(tmp/"project", target)
-        if project.digest(project.snapshot(target)) != report["fingerprint"]:
-            raise ValueError("交付副本指纹与客户端读回不一致")
+        if (project.snapshot(native_project, target) != frozen or project.snapshot(native_project) != frozen
+                or project.snapshot(target) != frozen):
+            raise ValueError("交付副本或原工程版本与客户端读回不一致")
     # 先退出生成工作区；即使其清理失败，也未发布装配合同。
     if intent is not None:
         build_binding.verify_delivery(target, indexed, footprint_plan)

@@ -84,14 +84,47 @@ def stats(parts):
                 nets=len(counts) - int("" in counts))
 
 
+def _review_field(record, key, kind, where):
+    location = f"{where}.{key}"
+    if key not in record:
+        raise ValueError(f"原生 DRC/飞线证据 UNKNOWN：缺少 {location}")
+    value = record[key]
+    if type(value) is not kind:
+        expected = {dict: "对象", list: "数组", bool: "布尔值", int: "非负整数"}[kind]
+        raise ValueError(f"原生 DRC/飞线证据 UNKNOWN：{location} 必须是{expected}")
+    return value
+
+
 def review(drc):
+    """Review raw DRC and ratline evidence; malformed data is not a rule failure."""
+    if type(drc) is not dict:
+        raise ValueError("原生 DRC/飞线证据 UNKNOWN：drc 必须是对象")
     result = {}
     for side in ("schematic", "layout"):
-        check = drc[side]
-        result[side] = check["pass"] is True and check["issues"] == []
-    lines = drc["ratlines"]
-    result["zero_ratlines"] = (lines["items"] == [] and lines["hasMore"] is False
-                               and lines.get("total", 0) == 0)
+        check = _review_field(drc, side, dict, "drc")
+        passed = _review_field(check, "pass", bool, f"drc.{side}")
+        issues = _review_field(check, "issues", list, f"drc.{side}")
+        result[side] = passed and not issues
+    lines = _review_field(drc, "ratlines", dict, "drc")
+    items = _review_field(lines, "items", list, "drc.ratlines")
+    more = _review_field(lines, "hasMore", bool, "drc.ratlines")
+    for i, row in enumerate(items):
+        if type(row) is not dict or not row:
+            raise ValueError(f"原生 DRC/飞线证据 UNKNOWN：drc.ratlines.items[{i}] 必须是非空飞线记录")
+    empty_total = True
+    if "total" in lines:
+        total = _review_field(lines, "total", int, "drc.ratlines")
+        if total < 0:
+            raise ValueError("原生 DRC/飞线证据 UNKNOWN：drc.ratlines.total 必须是非负整数")
+        # An optional query-wide count must cover this page and at least one
+        # further row if promised; without an offset it need not equal either bound.
+        minimum = len(items) + int(more)
+        if total < minimum:
+            reason = ("为零但当前页或下一页仍有飞线证据" if total == 0
+                      else f"{total} 小于分页证据下限 {minimum}")
+            raise ValueError(f"原生 DRC/飞线证据 UNKNOWN：drc.ratlines.total {reason}")
+        empty_total = total == 0
+    result["zero_ratlines"] = not items and not more and empty_total
     result["status"] = "PASS" if all(result.values()) else "FAIL"
     return result
 
