@@ -642,3 +642,188 @@ class GeneratorGateR3Tests(GeneratorGateFixture):
             with self.subTest(index=i):
                 self.rejected("report", rf"report 证据 UNKNOWN：{pattern}", deferred=bool(i % 2),
                               report=lambda raw: raw_report(raw, change))
+
+
+# An independent executable Node analogue for the documented producer math;
+# never loads the local build.js or the real editor.
+_TIP_ORACLE = r"""
+const rows = JSON.parse(process.argv[1]);
+const quadrants = new Map([
+  [0, (x,y) => [x,y]], [90, (x,y) => [-y,x]], [180, (x,y) => [-x,-y]], [270, (x,y) => [y,-x]]
+]);
+const result = rows.map(([[ox,oy,angle],[x,y]]) => {
+  let q = angle % 360;
+  if (q < 0) q += 360;
+  let delta;
+  if (quadrants.has(q)) delta = quadrants.get(q)(x,y);
+  else {
+    const a = angle * Math.PI / 180;
+    const c = Math.cos(a), s = Math.sin(a);
+    delta = [x*c-y*s, x*s+y*c];
+  }
+  return [ox+delta[0], oy+delta[1]].map(v => Math.round(v*1000)/1000);
+});
+console.log(JSON.stringify(result));
+"""
+
+
+class GeneratorGateR4Tests(GeneratorGateFixture):
+    @staticmethod
+    def declare(case, *, explicit=True):
+        GeneratorGateR3Tests.declare(case, explicit=explicit)
+
+    def placed(self, raw, *, explicit=True, alter=lambda _: None):
+        return GeneratorGateR3Tests.placed(self, raw, explicit=explicit, alter=alter)
+
+    def test_r3_six_physical_wiring_substitutions_have_zero_callbacks_and_outputs(self):
+        for mode in ("null", "omission", "world-only", "group-shift", "nearby-tick"):
+            for deferred in (False, True):
+                def alter(g):
+                    row = g["parts"][2]
+                    a, b, *_ = row["pins"]
+                    if mode in ("null", "omission"):
+                        a["num"], b["num"] = b["num"], a["num"]
+                        for pin in (a, b):
+                            if mode == "null":
+                                pin["net"] = None
+                            else:
+                                pin.pop("net")
+                    elif mode == "world-only":
+                        a["sheetAt"], b["sheetAt"] = b["sheetAt"], a["sheetAt"]
+                    elif mode == "group-shift":
+                        # Self-asserted observed place is not the origin.
+                        row["place"] = [402, 200, 0]
+                        for pin in row["pins"]:
+                            pin["sheetAt"][0] += 2
+                    else:
+                        a["sheetAt"][0] += 0.001
+
+                with self.subTest(mode=mode, deferred=deferred):
+                    path = "net" if mode in ("null", "omission") else "sheetAt"
+                    self.rejected("geometry", rf"geometry 证据 UNKNOWN：.*\.{path}", deferred=deferred,
+                                  setup=self.declare, geometry=lambda raw: self.placed(raw, alter=alter),
+                                  wire_fn=control.wire)
+
+    def test_connected_placed_pins_without_explicit_page_cannot_drop_net_evidence(self):
+        for missing in (False, True):
+            def alter(g):
+                pin = g["parts"][2]["pins"][0]
+                if missing:
+                    del pin["net"]
+                else:
+                    pin["net"] = None
+
+            with self.subTest(missing=missing):
+                self.rejected("geometry", r"geometry 证据 UNKNOWN：.*\.net",
+                              setup=lambda case: self.declare(case, explicit=False),
+                              geometry=lambda raw: self.placed(raw, explicit=False, alter=alter))
+
+    def test_invalid_independent_pose_and_overflow_are_unknown_before_wire(self):
+        for pose, expected in (([400, 200, False], r"design\.sch\.place"),
+                               ([1e306, 200, 0], r"\.sheetAt"),
+                               ([400, 200], r"design\.sch\.place")):
+            def setup(case):
+                self.declare(case)
+                case.design["sch"]["place"][case.ref["uid-b"]] = pose
+
+            with self.subTest(pose=pose):
+                self.rejected("geometry", rf"geometry 证据 UNKNOWN：.*{expected}", setup=setup,
+                              geometry=self.placed, wire_fn=control.wire)
+
+    def test_sparse_unconnected_inputs_do_not_require_a_network_name(self):
+        case = single.BuildBindingTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.legacy_case(True)
+        original = case.generator
+        refs = list(case.circuit["parts"])
+        case.design["sch"] = {"place": {ref: [0, 20*i, 0] for i, ref in enumerate(refs)}}
+        case.design["sheets"] = 3
+        rows = []
+        for i, part in enumerate(case.design["parts"]):
+            ref = part["id"]
+            # Explicit independent NC is not an inferred pin exchange.
+            part["pins"]["1"] = case.circuit["parts"][ref]["pins"]["1"] = None
+            pin = {"num": "1", "at": [3, 5], "sheetAt": [3, 20*i + 5]}
+            if i > 0:
+                pin["net"] = None if i % 2 else ""
+            rows.append({"ref": ref, "sheet": 3, "pins": [pin]})
+        geometry = {"units": {"pcb": "mil", "schematic": "sheet units"}, "parts": rows, "footprints": []}
+
+        class ReachedWire(ValueError):
+            pass
+
+        def wire(design, observed):
+            self.assertEqual(observed, geometry)
+            raise ReachedWire("disconnected pins reached the consumer without claiming routes")
+
+        with patch.object(case, "generator", side_effect=lambda cmd: emit.encode(geometry)
+                          if "--geometry" in cmd else original(cmd)):
+            with self.assertRaises(ReachedWire):
+                case.build(legacy=True, wire=wire)
+        self.assertFalse(case.final.exists())
+        self.assertFalse((case.out/"project").exists())
+
+    @unittest.skipUnless(NODE, "需要实际 Node 作为独立舍入对照")
+    def test_rounding_binary64_just_below_half_and_negative_ties_match_node(self):
+        values = [0.49999999999999994, 0.5, 0.5000000000000001, 1.5, 2.5,
+                  -0.49999999999999994, -0.5, -0.5000000000000001, -1.5, -2.5]
+        expected = json.loads(probe.run([
+            NODE, "-e", "console.log(JSON.stringify(JSON.parse(process.argv[1]).map(Math.round)))",
+            json.dumps(values)]))
+        self.assertEqual(expected, [0, 1, 1, 2, 3, 0, 0, -1, -1, -2])
+        self.assertEqual([builder._js_round(x) for x in values], expected)
+
+    @unittest.skipUnless(NODE, "需要实际 Node 作为独立坐标对照和合成铺铜边缘")
+    def test_node_rotation_quantization_and_row_order_keep_exact_network_per_page_origin(self):
+        for deferred in (False, True):
+            case = self.case
+            case.set_case(rename=deferred)
+            self.declare(case)
+            poses = dict(zip((case.ref[uid] for uid in mixed.UIDS), (
+                [0.0025, -0.0015, 0], [-60.25, -70.375, 33], [400, 200, 90], [1, 2, -90])))
+            case.design["sch"]["place"].update(poses)
+            known = {}
+
+            def change(g):
+                rows = []
+                arguments = []
+                for part in g["parts"]:
+                    for pin in part["pins"]:
+                        arguments.append((poses[part["ref"]], pin["at"]))
+                        rows.append((part, pin))
+                arguments[0] = poses[rows[0][0]["ref"]], [0, 0]
+                rows[0][1]["at"] = [0, 0]
+                points = json.loads(probe.run([NODE, "-e", _TIP_ORACLE, json.dumps(arguments)]))
+                self.assertEqual(points[0], [0.003, -0.001])
+                for (row, pin), endpoint in zip(rows, points, strict=True):
+                    pin["sheetAt"] = endpoint
+                    declared = case.circuit["parts"][row["ref"]]["pins"][pin["num"]]
+                    known[row["sheet"], *endpoint] = declared
+                # This metadata is not used as the origin or independently
+                # promoted into the wire contract.
+                g["parts"][2]["place"] = [9999, 9999, 270]
+                g["parts"].reverse()
+                for part in g["parts"]:
+                    part["pins"].reverse()
+
+            with self.subTest(deferred=deferred), self.producer(
+                    geometry=lambda raw: self.placed(raw, alter=change), report=record_report,
+                    wire_fn=control.wire, node=True) as (wire, called, effects, route, materialize):
+                output = case.run_join(escape=None, wire=wire, defer_ground=deferred)
+                if deferred:
+                    self.assertFalse(case.final.exists())
+                    measure, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
+                    output = output.complete(metrology=measure, ground_evidence=receipt)
+                route.assert_called_once()
+                materialize.assert_called_once()
+            self.assertEqual(called, ["geometry", "wire", "plan", "report", "pour"])
+            self.assertEqual(effects, ["create", "save"])
+            wires = case.result()["sch"]["wires"]
+            actual = {(row["sheet"], *row["points"][0]): row["net"] for row in wires}
+            self.assertEqual(len(wires), len(known))
+            self.assertEqual(actual, known)
+            self.assertEqual([actual["edge", x, 180] for x in (400, 390, 380)], ["B", "A", "GND"])
+            case.tables()
+            self.assertEqual(set(fabrication.assembly(case.out, case.result())),
+                             {"assembly-bom.tsv", "assembly-positions.tsv"})

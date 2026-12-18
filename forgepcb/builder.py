@@ -107,6 +107,35 @@ def _same_sheet(left, right):
     return type(left) is type(right) and left == right
 
 
+def _js_round(value):
+    """Math.round for finite binary64, with half ties toward +infinity."""
+    below = math.floor(value)
+    return below + (value - below >= 0.5)
+
+
+def _schematic_tip(pose, at):
+    """Exact cardinal rotation and the producer's per-axis millistep projection."""
+    ox, oy, angle = map(float, pose)
+    x, y = map(float, at)
+    cardinal = angle % 360
+    if cardinal == 90:
+        x, y = -y, x
+    elif cardinal == 180:
+        x, y = -x, -y
+    elif cardinal == 270:
+        x, y = y, -x
+    elif cardinal != 0:
+        radians = angle * math.pi / 180
+        if not math.isfinite(radians):
+            return None
+        c, sin = math.cos(radians), math.sin(radians)
+        x, y = x*c - y*sin, x*sin + y*c
+    scaled = (x + ox)*1000, (y + oy)*1000
+    if not all(map(math.isfinite, scaled)):
+        return None
+    return [_js_round(value) / 1000 for value in scaled]
+
+
 def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan):
     geometry = _generator_json(raw, "geometry")
 
@@ -167,10 +196,14 @@ def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan):
             if "sheet" in inputs[ref]:
                 require(_same_sheet(inputs[ref]["sheet"], page_of[ref]), "design.parts.sheet",
                         "独立电路与计划页不一致")
-            expected[ref] = (page_of[ref], page_required, pins)
+            pose = placed[ref]
+            require(type(pose) in (list, tuple) and len(pose) == 3 and all(map(clearance.finite, pose)),
+                    "design.sch.place", "原理图原点及角度必须是独立的有限数值")
+            expected[ref] = (page_of[ref], page_required, pins, tuple(pose))
 
     observed = {ref: set() for ref in expected}
     seen_refs = set()
+    pending_tips = []
     if expected or "parts" in geometry:
         for loc, row in rows(geometry, "parts", "parts"):
             ref = row.get("ref")
@@ -180,7 +213,7 @@ def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan):
                 require(_sheet_id(row["sheet"]), f"{loc}.sheet", "必须是明确页标识")
             if expected:
                 require(ref in expected, f"{loc}.ref", "不是独立定位清单中的器件")
-                page, page_required, pins = expected[ref]
+                page, page_required, pins, pose = expected[ref]
                 if page_required or "sheet" in row:
                     require(_same_sheet(row.get("sheet"), page), f"{loc}.sheet", "与独立计划页不符")
                 require(type(row.get("pins")) is list and
@@ -197,13 +230,23 @@ def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan):
                     num = pin.get("num")
                     require(type(num) is str and num in pins and num not in observed[ref],
                             f"{path}.num", "原字符串脚号缺失、未知或重复")
-                    net = pin.get("net")
-                    require(net is None or net == pins[num], f"{path}.net", "与独立网络声明不符")
                     observed[ref].add(num)
+                    pending_tips.append((path, pin, pins[num], pose))
     # Distinct units of one ref may partition pins on its planned page. The
     # complete endpoint inventory is exact irrespective of row/part order.
-    require(seen_refs == expected.keys() and all(observed[ref] == pins.keys() for ref, (_, _, pins) in expected.items()),
+    require(seen_refs == expected.keys() and all(observed[ref] == pins.keys() for ref, (_, _, pins, _) in expected.items()),
             "parts.pins", "未齐套覆盖独立定位器件和逐脚清单")
+    for path, pin, net, pose in pending_tips:
+        observed_net = pin.get("net")
+        if net not in (None, ""):
+            require(observed_net == net, f"{path}.net", "已连网引脚缺少或不符独立网络声明")
+        else:
+            require(observed_net in (None, ""), f"{path}.net", "未连引脚与独立网络声明不符")
+        # Derive from the independent pose, not the observation's place.
+        # This checks coordinate consistency, not the authority of local
+        # library geometry when the same producer can rewrite both views.
+        require(pin["sheetAt"] == _schematic_tip(pose, pin["at"]), f"{path}.sheetAt",
+                "与独立原点、角度及局部引脚变换不符")
 
     for loc, row in rows(geometry, "footprints", "footprints"):
         for path, pad in rows(row, "pads", f"{loc}.pads"):
