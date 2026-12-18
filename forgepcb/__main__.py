@@ -10,52 +10,73 @@ import sys
 import tempfile
 from time import perf_counter
 
-from . import index, nets, oscillator, placement, project, routing
+from . import export_guard, index, nets, oscillator, placement, project, routing
 from .project import snapshot
 from .probe import run
 
 
 def export(args):
-    root = args.project.resolve(strict=True)
-    if len(list(root.glob("*.eprj3"))) != 1:
-        raise ValueError("必须提供含唯一 .eprj3 入口的工程目录")
-    if args.out.exists() or args.out.resolve().is_relative_to(root):
-        raise ValueError("输出需为工程目录外的新文件")
-    adapter = [args.node, str(args.scripts.resolve(strict=True) / "eda.js")]
-    doctor = json.loads(run([*adapter, "doctor"]))
-    if not doctor["ok"] or not doctor["value"]["ok"]:
-        raise RuntimeError("客户端未就绪")
+    try:
+        root = args.project.resolve(strict=True)
+        out = export_guard.output_path(args.out, root)
+        adapter = [args.node, str(args.scripts.resolve(strict=True) / "eda.js")]
+    except OSError:
+        raise ValueError("导出路径不可用：原工程、工具目录或输出") from None
+    options = {"drc": getattr(args, "drc", False), "ground": getattr(args, "ground", False)}
+    if getattr(args, "ground_geometry", False):
+        if not options["drc"] or not options["ground"]:
+            raise ValueError("覆铜几何需同一份地铜和 DRC 导出")
+        options["ground_geometry"] = True
+    frozen = export_guard.capture(root, "原始快照")
+    if sum(key.lower().endswith(".eprj3") for key in frozen) != 1:
+        raise ValueError("原始快照必须包含唯一 .eprj3 入口")
+    try:
+        doctor = json.loads(run([*adapter, "doctor"]))
+        if not doctor["ok"] or not doctor["value"]["ok"]:
+            raise ValueError("客户端未就绪")
+        editor = nets.required(doctor["value"], "version")
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        raise RuntimeError("导出工具检查失败：客户端未就绪") from None
     js = Path(__file__).with_name("export-nets.js").resolve()
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / "project"
-        source = snapshot(root, copy)
-        project.validate(copy, source)
-        options = {"drc": getattr(args, "drc", False), "ground": getattr(args, "ground", False)}
-        if getattr(args, "ground_geometry", False):
-            if not options["drc"] or not options["ground"]:
-                raise ValueError("覆铜几何需同一份地铜和 DRC 导出")
-            options["ground_geometry"] = True
+        copied = export_guard.capture(root, "复制阶段", dest=copy)
+        export_guard.compare(frozen, copied, "复制期间原工程")
+        export_guard.check(frozen, root, copy, "复制后")
+        export_guard.validate_copy(copy, frozen)
         flags = ["--args", json.dumps(options)] if options["drc"] else []
-        payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js), "--timeout", "150000", *flags])
-        if source != snapshot(root):
-            raise ValueError("导出期间原工程已变化，拒绝混用快照")
-        if options.get("ground_geometry") and source != snapshot(copy):
-            raise ValueError("独立覆铜导出的重开副本已变化，拒绝混用快照")
-    raw = json.loads(payload, object_pairs_hook=nets.unique_object)
-    raw["forgepcb"] = nets.seal(raw, project.digest(source), doctor["value"]["version"])
-    payload = project.canonical(raw)
-    sch, pcb, evidence = nets.decode(payload)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("x", encoding="utf-8") as f:
-        f.write(payload)
-    report = nets.check(sch, pcb, args.limit) | evidence
-    if getattr(args, "drc", False):
-        report["native"] = nets.review(raw["value"]["drc"])
-        if options["ground"]:
-            report["ground_fills"] = raw["value"]["groundFills"]
-        report["status"] = ("PASS" if report["native"]["status"] == report["connectivity"] == "PASS"
-                            else "FAIL")
-    return report
+        export_guard.check(frozen, root, copy, "送读前")
+        try:
+            payload = run([*adapter, "run", "--dir", str(copy), "--file", str(js),
+                           "--timeout", "150000", *flags])
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            export_guard.check(frozen, root, copy, "重开")
+            raise RuntimeError("重开副本的客户端导出失败") from None
+        export_guard.check(frozen, root, copy, "重开")
+
+        raw = json.loads(payload, object_pairs_hook=nets.unique_object)
+        if "forgepcb" in raw:
+            raise ValueError("拒绝重封已有导出证据")
+        sch, pcb, _ = nets.decode(payload)
+        report = nets.check(sch, pcb, args.limit)
+        if options["drc"]:
+            report["native"] = nets.review(raw["value"]["drc"])
+            if options["ground"]:
+                report["ground_fills"] = raw["value"]["groundFills"]
+            report["status"] = ("PASS" if report["native"]["status"] == report["connectivity"] == "PASS"
+                                else "FAIL")
+
+        export_guard.verify_target(out, root)
+        export_guard.check(frozen, root, copy, "封存前")
+        # 只生成内存中的候选摘要。只有通过发布前再核且独占发布后才交出证据。
+        evidence = nets.seal(raw, project.digest(frozen), editor)
+        raw["forgepcb"] = evidence
+        def ready_to_publish():
+            export_guard.verify_target(out, root)
+            export_guard.check(frozen, root, copy, "发布前")
+
+        export_guard.publish(out, project.canonical(raw), verify=ready_to_publish)
+        return report | evidence
 
 
 def execute(args):
