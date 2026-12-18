@@ -36,6 +36,34 @@ def layout_violation(drc):
     drc["layout"] = {"pass": False, "issues": [{"rule": "sample-clearance"}]}
 
 
+_NO_TOTAL = object()
+
+
+def page(size, more, total=_NO_TOTAL):
+    def mutate(drc):
+        lines = drc["ratlines"]
+        lines.update(items=[{"net": f"sample-{i}"} for i in range(size)], hasMore=more)
+        if total is _NO_TOTAL:
+            lines.pop("total", None)
+        else:
+            lines["total"] = total
+    return mutate
+
+
+CONTRADICTORY_PAGES = (
+    ("two visible, total one", page(2, False, 1), 2),
+    ("one visible, no room for next", page(1, True, 1), 2),
+    ("two visible, no room for next", page(2, True, 2), 3),
+)
+VALID_FAILED_PAGES = (
+    ("final page shorter than total", page(2, False, 7)),
+    ("more with room in total", page(2, True, 7)),
+    ("more at the lower bound", page(2, True, 3)),
+    ("final page exactly equals total", page(2, False, 2)),
+    ("old page without total", page(2, False)),
+    ("positive total with empty page", page(0, False, 7)),
+)
+
 class RatlineEvidenceTests(unittest.TestCase):
     def fixture(self, cls):
         case = cls()
@@ -118,11 +146,31 @@ class RatlineEvidenceTests(unittest.TestCase):
                 self.assertIs(verdict[failed], False)
                 self.assertEqual(project.canonical(drc), before)
 
+    def test_query_total_has_a_lower_bound_not_page_equality(self):
+        for label, mutate, minimum in CONTRADICTORY_PAGES:
+            drc = evidence()
+            mutate(drc)
+            original = project.canonical(drc)
+            with self.subTest(case=label), self.assertRaisesRegex(
+                    ValueError, rf"UNKNOWN：drc\.ratlines\.total .*分页证据下限 {minimum}"):
+                nets.review(drc)
+            self.assertEqual(project.canonical(drc), original)
+        for label, mutate in VALID_FAILED_PAGES:
+            drc = evidence()
+            mutate(drc)
+            original = project.canonical(drc)
+            with self.subTest(case=label):
+                self.assertEqual(nets.review(drc),
+                                 dict(schematic=True, layout=True, zero_ratlines=False, status="FAIL"))
+                self.assertEqual(project.canonical(drc), original)
+
     def test_actual_export_refuses_bad_evidence_before_seal_and_keeps_valid_fail_receipts(self):
         variants = (
             ("bool zero", set_total(False), None), ("float zero", set_total(0.0), None),
             ("int zero", set_total(0), "PASS"), ("old absent total", lambda d: d["ratlines"].pop("total"), "PASS"),
             ("paged failure", next_page, "FAIL"), ("layout violation", layout_violation, "FAIL"),
+            *((label, mutate, None) for label, mutate, _ in CONTRADICTORY_PAGES),
+            *((label, mutate, "FAIL") for label, mutate in VALID_FAILED_PAGES),
         )
         for label, mutate, status in variants:
             case = self.fixture(export_cases.ExportSnapshotTests)
@@ -159,6 +207,8 @@ class RatlineEvidenceTests(unittest.TestCase):
                 ("bool zero", set_total(False), None), ("float zero", set_total(0.0), None),
                 ("int zero", set_total(0), "PASS"), ("old absent total", lambda d: None, "PASS"),
                 ("paged failure", next_page, "FAIL"),
+                *((label, mutate, None) for label, mutate, _ in CONTRADICTORY_PAGES),
+                *((label, mutate, "FAIL") for label, mutate in VALID_FAILED_PAGES),
             ):
                 case.inputs(build_cases.MIXED)
                 if legacy:
@@ -185,6 +235,35 @@ class RatlineEvidenceTests(unittest.TestCase):
                         self.assertEqual(json.loads(raw_diagnostics.read_bytes())["value"]["groundFills"], 1)
                     self.assertEqual(case.final.exists(), status == "PASS")
 
+    def test_actual_top_builds_recheck_presealed_page_before_contract(self):
+        case = self.fixture(build_cases.BuildBindingTests)
+        for legacy in (True, False):
+            for label, mutate, minimum in CONTRADICTORY_PAGES:
+                case.inputs(build_cases.MIXED)
+                if legacy:
+                    for part in case.parts:
+                        del part["object_id"]
+                published = {}
+
+                def export(args):
+                    # Historical producer seal + affirmative report, both on the actual saved version.
+                    report = case.old_count_export(1, 1)(args)
+                    raw = json.loads(args.out.read_bytes())
+                    mutate(raw["value"]["drc"])
+                    raw["forgepcb"] = nets.seal(raw, report["fingerprint"], report["editor"])
+                    published["raw"] = project.canonical(raw).encode()
+                    args.out.write_bytes(published["raw"])
+                    return report | raw["forgepcb"]
+
+                with self.subTest(legacy=legacy, case=label), self.assertRaisesRegex(
+                        ValueError, rf"UNKNOWN：drc\.ratlines\.total .*分页证据下限 {minimum}"):
+                    case.build(export, legacy=legacy)
+                raw = (case.out/"nets.json").read_bytes()
+                self.assertEqual(raw, published["raw"])
+                nets.decode(raw)
+                self.assertFalse(case.final.exists())
+                self.assertFalse((case.out/"project").exists())
+
     def test_actual_cam_gate_rejects_malformed_already_sealed_raw_and_keeps_real_fail_distinct(self):
         case = self.fixture(assembly_cases.AssemblyExportTests)
         rows = [(ref, "FIT", "machine") for ref in assembly_cases.TIMER_REFS]
@@ -197,6 +276,8 @@ class RatlineEvidenceTests(unittest.TestCase):
             ("bool", set_total(False), "UNKNOWN"), ("float", set_total(0.0), "UNKNOWN"),
             ("old absent", lambda d: d["ratlines"].pop("total"), "PASS"),
             ("int", set_total(0), "PASS"), ("paged", next_page, "FAIL"),
+            *((label, mutate, "UNKNOWN") for label, mutate, _ in CONTRADICTORY_PAGES),
+            *((label, mutate, "FAIL") for label, mutate in VALID_FAILED_PAGES),
         ):
             root = case.root/label
             source = root/"candidate"

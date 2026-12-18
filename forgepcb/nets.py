@@ -116,9 +116,13 @@ def review(drc):
         total = _review_field(lines, "total", int, "drc.ratlines")
         if total < 0:
             raise ValueError("原生 DRC/飞线证据 UNKNOWN：drc.ratlines.total 必须是非负整数")
-        if total == 0 and (items or more):
-            raise ValueError("原生 DRC/飞线证据 UNKNOWN：drc.ratlines.total 为零但当前页或下一页仍有飞线证据")
-        # total describes all matches, not this page's row count.
+        # An optional query-wide count must cover this page and at least one
+        # further row if promised; without an offset it need not equal either bound.
+        minimum = len(items) + int(more)
+        if total < minimum:
+            reason = ("为零但当前页或下一页仍有飞线证据" if total == 0
+                      else f"{total} 小于分页证据下限 {minimum}")
+            raise ValueError(f"原生 DRC/飞线证据 UNKNOWN：drc.ratlines.total {reason}")
         empty_total = total == 0
     result["zero_ratlines"] = not items and not more and empty_total
     result["status"] = "PASS" if all(result.values()) else "FAIL"
