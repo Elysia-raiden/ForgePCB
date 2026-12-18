@@ -20,11 +20,11 @@ from forgepcb.configuration import Actor, Configuration
 from forgepcb.placement_review import Rect
 from forgepcb.project import canonical
 from forgepcb.source_checks import Source
-from forgepcb.task_context import Origin, Task, Window, pin_key
+from forgepcb.task_context import Origin, RelationFact, Task, Window, pin_key
 from forgepcb.task_context_access import Access, Version
 from forgepcb.task_context_original import Location, Manifest, OriginalFile, OriginalRequest
 from test_configuration import BASE, USER, physical, value, write_permission
-from test_task_context import fixture, keys_for
+from test_task_context import approved_access, fixture, keys_for, source
 
 
 def png_chunk(kind, data):
@@ -91,7 +91,7 @@ class CLITests(unittest.TestCase):
         self.approval(request, proposal)
         return self.cli("commit", request, "--approve", proposal)
 
-    def capture(self, cap=None, *, allow_right=True):
+    def capture(self, cap=None, *, allow_right=True, issue=True, issuance="cli-fixture-review"):
         if cap is None:
             cap, left, right, ground = fixture()
         else:
@@ -109,11 +109,13 @@ class CLITests(unittest.TestCase):
         (self.root / "raw.dat").write_bytes(original)
         _, ver, stamp = cap.prepare("run")
         task = Task(ver, "route", "propose", ("copper/local",), Window("board-top", ("top",), Rect(-1, 1, 11, 10)))
-        permitted = keys_for(cap, left, right, ground)
+        permitted = keys_for(cap, left, right, ground) | {row.key for row in cap.relations}
         if not allow_right:
             permitted.remove(pin_key(right, "01"))
-        self.host["tasks"] = {"local-route": dict(task=asdict(task),
-                                     access=self.access(ver, task.selector, permitted, permitted))}
+        scope = self.scope(ver, task.selector, permitted, permitted)
+        if issue:
+            scope = approved_access(task, cap, ver, stamp, scope, issuance=issuance)
+        self.host["tasks"] = {"local-route": dict(task=asdict(task), access=asdict(scope))}
         locks = cap.locks
         i = locks.intent
         intent = dict(project_id=i.project_id, parent_revision=i.parent_revision,
@@ -137,9 +139,12 @@ class CLITests(unittest.TestCase):
         return left, right, ground
 
     def access(self, ver, selector, objects, facts):
+        return asdict(self.scope(ver, selector, objects, facts))
+
+    def scope(self, ver, selector, objects, facts):
         target = cb.Target("parser", "local_parser", self.host["actor"]["id"], "p03-local", "1")
-        return asdict(Access(cb.Grant(ver.scope(selector), target, tuple(sorted(objects)),
-                                     tuple(sorted(facts)), ("public",), 32000, 0), 0, self.expires, False))
+        return Access(cb.Grant(ver.scope(selector), target, tuple(sorted(objects)),
+                               tuple(sorted(facts)), ("public",), 32000, 0), 0, self.expires, False)
 
     def test_z02_three_configuration_paths_and_public_conflict(self):
         choices = (physical("console", ["USART1","USART2"], nature="DESIGN_CHOICE"),
@@ -342,6 +347,47 @@ class CLITests(unittest.TestCase):
         self.host["capture"]["configuration_pin"] = self.cfg.recover()["pin"]
         self.assertEqual(self.cli("query", "--task", "local-route", "--limit", "1", "--cursor",
                                   page["next_page_cursor"], code=1)["reason"], "fact_cursor_scope")
+
+    def test_h4_stale_signed_selection_blocks_cli_cursors_and_cached_views(self):
+        cap, *_ = fixture()
+        occupancy = RelationFact("constraint/h4-synthetic", source("H4_SYNTHETIC_SOURCE"),
+                                 "H4_SYNTHETIC_LOCATOR", ("corridor/neck",),
+                                 ("top",), Rect(30, 2, 39, 9))
+        cap = replace(cap, relations=(*cap.relations, occupancy))
+        args = ("query", "--task", "local-route", "--limit", "1")
+        self.capture(cap, issue=False)
+        # 模拟旧部署：旧 ACL 字段齐全，未登记任何可信签发；不能进入查询。
+        legacy = self.host["tasks"]["local-route"]["access"]
+        del legacy["approval"], legacy["authorization_sha256"]
+        self.assertEqual(self.cli(*args, code=1), dict(
+            status="DENIED", reason="selection_authorization_required", writes=0))
+        self.capture(cap)
+        old_access = self.host["tasks"]["local-route"]["access"]
+        first = self.cli(*args)
+        self.assertEqual(first["status"], "CONTEXT")
+        noise = replace(occupancy, key="constraint/ignored", depends_on=(), mode="sleep")
+        self.capture(replace(cap, relations=(*cap.relations, noise)), issue=False)
+        self.host["tasks"]["local-route"]["access"] = old_access
+        self.assertEqual(self.cli(*args, "--cursor", first["next_page_cursor"])["status"], "CONTEXT")
+        new_cap = replace(cap, relations=(*cap.relations[:-1], replace(
+            occupancy, bounds=Rect(31, 3, 45, 10), locator="H4_SYNTHETIC_UPDATED")))
+        self.capture(new_cap, issuance="separate-cli-renewal")
+        row = self.host["tasks"]["local-route"]
+        new_access = row["access"]
+        row["access"] = old_access
+        for extra in ((), ("--cursor", first["next_page_cursor"]), ("--known", first["selection_digest"])):
+            denied = self.cli(*args, *extra, code=1)
+            self.assertEqual(denied, dict(status="DENIED", reason="selection_authorization_stale",
+                                         entries=[], writes=0, write_authorized=False))
+        row["access"] = old_access | {"approval": new_access["approval"]}
+        self.assertEqual(self.cli(*args, code=1)["reason"], "selection_authorization_binding")
+        row["access"] = new_access
+        self.assertEqual(self.cli(*args, "--cursor", first["next_page_cursor"], code=1)["status"], "STALE")
+        safe = self.cli("query", "--task", "local-route", "--limit", "50")
+        facts = {fact["object_id"]: fact for fact in safe["representation"]["facts"]}
+        self.assertEqual(facts[occupancy.key]["locator"], "H4_SYNTHETIC_UPDATED")
+        self.assertEqual(safe["writes"], 0)
+        self.assertEqual(self.cfg.recover(), self.initial)
 
     def test_frame_units_layers_and_rights_do_not_follow_query_claims(self):
         _, right, _ = self.capture(allow_right=False)

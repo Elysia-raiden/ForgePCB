@@ -17,7 +17,7 @@ from .cli_context_inputs import Host, document, read_limited, shape, typed
 from .cli_context_views import frame_for, represent
 from .configuration_models import key_id
 from .project import canonical, digest
-from .task_context_access import Access, bounded, guard, integer, labels, sha
+from .task_context_access import Access, bounded, guard, integer, labels, selection_guard, sha
 
 CHANGE = "forgepcb.context-change/1"
 PAGE = "forgepcb.context-page/1"
@@ -319,10 +319,14 @@ def fact_query(args, host, current, spec, actor, now):
         return rejected("fact_principal")
     if reason := guard(access, current.scope(task.selector), now):
         return rejected(reason)
+    # Access（含独立签发锚）只来自部署摘要封存的 Host，不能由任务、捕获、游标
+    # 或此入口推导。先拒绝旧/无效授权；P02 随后核对实际选数再给出任何条目。
+    if reason := selection_guard(access, now):
+        return rejected(reason)
     capture = host.capture(spec)
     frame = frame_for(spec["frame"], capture)
     scope = digest([PAGE, host.data["project"], spec["configuration_pin"], task.selector,
-                    asdict(access), frame, args.limit])
+                    access.authorization_sha256, frame, args.limit])
     cursor = None
     if args.cursor:
         cursor_doc = unpack(args.cursor, PAGE, ("scope", "position"))

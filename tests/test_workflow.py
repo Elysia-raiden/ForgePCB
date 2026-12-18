@@ -14,7 +14,7 @@ from forgepcb.receipts import CheckResult
 from forgepcb.task_context_access import Version
 from forgepcb.task_context import Capture, Task as ReadTask
 import test_interface_locks_history as r02
-from test_task_context import access, fixture, keys_for, prepared, source
+from test_task_context import access, approved_access, fixture, keys_for, prepared, source
 
 
 V = Version("demo", "r1", digest("actual"), "run")
@@ -154,7 +154,7 @@ class WorkflowTests(unittest.TestCase):
         pkey = "placement/" + f.pid
         query = ReadTask(version, "inspect", "read", (pkey,))
         grant = access(version, query.selector, (pkey, "component/" + f.pid))
-        data = w.Read(query, capture, stamp, grant)
+        data = w.Read(query, capture, stamp, approved_access(query, capture, version, stamp, grant))
         self.assertEqual(w.read_context(data, version, now=10)["status"], "CONTEXT")
         for pose, verdict in ((pose40, "HOLD"), (pose50, "READY")):
             before = replace(f.old, poses={r02.KEY: pose})
@@ -206,23 +206,27 @@ class WorkflowTests(unittest.TestCase):
         frame = dict(coordinate_ref="board-top", units="nm",
                      axes=dict(x="right", y="down", layers="top_to_bottom"),
                      layer_order=["top", "core", "ref"])
-        data = w.Read(query, capture, stamp, grants, frame)
+        data = w.Read(query, capture, stamp, approved_access(query, capture, v, stamp, grants), frame)
         selected = w.read_context(data, v, now=10)
         self.assertEqual(selected["status"], "CONTEXT")
         self.assertGreater(selected["counts"]["omitted"], 0)
         self.assertEqual(selected["representation"]["frame"]["units"], "nm")
         t = task(version=v, action="review", allowed=query.objects, context_required=True)
-        result = card(t, read=replace(data, task=replace(query, action="read"),
-                                     access=access(v, replace(query, action="read").selector, keys_for(capture, *ids))))
+        read_task = replace(query, action="read")
+        read_scope = access(v, read_task.selector, keys_for(capture, *ids))
+        result = card(t, read=replace(data, task=read_task,
+                                     access=approved_access(read_task, capture, v, stamp, read_scope)))
         self.assertEqual(result["status"], "READY")
         self.assertEqual(result["evidence_refs"][0]["check"], "p02/p03")
         self.assertNotIn("representation", repr(result))
         next_page = w.read_context(data, v, now=10, cursor=selected["cursor"])
         self.assertEqual(next_page["selection_digest"], selected["selection_digest"])
-        restricted = replace(data, access=access(v, query.selector, query.objects))
+        restricted_scope = access(v, query.selector, query.objects)
+        restricted = replace(data, access=approved_access(query, capture, v, stamp, restricted_scope))
         self.assertEqual(w.read_context(restricted, v, now=10)["status"], "UNKNOWN")
         for wrong in (replace(data, stamp=digest("other-capture")),
-                      replace(data, access=replace(grants, withdrawn=True))):
+                      replace(data, access=replace(data.access, withdrawn=True)),
+                      replace(data, access=grants)):
             self.assertEqual(w.read_context(wrong, v, now=10)["status"], "DENIED")
         self.assertEqual(card(t, read=data, actor="other")["status"], "HOLD")
 
