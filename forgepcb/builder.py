@@ -61,7 +61,7 @@ def _check_ground_input(design):
 
 
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
-             *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None):
+             *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
@@ -96,7 +96,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
             or review["drc"]["errors"] or review["lint"]["errors"] or review["erc"]["errors"]
             or review["pcb"]["rats"] != 0):
         raise ValueError("生成器审查、连接或静态规则检查失败")
-    files = emit.materialize(stage, dest, circuit, plan=emit_plan)
+    files, landings = emit.materialize_with_pages(stage, dest, circuit, plan=emit_plan)
+    if _page_landings is not None:
+        _page_landings.extend(landings)
     script = Path(__file__).with_name("ground-pour.js")
     result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(dest),
                              "--file", str(script), "--args", json.dumps(pour_args),
@@ -172,17 +174,18 @@ def _final_design(target, design, report, intent, indexed, expected, footprint_p
     return build_binding.finalize(design, intent, expected, report["fingerprint"])
 
 
-def _publish(out, design, raw, fingerprint, metrology, *, verify_candidate=None):
+def _publish(out, design, raw, fingerprint, metrology, *, page_landings, verify_candidate=None):
     # 完整写读后以同卷硬链接排他发布，避免半写或覆盖。
     with tempfile.TemporaryDirectory(dir=out, ignore_cleanup_errors=True) as delivery:
         draft = Path(delivery)/"delivery.json"
         save(draft, design)
+        if metrology is not None:
+            pour_evidence.keep_metrology(metrology)
+        emit.verify_pages(out/"project", page_landings)
         if (project.canonical(json.loads(draft.read_bytes(), object_pairs_hook=nets.unique_object))
                 != project.canonical(design) or (out/"nets.json").read_bytes() != raw
                 or project.digest(project.snapshot(out/"project")) != fingerprint):
             raise ValueError("发布前交付设计、网表或工程副本发生变化")
-        if metrology is not None:
-            pour_evidence.keep_metrology(metrology)
         if verify_candidate is not None:
             verify_candidate()
         os.link(draft, out/"design.json")
@@ -199,7 +202,7 @@ def _candidate_entries(out):
 
 
 def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, netlists, footprint_plan,
-                    intent, indexed, expected, locks, declared_sides, ground_target):
+                    intent, indexed, expected, locks, declared_sides, ground_target, page_landings):
     """Keep prepared facts private; never reconstruct expected facts from files at resume time."""
     target, output = out/"project", out/"design.json"
     source = project.digest(frozen)
@@ -214,6 +217,7 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
             raise ValueError("待核候选的原始工程或网表发生变化")
 
     verify_candidate()
+    emit.verify_pages(target, page_landings)
     # Preflight saved pads, board and footprint identity. Lack of ground
     # authority is expected here, and never marks a contract as passed.
     try:
@@ -251,7 +255,8 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
             _checked_ground(target, source, raw, result, design, widths, rules,
                             netlists, footprint_plan, ground_evidence, metrology, ground_target)
             final = _final_design(target, design, result, intent, indexed, expected, footprint_plan)
-            _publish(out, final, raw, source, metrology, verify_candidate=verify_candidate)
+            _publish(out, final, raw, source, metrology,
+                     page_landings=page_landings, verify_candidate=verify_candidate)
             published = True
             return result
 
@@ -277,6 +282,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     显式 ground_target={net, object_id, pin} 仅用于双面，按独立设计中的原名、稳定身份、
     字符串脚号和底层提前冻结；省略只使用精确 GND 默认，不猜近似名称。
     覆铜控制参数不得放入设计或板框；板框只提供脚本所需的宽和高。
+    交付前重读生成落点的实际原理图，按已冻结的逻辑页、路径、原生身份及成员核对。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
@@ -295,6 +301,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         ground_target = ground_role.parse(ground_target)
     design = deepcopy(design)
     _check_ground_input(design)
+    emit_plan = emit.freeze_plan(emit_plan)
     ground_metrology = (pour_evidence.pin_metrology(ground_trust, candidate_dir=args.out)
                         if ground_trust is not None else None)
     out = args.out.resolve(strict=True) if defer_ground else args.out
@@ -315,9 +322,11 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         ground_role.check_design(design, ground_target)
     with tempfile.TemporaryDirectory(dir=out) as work:
         tmp = Path(work)
+        captured_pages = []
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
                           emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd,
-                          ground_target=ground_target)
+                          ground_target=ground_target, _page_landings=captured_pages)
+        page_landings = tuple(captured_pages)
         # 从实际生成输入读回，后续不与回调共享可变对象。
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
         if project.canonical(generated) != project.canonical(design):
@@ -369,12 +378,12 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
             expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=pose_reader)
         if defer_ground:
             return _pending_ground(out, entries, frozen, raw, report, design, widths, rules, (sch, pcb), footprint_plan,
-                                   intent, indexed, expected, locks, declared_sides, ground_target)
+                                   intent, indexed, expected, locks, declared_sides, ground_target, page_landings)
         proof = ground_evidence_reader() if ground_evidence_reader is not None else None
         _checked_ground(target, source, raw, report, design, widths, rules,
                         (sch, pcb), footprint_plan, proof, ground_metrology, ground_target)
     else:
         report["ground_geometry"] = dict(status="UNKNOWN", reason="legacy_top_count_only")
     design = _final_design(target, design, report, intent, indexed, expected, footprint_plan)
-    _publish(out, design, raw, report["fingerprint"], ground_metrology)
+    _publish(out, design, raw, report["fingerprint"], ground_metrology, page_landings=page_landings)
     return report
