@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from forgepcb import reservation_audit as audit
+from forgepcb import reservation_audit as audit, verification_service
 from forgepcb.context_ledger import Ledger
 from forgepcb.project import digest
 from forgepcb.receipts import CheckResult
@@ -91,6 +91,109 @@ class ReservationAuditTests(TestCase):
         self.assertEqual((row["queue_state"], row["estimate_micros"], row["settled_micros"]),
                          ("WAITING", None, 0))
         self.assertEqual(self.ledger.audit()["calls"], 0)
+
+    def _independent_booking(self, service, job, *, returned, unsolicited=False):
+        req = job.request
+        bind = req.binding
+        # The projection, complete request and price agree perfectly. The real
+        # independent ledger write below still is not a controller dispatch.
+        payload = verification_service._payload(job, service._version["inputs"][bind.snapshot.snapshot_kind])
+        receipt = support.response(payload, cost=2)
+        if unsolicited:
+            self.assertEqual(service.finish(job.job_id, receipt), "not_dispatched_or_duplicate")
+        operation = digest(job.job_id)
+        booked = dict(operation=operation, role="verification",
+                      target_hash=digest([req.owner, bind.check_id, bind.checker_version]),
+                      input_hash=req.input_hash, policy_hash=digest(asdict(req)),
+                      page_hash=digest(payload), wire_bytes=len(payload.encode()),
+                      input_tokens=None, upper_bound=5)
+        self.ledger._reserve([booked])
+        if returned:
+            self.ledger._finish(operation, receipt.usage.cost_micros, digest(asdict(receipt)))
+        ledger = self.ledger.audit()
+        actual, = (entry for entry in ledger["rows"] if entry["operation"] == operation)
+        self.assertEqual({key: actual[key] for key in booked}, booked)
+        self.assertEqual(actual["state"], "RETURNED" if returned else "RESERVED")
+        self.assertEqual(actual["actual"], 2 if returned else None)
+        self.assertEqual(actual["response_hash"], digest(asdict(receipt)) if returned else None)
+        return operation, ledger
+
+    def test_equal_booking_without_controller_ticket_is_unknown_not_attributed_or_zero(self):
+        for pre_cancel in (False, True):
+            for returned in (False, True):
+                for unsolicited in (False, True):
+                    with self.subTest(pre_cancel=pre_cancel, returned=returned, unsolicited=unsolicited):
+                        service, pool = self.isolated_fork_service()
+                        job, = service.jobs
+                        if pre_cancel:
+                            service.cancel(job.job_id)
+                            job = service.get(job.job_id)
+                        self.assertEqual(job.state, "CANCELLED" if pre_cancel else "QUEUED")
+                        self.assertEqual(self.report(service, job.job_id)["jobs"][0]["accounting"], "NOT_RESERVED")
+                        op, sealed = self._independent_booking(service, job, returned=returned,
+                                                               unsolicited=unsolicited)
+                        self.assertNotIn(job.job_id, service._running)
+                        self.assertNotIn(job.job_id, service._owners[job.job_id]._receipts)
+                        self.assertEqual(tuple(why for key, why, _ in service.archive if key == job.job_id),
+                                         ("not_dispatched_or_duplicate",) if unsolicited else ())
+                        frozen = pool.read_bytes(), service.archive
+                        auth = self.authority(job.job_id, operations=(op,))
+                        with (patch.object(service, "sync", side_effect=AssertionError("read only")),
+                              patch.object(service, "claim", side_effect=AssertionError("read only")),
+                              patch.object(service, "finish", side_effect=AssertionError("read only")),
+                              patch.object(service, "cancel", side_effect=AssertionError("read only"))):
+                            both = audit.audit(service, authority=auth)
+                            only_job = audit.audit(service, authority=replace(auth, visible_operations=()))
+                            only_op = audit.audit(service, authority=replace(auth, job_ids=()))
+                            revoked = audit.audit(service, authority=replace(auth, job_ids=(),
+                                                                             visible_operations=()))
+                        actual, = both["jobs"]
+                        self.assertEqual((actual["queue_state"], actual["accounting"], actual["reason"]),
+                                         (job.state, "UNKNOWN", "controller_ticket_origin_unverified"))
+                        for name in ("ledger_state", "reserved_upper_micros", "settled_micros",
+                                     "open_hold_micros", "budget_occupied_micros", "overrun"):
+                            self.assertIsNone(actual[name])
+                        sums = both["totals"]
+                        self.assertEqual((sums["known_settled_micros"], sums["known_budget_occupied_micros"],
+                                          sums["unknown_settlement_jobs"], sums["unknown_booking_jobs"]),
+                                         (0, 0, 1, 1))
+                        orphan, = both["unassigned"]
+                        self.assertEqual((orphan["operation"], orphan["reason"], orphan["accounting"],
+                                          orphan["reserved_upper_micros"], orphan["settled_micros"],
+                                          orphan["budget_occupied_micros"]),
+                                         (op, "no_verified_job_binding", "SETTLED" if returned else "RESERVED",
+                                          5, 2 if returned else None, 2 if returned else 5))
+                        self.assertEqual((only_job["jobs"], only_job["unassigned"], only_job["totals"]),
+                                         (both["jobs"], (), sums))
+                        self.assertEqual((only_op["jobs"], only_op["unassigned"]), ((), (orphan,)))
+                        self.assertEqual(only_op["totals"]["known_settled_micros"], 0)
+                        self.assertEqual((revoked["jobs"], revoked["unassigned"]), ((), ()))
+                        self.assertNotIn(job.job_id, json.dumps(only_op))
+                        self.assertNotIn("page_hash", json.dumps(both))
+                        self.assertEqual((pool.read_bytes(), service.archive), frozen)
+                        self.assertEqual(self.ledger.audit(), sealed)
+
+    def test_referenced_receipt_does_not_supply_new_ticket_origin(self):
+        service = self.service("new title")
+        genuine, payload = service.claim()
+        self.assertEqual(service.finish(genuine, support.response(payload, cost=3)), "ACCEPTED")
+        self.commit(0)
+        service.sync()
+        referred, = service.jobs
+        self.assertEqual(referred.state, "REFERENCED")
+        self.assertIn(referred.job_id, service._owners[referred.job_id]._receipts)
+        self.assertEqual(self.report(service, referred.job_id)["jobs"][0]["settled_micros"], 0)
+        op, _ = self._independent_booking(service, referred, returned=True)
+        result = self.report(service, genuine, referred.job_id, operations=(op,))
+        rows = {item["job_id"]: item for item in result["jobs"]}
+        self.assertEqual(rows[genuine]["settled_micros"], 3)
+        self.assertEqual((rows[referred.job_id]["accounting"], rows[referred.job_id]["settled_micros"]),
+                         ("UNKNOWN", None))
+        self.assertEqual(result["totals"]["known_settled_micros"], 3)
+        self.assertEqual(result["totals"]["unknown_settlement_jobs"], 1)
+        unattached, = result["unassigned"]
+        self.assertEqual((unattached["operation"], unattached["settled_micros"], unattached["reason"]),
+                         (op, 2, "no_verified_job_binding"))
 
     def test_cancel_after_claim_leaves_hold_and_late_result_settles_once(self):
         service = self.service()

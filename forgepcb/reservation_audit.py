@@ -101,16 +101,23 @@ def _same_return(row, original):
             and row["actual"] == original.usage.cost_micros)
 
 
-def _controller_conflict(service, job, active, finished, row):
+def _accepted_original(service, job):
+    # Queue has no public accessor to the accepted raw CheckResult.
+    # Never read a latest-by-scope or REFERENCED receipt: those can come
+    # from another attempt or generation without this job being billed.
+    if job.state == "DONE":
+        original = service._owners[job.job_id]._receipts.get(job.job_id)
+        if type(original) is CheckResult:
+            return original
+    return None
+
+
+def _controller_conflict(active, original, finished, row):
     # Ledger identity and the full immutable request (including runtime epoch)
     # were checked first. Controller evidence is read only for that exact job.
     if active:
         return row["state"] != "RESERVED"
-    if job.state == "DONE":
-        # Queue has no public accessor to the accepted raw CheckResult.
-        # Never read a latest-by-scope or REFERENCED receipt: those can come
-        # from another attempt or generation without this job being billed.
-        original = service._owners[job.job_id]._receipts.get(job.job_id)
+    if original is not None:
         return not _same_return(row, original)
     if finished is not None:
         # The service archives the actual consumed ticket even when the result
@@ -161,10 +168,11 @@ def _totals(rows):
 def audit(service: ContinuousVerification, *, authority: Authority):
     """Reconcile at the pinned checkpoint without sync, claim, cancel or finish.
 
-    Only a selected live controller job can make an attributed row. The same
-    check/scope/estimate or an old receipt is not a join key. Without a booking
-    we report zero only where exact controller history does not require one.
-    Queue cancellation by itself says nothing about dispatch or settlement.
+    Only a selected job with exact controller dispatch evidence can make an
+    attributed row. An equal operation and request on the ledger is not proof
+    of a claim. Separately authorized unattached operations remain ledger
+    facts. Without a booking we report zero only where exact controller
+    history does not require one. Cancellation alone says nothing about dispatch.
     """
     if type(service) is not ContinuousVerification or type(authority) is not Authority:
         raise ValueError("需要真实验证服务及可信读取范围")
@@ -198,7 +206,8 @@ def audit(service: ContinuousVerification, *, authority: Authority):
     selected = set(authority.job_ids)
     archived = service.archive if selected else ()
     finished = {job_id: (reason, result) for job_id, reason, result in archived
-                if job_id in selected and reason != "not_dispatched_or_duplicate"}
+                if job_id in selected and reason != "not_dispatched_or_duplicate"
+                and type(result) is CheckResult}
     jobs, attached, conflicted = [], set(), set()
     for job_id in sorted(selected):
         try:
@@ -214,9 +223,10 @@ def audit(service: ContinuousVerification, *, authority: Authority):
         booked = entries.get(operation, ())
         active = job_id in service._running
         completion = finished.get(job_id)
+        original = _accepted_original(service, job)
+        dispatched = active or completion is not None or original is not None
         if not booked:
-            confirmed = active or completion is not None
-            fields = (_no_booking() if not confirmed and
+            fields = (_no_booking() if not dispatched and
                       job.state in ("WAITING", "QUEUED", "CANCELLED", "STALE", "REFERENCED")
                       else _unknown_fields("expected_booking_missing"))
         elif len(booked) != 1 or not _matches(job, booked[0]):
@@ -225,7 +235,11 @@ def audit(service: ContinuousVerification, *, authority: Authority):
             meters = _booking(booked[0])
             if meters is None:
                 fields = _unknown_fields("ledger_booking_unverified")
-            elif _controller_conflict(service, job, active, completion, booked[0]):
+            elif not dispatched:
+                # No independent controller origin: do not attach or count the
+                # amount, but don't erase the separately authorized ledger fact.
+                fields = _unknown_fields("controller_ticket_origin_unverified")
+            elif _controller_conflict(active, original, completion, booked[0]):
                 conflicted.add(operation)
                 fields = _unknown_fields("controller_booking_conflict")
             else:
