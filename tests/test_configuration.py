@@ -1,5 +1,6 @@
 """P01 / Z01–Z03, public resource fixture and synthetic evidence only."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -163,7 +164,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.recover()["events"][0]["parent"], initial["pin"])
         with self.assertRaises(ValueError):
             cfg.recover(expected=initial["pin"])
-        with sqlite3.connect(self.base / "p.db") as db:
+        with closing(sqlite3.connect(self.base / "p.db")) as db, db:
             db.execute("UPDATE config_journal SET body='{}' WHERE seq=1")
         with self.assertRaises(ValueError):
             cfg.recover()
@@ -479,6 +480,184 @@ class ConfigTests(unittest.TestCase):
         next_job = runtime.claim(now=4, manual="assign")
         self.assertEqual(runtime.finish(next_job.id, self.observation(next_job), now=5), "ACCEPTED")
         self.assertFalse(runtime.status(now=6)["checks"]["assign"]["blocked"])
+
+    def expire_automatic_timing(self, *, limits=None):
+        cfg = self.configuration()
+        if limits is None:
+            runtime, ledger = self.runtime(cfg)
+        else:
+            ledger = Ledger.create(self.base / "ledger.db", limits)
+            runtime = Runtime(cfg, ledger)
+        self.commit(cfg, "on", policy("timing", "AUTO"))
+        first = runtime.claim(now=1)
+        proof = self.observation(first, until=4)
+        self.assertEqual(runtime.finish(first.id, proof, now=2), "ACCEPTED")
+        return cfg, runtime, ledger, first, proof
+
+    def test_auto_expiry_is_unknown_until_a_single_fresh_receipt(self):
+        cfg, runtime, ledger, first, old = self.expire_automatic_timing()
+        accepted = runtime.status(now=2)["checks"]["timing"]
+        self.assertEqual((accepted["verdict"], accepted["blocked"]), ("PASS", False))
+        self.assertEqual(accepted["evidence"]["ticket"], first.id)
+        at_expiry = runtime.status(now=4)["checks"]["timing"]
+        self.assertEqual((at_expiry["verdict"], at_expiry["blocked"], at_expiry["evidence"]),
+                         ("UNKNOWN", True, None))
+        self.assertEqual(at_expiry["refresh"]["reason"], "backoff")
+        self.assertEqual(at_expiry["refresh"]["eligible_at"], 5)
+        self.assertEqual(at_expiry["latest_report"]["assessment"]["reason"], "expired")
+        self.assertIsNone(runtime.claim(now=4))
+        self.assertEqual(ledger.audit()["calls"], 1)
+        expired = runtime.status(now=5)["checks"]["timing"]
+        self.assertEqual((expired["runtime"], expired["refresh"]["reason"]), ("QUEUED", "eligible"))
+        self.assertEqual(ledger.audit()["calls"], 1)
+        renewal = runtime.claim(now=5)
+        data = json.loads(renewal.payload)
+        self.assertNotEqual(renewal.id, first.id)
+        self.assertEqual(data["refresh_of"], first.id)
+        for key in ("check", "revision", "generation", "input_hash", "evidence_requirements", "inputs"):
+            self.assertEqual(data[key], json.loads(first.payload)[key])
+        self.assertIsNone(runtime.claim(now=5))
+        self.assertEqual(runtime.status(now=5)["checks"]["timing"]["refresh"]["used"], 1)
+        self.assertEqual(runtime.finish(first.id, old, now=6), "ACCEPTED")  # historical ACK only
+        self.assertEqual(runtime.finish(first.id, replace(old, valid_until=800), now=6),
+                         "CONFLICTING_DUPLICATE")
+        self.assertIn("timing", runtime.status(now=6)["blockers"])
+        fresh = self.observation(renewal, until=8)
+        self.assertEqual(runtime.finish(renewal.id, fresh, now=7), "ACCEPTED")
+        self.assertEqual(runtime.status(now=7)["checks"]["timing"]["evidence"]["ticket"], renewal.id)
+        reopened = Runtime(Configuration(self.base / "p.db", cfg.origin), ledger)
+        self.assertEqual(reopened.finish(renewal.id, fresh, now=1000), "ACCEPTED")
+        long_expired = reopened.status(now=1000)["checks"]["timing"]
+        self.assertEqual((long_expired["verdict"], long_expired["blocked"], long_expired["evidence"]),
+                         ("UNKNOWN", True, None))
+        self.assertEqual(long_expired["refresh"]["reason"], "limit_reached")
+        self.assertIsNone(reopened.claim(now=1000))
+        self.assertEqual(ledger.audit()["calls"], 2)
+
+    def test_auto_expired_restart_then_concurrent_claims_take_one_slot_only(self):
+        cfg, original, ledger, first, _ = self.expire_automatic_timing()
+        current = Runtime(Configuration(self.base / "p.db", cfg.origin), ledger)
+        self.assertEqual(original.status(now=1000)["checks"]["timing"]["runtime"], "FENCED")
+        with self.assertRaisesRegex(ValueError, "围栏"):
+            original.claim(now=1000)
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda _: current.claim(now=1000), range(8)))
+        claimed = [ticket for ticket in results if ticket is not None]
+        self.assertEqual(len(claimed), 1)
+        second = claimed[0]
+        self.assertEqual(json.loads(second.payload)["refresh_of"], first.id)
+        self.assertEqual([r["operation"] for r in ledger.audit()["rows"]], [first.id, second.id])
+        renewed = Runtime(cfg, ledger)
+        status = renewed.status(now=1001)["checks"]["timing"]
+        self.assertEqual((status["runtime"], status["refresh"]["used"]), ("UNRESOLVED_DISPATCH", 1))
+        self.assertIsNone(renewed.claim(now=1001))  # durable dispatch, ACK may have been lost
+        self.assertEqual(renewed.finish(second.id, self.observation(second, until=2000), now=1002),
+                         "STALE_RUNTIME")
+        self.assertIsNone(renewed.claim(now=1003))
+        self.assertIn("timing", renewed.status(now=1003)["blockers"])
+        self.assertEqual(ledger.audit()["calls"], 2)
+
+    def test_auto_expiry_ledger_budget_denial_is_readable_and_does_not_charge(self):
+        cfg, runtime, ledger, _, _ = self.expire_automatic_timing(
+            limits=Budget("p", "local", 15, 90000, 20, 2))
+        before = cfg.recover()
+        for now in (5, 6, 1000):
+            blocked = runtime.status(now=now)["checks"]["timing"]
+            self.assertEqual((blocked["runtime"], blocked["verdict"], blocked["refresh"]["reason"]),
+                             ("WAITING", "UNKNOWN", "budget_reservation_denied"))
+            self.assertTrue(blocked["blocked"])
+            self.assertEqual(blocked["refresh"]["used"], 0)
+            self.assertIsNone(runtime.claim(now=now))
+        self.assertEqual(cfg.recover(), before)
+        self.assertEqual(ledger.audit()["calls"], 1)
+        reopened = Runtime(cfg, ledger)
+        self.assertEqual(reopened.status(now=1001)["checks"]["timing"]["refresh"]["reason"],
+                         "budget_reservation_denied")
+
+    def test_auto_expiry_ledger_commit_without_dispatch_does_not_reserve_twice(self):
+        cfg, runtime, ledger, first, _ = self.expire_automatic_timing(
+            limits=Budget("p", "local", 2, 90000, 20, 3))
+        # 先预留后追加配置日志；只能修复原槽位，不能伪造已持久发票。
+        with patch("forgepcb.configuration_runtime._append", side_effect=OSError("journal unavailable")):
+            for now in (5, 6, 1000):
+                with self.assertRaises(OSError):
+                    runtime.claim(now=now)
+        self.assertEqual(ledger.audit()["calls"], 2)
+        reserved = ledger.audit()["rows"][-1]
+        self.assertEqual(reserved["state"], "RESERVED")
+        self.assertEqual([r["ticket"] for r in cfg.recover()["runtime"] if r["kind"] == "dispatch"],
+                         [first.id])
+        reopened = Runtime(cfg, ledger)
+        self.assertEqual(reopened.status(now=1001)["checks"]["timing"]["refresh"]["used"], 0)
+        replacement = reopened.claim(now=1001)
+        self.assertEqual(replacement.id, reserved["operation"])
+        self.assertEqual(ledger.audit()["calls"], 2)
+        self.assertIsNone(reopened.claim(now=1001))
+        self.assertEqual(reopened.finish(replacement.id, self.observation(replacement, until=3000), now=1002),
+                         "ACCEPTED")
+        self.assertEqual(ledger.audit()["held_micros"], 2)
+
+    def test_auto_refresh_failure_is_not_expiration_and_cannot_spend_again(self):
+        cfg, runtime, ledger, first, old = self.expire_automatic_timing()
+        renewal = runtime.claim(now=5)
+        proof = self.observation(renewal, until=10)
+        tool_failure = replace(proof, result=replace(proof.result, execution="ERROR", verdict="UNKNOWN"))
+        self.assertEqual(runtime.finish(renewal.id, tool_failure, now=6), "UNVERIFIED_EVIDENCE")
+        self.assertEqual(runtime.finish(first.id, old, now=10), "ACCEPTED")
+        self.assertEqual(runtime.finish(renewal.id, proof, now=10), "CONFLICTING_DUPLICATE")
+        stop = runtime.status(now=1000)["checks"]["timing"]
+        self.assertEqual((stop["verdict"], stop["blocked"]), ("UNKNOWN", True))
+        self.assertEqual(stop["refresh"]["reason"], "previous_attempt_not_accepted")
+        self.assertEqual(stop["latest_report"]["assessment"]["reason"], "tool_error")
+        self.assertIsNone(runtime.claim(now=1000))
+        self.assertEqual(ledger.audit()["calls"], 2)
+        self.commit(cfg, "real-input-change", value("sequence", "A_with_delay"), actor=AGENT)
+        new_ticket = runtime.claim(now=1001)
+        self.assertNotIn("refresh_of", json.loads(new_ticket.payload))
+        self.assertEqual(runtime.finish(new_ticket.id, self.observation(new_ticket, until=2000), now=1002),
+                         "ACCEPTED")
+
+    def test_confirmed_failure_blocks_without_expiration_recovery(self):
+        cfg = self.configuration(extra=(policy("timing", "AUTO"),))
+        runtime, ledger = self.runtime(cfg)
+        first = runtime.claim(now=1)
+        proof = self.observation(first, until=4)
+        failure = replace(proof, result=replace(proof.result, verdict="FAIL", findings=(
+            Finding("timing", ("sequence",), "run", "A missing from waveform", "blocking"),)))
+        self.assertEqual(runtime.finish(first.id, failure, now=2), "ACCEPTED")
+        for now in (2, 4, 5, 1000):
+            check = runtime.status(now=now)["checks"]["timing"]
+            self.assertEqual((check["verdict"], check["blocked"], check["refresh"]["reason"]),
+                             ("FAIL", True, "confirmed_violation"))
+            self.assertEqual(check["latest_report"]["assessment"]["effective_verdict"], "FAIL")
+            self.assertIsNone(runtime.claim(now=now))
+        self.assertEqual(ledger.audit()["calls"], 1)
+
+    def test_refresh_stays_bound_to_inputs_and_policy_and_optional_disable_is_free(self):
+        cfg, runtime, ledger, _, _ = self.expire_automatic_timing()
+        prior = runtime.status(now=4)["checks"]["timing"]
+        self.commit(cfg, "display-and-optional", value("display/label", "other"), policy("emi"))
+        expiry = runtime.status(now=5)["checks"]["timing"]
+        self.assertEqual(expiry["generation"], prior["generation"])
+        self.assertEqual(expiry["refresh"]["scope"], prior["refresh"]["scope"])
+        renewal = runtime.claim(now=5)
+        self.commit(cfg, "manual-through-user", policy("timing", "MANUAL"))
+        self.assertIn(renewal.id, runtime.status(now=6)["cancel_requested"])
+        self.assertIsNone(runtime.claim(now=6))
+        self.assertEqual(runtime.finish(renewal.id, self.observation(renewal, until=20), now=7),
+                         "STALE_POLICY")
+        self.commit(cfg, "auto-again", policy("timing", "AUTO"))
+        self.assertEqual(runtime.status(now=8)["checks"]["timing"]["refresh"]["reason"], "limit_reached")
+        self.assertIsNone(runtime.claim(now=8))
+        self.commit(cfg, "change-source", value("sequence", "C_then_A"), actor=AGENT)
+        fresh = runtime.claim(now=9)
+        self.assertNotEqual(json.loads(fresh.payload)["input_hash"], json.loads(renewal.payload)["input_hash"])
+        self.assertNotIn("refresh_of", json.loads(fresh.payload))
+        self.assertEqual(runtime.finish(fresh.id, self.observation(fresh, until=10), now=9), "ACCEPTED")
+        self.assertIsNone(runtime.claim(now=10))  # next input's own bounded backoff
+        self.assertIsNotNone(runtime.claim(now=11))
+        self.assertEqual(ledger.audit()["calls"], 4)
+        self.assertEqual(runtime.status(now=11)["checks"]["emi"]["runtime"], "NOT_SCHEDULED")
 
     def test_manual_expiration_retry_and_late_duplicate_do_not_override_new_result(self):
         cfg = self.configuration()
