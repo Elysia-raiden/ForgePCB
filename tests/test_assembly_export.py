@@ -41,6 +41,7 @@ def fragment(rows, *, bottom=False, circuit=None):
     return design, raw
 
 
+_MISSING_GROUND_COUNT = object()
 TIMER_REFS = ("U1", "J1", "R1", "R2", "C1", "C2", "C3", "C4")
 
 
@@ -191,7 +192,8 @@ class AssemblyExportTests(unittest.TestCase):
     def export(self, folder, rows, *, stale=False, swap=False, missing=False, bottom=False, replacement=None,
                timer_candidate=False, saved_changes=None, include_poses=True, preserve_output=False,
                saved_pose_changes=None, observed_poses=None, prior_export=False, same_xy=False,
-               reorder=False, cam_position_change=None, bottom_x=100):
+               reorder=False, cam_position_change=None, bottom_x=100, ground_count=1,
+               board_fields=None, board_encoding="utf-8", board_text=None):
         circuit = timer.design(timer.Spec(5, 1, [40, 30], 15))["parts"] if timer_candidate else None
         design, raw = fragment(rows, bottom=bottom, circuit=circuit)
         saved_changes = saved_changes or {}
@@ -282,11 +284,13 @@ class AssemblyExportTests(unittest.TestCase):
                                  "Device": "library:"+p["footprint"]["name"]},
                           pinInfoMap={k: dict(number=k, net=v) for k, v in p["pins"].items()})
             for p in parts})
-        evidence = dict(ok=True, value=dict(sch=native, pcb=native, groundFills=True, drc={
+        evidence = dict(ok=True, value=dict(sch=native, pcb=native, drc={
             "schematic": {"pass": True, "issues": []},
             "layout": {"pass": True, "issues": []},
             "ratlines": {"items": [], "hasMore": False, "total": 0},
         }))
+        if ground_count is not _MISSING_GROUND_COUNT:
+            evidence["value"]["groundFills"] = ground_count
         if include_poses:
             evidence["value"]["poses"] = observed_poses(poses) if observed_poses else poses
         evidence["forgepcb"] = nets.seal(evidence, export_fingerprint, "synthetic")
@@ -294,9 +298,10 @@ class AssemblyExportTests(unittest.TestCase):
             parts[0]["object_id"], parts[1]["object_id"] = parts[1]["object_id"], parts[0]["object_id"]
         if missing:
             del design["assembly"]
-        documents = {"design": design, "circuit": {"parts": {p["id"]: p for p in parts}},
-                     "board": dict(scope="timer_candidate", status="PASS", fingerprint=fingerprint),
-                     "nets": evidence}
+        documents = {"design": design, "circuit": {"parts": {p["id"]: p for p in parts}}, "nets": evidence}
+        board = dict(scope="timer_candidate", status="PASS", fingerprint=fingerprint) | (board_fields or {})
+        text = json.dumps(board)
+        (source/"board.json").write_bytes((board_text(text) if board_text else text).encode(board_encoding))
         for key, doc in documents.items():
             (source/(key+".json")).write_text(json.dumps(doc), encoding="utf-8")
         before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
@@ -319,7 +324,7 @@ class AssemblyExportTests(unittest.TestCase):
                   patch.object(fabrication.silk, "check", return_value=dict(violations=0, openings=0))):
                 try:
                     result = execute(Namespace(command="fabrication", source=source, out=out, node="", scripts=self.root))
-                except ValueError:
+                except (ValueError, FileExistsError):
                     if cam_position_change:
                         exporter.assert_called_once()
                     else:
@@ -534,6 +539,156 @@ class AssemblyExportTests(unittest.TestCase):
         self.assertEqual(set(p.name for p in (case/"out").iterdir()), set(fabrication.FILES.values()))
         self.assertNotEqual(project.digest(project.snapshot(case/"candidate"/"project")),
                             previous_report["fingerprint"])
+
+    def test_legacy_sealed_positive_ground_counts_allow_current_proven_saved_poses(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        for count in (1, 3):
+            case = self.root/f"positive-{count}"
+            with self.subTest(count=count):
+                out, report = self.export(case, rows, bottom=True, timer_candidate=True,
+                                          include_poses=False, ground_count=count)
+                raw = (case/"candidate"/"nets.json").read_bytes()
+                _, _, receipt = nets.decode(raw)
+                value = json.loads(raw)["value"]
+                self.assertEqual(receipt["fingerprint"], report["fingerprint"])
+                self.assertIs(type(value["groundFills"]), int)
+                self.assertEqual(value["groundFills"], count)
+                self.assertNotIn("poses", value)
+                self.assertNotIn("groundGeometry", value)
+                self.assertEqual(report["assembly_parts"], 8)
+                self.assertCountEqual(refs((out/"assembly-positions.tsv").read_bytes()), TIMER_REFS)
+
+    def test_legacy_sealed_invalid_ground_counts_block_before_cam_and_leave_no_outputs(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        baseline = self.root/"control"
+        _, report = self.export(baseline, rows, bottom=True, timer_candidate=True, include_poses=False)
+        control = json.loads((baseline/"candidate"/"nets.json").read_bytes())["value"]
+        del control["groundFills"]
+        cases = (("missing", _MISSING_GROUND_COUNT), ("null", None), ("zero", 0), ("negative", -1),
+                 ("true", True), ("false", False), ("integer-float", 1.0), ("fraction", 1.5),
+                 ("numeric-text", "1"), ("text", "fills"), ("empty-list", []), ("list", [1]),
+                 ("empty-object", {}), ("object", {"count": 1}))
+        for label, count in cases:
+            for preserve in (False, True):
+                case = self.root/f"{label}-{preserve}"
+                with self.subTest(count=label, preexisting=preserve):
+                    with self.assertRaisesRegex(ValueError, r"导出覆盖 UNKNOWN：value\.groundFills 必须是正整数"):
+                        self.export(case, rows, bottom=True, timer_candidate=True, include_poses=False,
+                                    ground_count=count, preserve_output=preserve)
+                    raw = (case/"candidate"/"nets.json").read_bytes()
+                    _, _, receipt = nets.decode(raw)  # The invalid value is in a valid original seal.
+                    self.assertEqual(receipt["fingerprint"], report["fingerprint"])
+                    self.assertEqual(project.digest(project.snapshot(case/"candidate"/"project")),
+                                     report["fingerprint"])
+                    value = json.loads(raw)["value"]
+                    actual = value.pop("groundFills", _MISSING_GROUND_COUNT)
+                    self.assertIs(type(actual), type(count))
+                    self.assertEqual(actual, count)
+                    self.assertEqual(value, control)
+                    out = case/"out"
+                    if preserve:
+                        self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, {"original.txt": b"keep"})
+                    else:
+                        self.assertFalse(out.exists())
+
+    def test_persisted_report_legacy_and_declared_claims_accept_with_or_without_poses(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        declared = dict(ground_fills=1, editor="synthetic", generated_ground_fills=7,
+                        native=dict(schematic=True, layout=True, zero_ratlines=True, status="PASS"),
+                        netlist=dict(parts=8, pins=23, unnamed=0, nets=6))
+        for modern in (False, True):
+            for kind, fields, encoding in (
+                ("legacy", {}, "utf-8"), ("generated-only", {"generated_ground_fills": 7}, "utf-8-sig"),
+                ("declared", declared, "utf-8-sig"),
+                ("partial", {"editor": "synthetic", "native": {"zero_ratlines": True},
+                             "netlist": {"parts": 8}}, "utf-8"),
+            ):
+                case = self.root/f"{modern}-{kind}"
+                with self.subTest(poses=modern, kind=kind):
+                    out, report = self.export(case, rows, bottom=True, timer_candidate=True, include_poses=modern,
+                                              board_fields=fields, board_encoding=encoding)
+                    self.assertEqual(report["assembly_parts"], 8)
+                    self.assertCountEqual(refs((out/"assembly-positions.tsv").read_bytes()), TIMER_REFS)
+                    board = (case/"candidate"/"board.json").read_bytes()
+                    self.assertEqual(board.startswith(b"\xef\xbb\xbf"), encoding == "utf-8-sig")
+                    self.assertEqual(json.loads(board), dict(scope="timer_candidate", status="PASS",
+                                                             fingerprint=report["fingerprint"]) | fields)
+                    export = json.loads((case/"candidate"/"nets.json").read_bytes())["value"]
+                    self.assertEqual("poses" in export, modern)
+                    self.assertEqual(export["groundFills"], 1)
+
+    def test_persisted_report_conflicts_never_reach_cam_with_same_valid_sealed_raw(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        invalid = [("count-"+str(i), {"ground_fills": v}, "ground_fills 必须是正整数")
+                   for i, v in enumerate((True, False, 1.0, 1.5, 0, -1, None, "1", [], [1], {}, {"count": 1}))]
+        invalid += [
+            ("wrong-count", {"ground_fills": 7, "generated_ground_fills": 7}, "计数不一致"),
+            ("wrong-editor", {"editor": "another-editor"}, "editor 与同版"),
+            ("null-editor", {"editor": None}, "editor 与同版"),
+            ("null-native", {"native": None}, "native 需要 DRC/飞线报告对象"),
+            ("non-object-native", {"native": []}, "native 需要 DRC/飞线报告对象"),
+            ("drc-schematic", {"native": {"schematic": False}}, r"native\.schematic"),
+            ("drc-layout", {"native": {"layout": False}}, r"native\.layout"),
+            ("ratlines", {"native": {"zero_ratlines": False}}, r"native\.zero_ratlines"),
+            ("native-status", {"native": {"status": "FAIL"}}, r"native\.status"),
+            ("typed-drc", {"native": {"layout": 1}}, r"native\.layout"),
+            ("null-netlist", {"netlist": None}, "netlist 需要 双网表统计报告对象"),
+            ("list-netlist", {"netlist": []}, "netlist 需要 双网表统计报告对象"),
+            ("wrong-parts", {"netlist": {"parts": 7}}, r"netlist\.parts"),
+            ("float-parts", {"netlist": {"parts": 8.0}}, r"netlist\.parts"),
+            ("wrong-pins", {"netlist": {"pins": 24}}, r"netlist\.pins"),
+            ("bool-unnamed", {"netlist": {"unnamed": False}}, r"netlist\.unnamed"),
+            ("wrong-nets", {"netlist": {"nets": 5}}, r"netlist\.nets"),
+        ]
+        for modern in (False, True):
+            control = self.root/f"control-{modern}"
+            self.export(control, rows, bottom=True, timer_candidate=True, include_poses=modern)
+            original = (control/"candidate"/"nets.json").read_bytes()
+            for label, fields, error in invalid:
+                case = self.root/f"{modern}-{label}"
+                with self.subTest(poses=modern, label=label), self.assertRaisesRegex(ValueError, error):
+                    self.export(case, rows, bottom=True, timer_candidate=True, include_poses=modern,
+                                board_fields=fields, preserve_output=modern)
+                self.assertEqual((case/"candidate"/"nets.json").read_bytes(), original)
+                out = case/"out"
+                if modern:
+                    self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, {"original.txt": b"keep"})
+                else:
+                    self.assertFalse(out.exists())
+
+    def test_report_duplicate_keys_reject_before_cam_including_with_bom(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        patterns = (
+            ("count", {"ground_fills": 1}, lambda s: '{"ground_fills":7,'+s[1:], "ground_fills"),
+            ("native", {"native": {"layout": True}},
+             lambda s: s.replace('"layout": true', '"layout":false,"layout":true'), "layout"),
+            ("netlist", {"netlist": {"parts": 8}},
+             lambda s: s.replace('"parts": 8', '"parts":9,"parts":8'), "parts"),
+        )
+        for label, fields, alter, key in patterns:
+            case = self.root/label
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, f"board.json.*JSON 键重复：{key}"):
+                self.export(case, rows, bottom=True, timer_candidate=True, board_fields=fields,
+                            board_encoding="utf-8-sig", board_text=alter)
+            raw = (case/"candidate"/"board.json").read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual(raw.count(f'"{key}"'.encode()), 2)
+            self.assertFalse((case/"out").exists())
+
+    def test_generation_count_cannot_substitute_for_missing_reopened_count(self):
+        rows = [(ref, "FIT", "machine") for ref in TIMER_REFS]
+        case = self.root/"missing-reopened"
+        with self.assertRaisesRegex(ValueError, r"value\.groundFills"):
+            self.export(case, rows, bottom=True, timer_candidate=True, include_poses=False,
+                        ground_count=_MISSING_GROUND_COUNT, board_fields={"generated_ground_fills": 7})
+        self.assertFalse((case/"out").exists())
+
+    def test_valid_persisted_report_does_not_overwrite_occupied_output_or_run_cam(self):
+        case = self.root/"prior-output"
+        with self.assertRaises(FileExistsError):
+            self.export(case, MIXED, bottom=True, preserve_output=True,
+                        board_fields={"ground_fills": 1, "editor": "synthetic", "native": {"status": "PASS"}})
+        self.assertEqual({p.name:p.read_bytes() for p in (case/"out").iterdir()}, {"original.txt": b"keep"})
 
     def test_missing_declaration_or_wrong_native_identity_or_version_block_before_export(self):
         for kwargs in (dict(stale=True), dict(swap=True), dict(missing=True)):
