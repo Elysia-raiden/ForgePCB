@@ -10,7 +10,10 @@ client 是票据来源，不是版本。不要用待验数据给自己签发来�
 
 限单 PCB、扁平页、每个具名网一个稳定 WIRE，按显式 Unique ID 对齐，脚来自
 PCB PAD_NET 并逐脚比对独立预期清单；并非独立重建原理图电气连接。
-不解释库文档、协同编辑和多板。几何仅单矩形板框、铜层与装配姿态；其余图元保留并阻断。
+默认 StaticJLC 不解释库文档、协同编辑和多板。显式 CompositeJLC（路径入口
+composite=True）另支持单 PCB 与内嵌 DEVICE 的窄只读几何；DEVICE 只保留有据
+META，不解析其引用或将库数据补作板上事实。逻辑及原来的单文档行为不变。
+几何仅单矩形板框、铜层与装配姿态；其余图元保留并阻断。
 逻辑入口：向 StaticJLC 提供原始独立清单 Artifact（read_paths 用
 pin_inventory_path），并在 Binding.pin_inventory_sha256 提供事先可信的摘要。
 JSON 根字段为 format="forgepcb-jlc-pin-inventory-v1"、project_id、revision、
@@ -28,6 +31,7 @@ v2 可选 schematic_wire_generations 则为同页同键重建的 WIRE 提供独�
 层厚：https://prodocs.lceda.cn/en/format/primitives/pcb/layer_phys/
 画布：https://prodocs.lceda.cn/cn/format/primitives/pcb/canvas/
 原理图画布：https://prodocs.lceda.cn/en/format/primitives/sch_page/canvas/
+DEVICE 元数据：https://prodocs.lceda.cn/en/format/primitives/device/meta/
 """
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -49,6 +53,12 @@ _PROFILE = Profile("JLCEDA Pro", "4.1.128", "R05b-read-02", (
     Capability("read", LOGICAL, "SCH_PAGE/ATTR/WIRE + PCB/NET/PAD_NET + trusted pin inventory"),
     Capability("read", GEOMETRY, "PCB/LAYER/LAYER_PHYS/POLY/COMPONENT; rectangle"),
 ))
+_COMPOSITE_PROFILE = Profile(_PROFILE.tool, _PROFILE.tool_version, "R05b-JLC-COMPOSITE", (
+    Capability("read", GEOMETRY, "single PCB with scoped embedded DEVICE/META; rectangle"),
+))
+_DEVICE_META_FIELDS = {"title", "source", "tags", "images", "attributes"}
+_DEVICE_ATTRIBUTES = {"Symbol", "Footprint", "Name", "Value", "Manufacturer",
+                      "Manufacturer Part", "Description"}
 _KINDS = {
     "PCB": {"CANVAS", "LAYER", "LAYER_PHYS", "POLY", "COMPONENT", "ATTR", "NET", "PAD_NET", "META"},
     "SCH_PAGE": {"CANVAS", "COMPONENT", "ATTR", "WIRE", "META"},
@@ -138,14 +148,58 @@ class _Evidence:
         self.opaque.append(Opaque(s.native_id, s.kind, s.locator, reason))
 
 
-def _records(file, evidence, *, read_pad_nets):
+def _unsupported(evidence, kind, locator, uid, reason):
+    evidence.gap(reason, locator, uid)
+    evidence.opaque.append(Opaque(uid, kind, locator, reason))
+
+
+def _device_row(row, versions, evidence):
+    src, body = row.source, row.body
+    # 只认可官方文档的单例 META 和显式列出的字符串属性。
+    if (src.kind != "META" or src.native_id != "META"
+            or (body is not None and not _plain_device_meta(body))):
+        _unsupported(evidence, "DEVICE/" + src.kind, src.locator,
+                     src.native_id, "unsupported_device_record")
+        return
+    versions[src.ticket, src.client].append(row)
+
+
+def _retain_device(versions, evidence):
+    # 只在本库文档内结算。历史与墓碑仍可按原行打开，不进入 PCB 生效记录表。
+    latest = max(versions)
+    for version, rows in sorted(versions.items()):
+        for row in rows:
+            src = row.source
+            if len(rows) != 1:
+                _unsupported(evidence, "DEVICE/META", src.locator, src.native_id,
+                             "conflicting_device_ticket")
+                continue
+            reason = ("device_metadata_tombstone" if row.body is None else
+                      "opaque_device_metadata" if version == latest else "historical_device_metadata")
+            evidence.opaque.append(Opaque(src.native_id, "DEVICE/META", src.locator,
+                                          reason, ("device-library",)))
+
+
+def _plain_device_meta(body):
+    attrs = body.get("attributes")
+    return (body.keys() <= _DEVICE_META_FIELDS and type(attrs) is dict
+            and attrs.keys() <= _DEVICE_ATTRIBUTES and all(type(v) is str for v in attrs.values())
+            and all(type(body[field]) is str for field in ("title", "source") if field in body)
+            and all(type(body[field]) is list and all(type(v) is str for v in body[field])
+                    for field in ("tags", "images") if field in body))
+
+
+def _records(file, evidence, *, read_pad_nets, composite=False):
     """同一 DOCHEAD 身份内，所有种类、墓碑共用键。先查所有等票冲突再取最新。"""
     try:
         text = file.text().replace("\r\n", "\n").replace("\r", "\n")
     except ValueError as error:
         evidence.gap("invalid_encoding", f"{file.location}:byte:{getattr(error, 'start', 0)}")
         return None
-    doc = client = None
+    doc = client = primary_where = None
+    section = None
+    headers = {}
+    devices = {}
     versions = defaultdict(dict)
     conflicts = set()
     lines = text.split("\n")
@@ -153,6 +207,7 @@ def _records(file, evidence, *, read_pad_nets):
         if not raw.strip():
             continue
         where = f"{file.location}:{line}"
+        kind, uid = "RAW", "unparsed"
         try:
             head, sep, value = raw.partition("||")
             if not sep or (not value.endswith("|") and (line != len(lines) or not value.endswith("}"))):
@@ -162,25 +217,68 @@ def _records(file, evidence, *, read_pad_nets):
             payload = value.removesuffix("|")
             data = _object(payload) if payload else None
             if "pend" in head or "revoke" in head or kind == "DELETE_DOC":
-                evidence.gap("unsupported_edit_state", where)
+                if composite:
+                    _unsupported(evidence, kind, where, head.get("id") if type(head.get("id")) is str
+                                 and head["id"].strip() else "unparsed", "unsupported_edit_state")
+                else:
+                    evidence.gap("unsupported_edit_state", where)
                 return None
             if kind == "DOCHEAD":
                 key = required(data, "docType"), required(data, "uuid")
+                if composite:
+                    # 严格复合必须有唯一主文档；每个 DOCHEAD 都启动新作用域。
+                    domain, ident = key
+                    uid = ident
+                    client = required(data, "client")
+                    section = key
+                    if ident in headers:
+                        first_kind, first_location = headers[ident]
+                        for kind, location in ((first_kind, first_location), (domain, where)):
+                            _unsupported(evidence, kind + "/DOCHEAD", location, ident,
+                                         "duplicate_document_uuid")
+                        section = domain, None
+                    else:
+                        headers[ident] = domain, where
+                        if domain == "DEVICE":
+                            devices[ident] = defaultdict(list)
+                        elif domain not in _KINDS or doc is not None:
+                            reason = "multiple_primary_documents" if domain in _KINDS else "unsupported_document"
+                            if reason == "multiple_primary_documents":
+                                _unsupported(evidence, doc[0] + "/DOCHEAD", primary_where, doc[1], reason)
+                            _unsupported(evidence, domain + "/DOCHEAD", where, ident, reason)
+                            section = domain, None
+                        else:
+                            doc, primary_where = key, where
+                    continue
                 if key[0] not in _KINDS or (doc is not None and key != doc):
                     evidence.gap("unsupported_document", where, key[1])
                     return None
                 doc, client = key, required(data, "client")
                 continue
-            if doc is None:
+            if composite and section is None:
+                uid = required(head, "id")
+                _unsupported(evidence, kind, where, uid, "unscoped_native_record")
+                continue
+            if not composite and doc is None:
                 raise ValueError
             uid = board.normalized(required(head, "id"))
             ticket = head["ticket"]
             if type(ticket) is not int or ticket < 0:
                 raise ValueError
         except _INVALID:
-            evidence.gap("invalid_record", where)
+            if composite:
+                _unsupported(evidence, kind, where, uid, "invalid_record")
+            else:
+                evidence.gap("invalid_record", where)
             return None
         row = _Row(RecordSource(kind, uid, where, ticket, client), data, value)
+        if composite and section[1] is None:
+            _unsupported(evidence, section[0] + "/" + kind, where, uid,
+                         "unscoped_native_record")
+            continue
+        if composite and section[0] == "DEVICE":
+            _device_row(row, devices[section[1]], evidence)
+            continue
         version = ticket, client
         old = versions[uid].get(version)
         identity_scope = doc[0] == "PCB" or read_pad_nets
@@ -193,6 +291,13 @@ def _records(file, evidence, *, read_pad_nets):
             conflicts.add(uid)
         else:
             versions[uid][version] = row
+    for ident, history in devices.items():
+        if not history or doc is None or doc[0] != "PCB":
+            _, where = headers[ident]
+            reason = "missing_device_metadata" if not history else "unsupported_device_container"
+            _unsupported(evidence, "DEVICE/DOCHEAD", where, ident, reason)
+        if history:
+            _retain_device(history, evidence)
     if doc is None:
         evidence.gap("missing_dochead", file.location)
         return None
@@ -237,7 +342,7 @@ def _records(file, evidence, *, read_pad_nets):
                 evidence.block(row, "unproven_component_generation")
             else:
                 selected[row.source.kind].append(row)
-    return doc, selected, deletions
+    return doc, selected, deletions, headers
 
 
 def _belongs_to_deleted_identity(row, deletions, read_pad_nets):
@@ -309,7 +414,7 @@ def _canvas(doc, rows, evidence):
             evidence.block(row, "invalid_or_unsupported_canvas")
 
 
-def _index(entry, documents, evidence, *, read_pad_nets):
+def _index(entry, documents, evidence, *, read_pad_nets, composite=False):
     try:
         root = _object(entry.text())
         profile = root["profile"]
@@ -323,12 +428,19 @@ def _index(entry, documents, evidence, *, read_pad_nets):
         evidence.gap("invalid_folder_profile", entry.location)
         return None
     expected = {("PCB", next(iter(boards))), *(("SCH_PAGE", uid) for uid in sheets)}
-    found = {}
+    found, all_headers = {}, {}
     for file in documents:
-        result = _records(file, evidence, read_pad_nets=read_pad_nets)
+        result = _records(file, evidence, read_pad_nets=read_pad_nets, composite=composite)
         if result is None:
             continue
-        key, rows, deletions = result
+        key, rows, deletions, headers = result
+        for ident, (domain, location) in headers.items():
+            if ident in all_headers:
+                first_domain, first_location = all_headers[ident]
+                for kind, where in ((first_domain, first_location), (domain, location)):
+                    _unsupported(evidence, kind + "/DOCHEAD", where, ident, "duplicate_document_uuid")
+            else:
+                all_headers[ident] = domain, location
         _canvas(key, rows["CANVAS"], evidence)
         if key not in expected or key in found:
             evidence.gap("unexpected_or_duplicate_document", file.location, key[1])
@@ -794,6 +906,7 @@ class StaticJLC:
     # 独立 JSON；其可信摘要只来自 Binding。绝不可从待验 PAD_NET 建立。
     pin_inventory: Artifact | None = None
     profile = _PROFILE
+    _composite = False
 
     def __post_init__(self):
         if (type(self.binding) is not Binding or type(self.documents) is not tuple
@@ -826,7 +939,8 @@ class StaticJLC:
                 inventory = _pin_inventory(self.pin_inventory, (artifact, *self.documents),
                                            source, evidence, artifact.location)
         if not stale:
-            index = _index(artifact, self.documents, evidence, read_pad_nets=scope == LOGICAL)
+            index = _index(artifact, self.documents, evidence, read_pad_nets=scope == LOGICAL,
+                           composite=self._composite)
             if index:
                 board_id, pcb, pages = index
                 if scope == LOGICAL:
@@ -840,16 +954,28 @@ class StaticJLC:
                           records=tuple(evidence.records), canvases=tuple(evidence.canvases), stale=stale, **data)
 
 
+@dataclass(frozen=True)
+class CompositeJLC(StaticJLC):
+    """显式选择窄复合几何入口；不承诺复合逻辑、写入或客户端读回。"""
+
+    profile = _COMPOSITE_PROFILE
+    _composite = True
+
+
 def read_paths(entry: Path, documents: tuple[Path, ...], scope: Scope, *, binding: Binding,
                project_id: str, revision: str, action: str = "read",
-               pin_inventory_path: Path | None = None) -> adapters.Observation:
+               pin_inventory_path: Path | None = None, composite: bool = False) -> adapters.Observation:
     """只读调用方显式枚举的文件。缺页交清单定位，不扫描目录。
 
     独立脚清单只用于 LOGICAL，未知作用域和读回不打开相关文件。
     """
+    if type(composite) is not bool:
+        raise ValueError("复合静态读取须显式选择")
+    adapter = CompositeJLC if composite else StaticJLC
     primary = artifact(entry)
     related = []
-    if action == "read" and _PROFILE.evidence_for(action, scope):
+    supported = action == "read" and adapter.profile.evidence_for(action, scope)
+    if supported:
         for path in documents:
             try:
                 related.append(artifact(path))
@@ -858,13 +984,13 @@ def read_paths(entry: Path, documents: tuple[Path, ...], scope: Scope, *, bindin
                     raise
                 # 已绑定但找不到的原件由 extract 输出 missing_artifact 和位置。
     inventory = None
-    if pin_inventory_path is not None and action == "read" and scope == LOGICAL:
+    if pin_inventory_path is not None and supported and scope == LOGICAL:
         try:
             inventory = artifact(pin_inventory_path)
         except FileNotFoundError:
-            result = adapters.read(StaticJLC(binding, tuple(related)), primary, scope,
+            result = adapters.read(adapter(binding, tuple(related)), primary, scope,
                                    project_id=project_id, revision=revision, action=action)
             return replace(result, gaps=tuple(sorted((*result.gaps,
                                   Gap("missing_pin_inventory_artifact", str(pin_inventory_path))))))
-    return adapters.read(StaticJLC(binding, tuple(related), inventory), primary, scope,
+    return adapters.read(adapter(binding, tuple(related), inventory), primary, scope,
                          project_id=project_id, revision=revision, action=action)
