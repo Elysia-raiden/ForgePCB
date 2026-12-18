@@ -920,7 +920,8 @@ class BuildJoinTests(unittest.TestCase):
             self.assertNotEqual(current, old)
             previous["forgepcb"] = nets.seal(previous, current, "synthetic")
             args.out.write_bytes(emit.encode(previous).encode())
-            return dict(previous["forgepcb"], status="PASS", native={}, ground_fills=1)
+            return dict(previous["forgepcb"], status="PASS",
+                        native=nets.review(previous["value"]["drc"]), ground_fills=1)
 
         with self.assertRaisesRegex(ValueError, "位姿"):
             self.run_join(export=reseal)

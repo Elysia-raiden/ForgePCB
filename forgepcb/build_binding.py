@@ -219,15 +219,30 @@ def verify_delivery(root, indexed, footprint_plan):
         raise ValueError("两侧交付原生封装证据不齐套")
 
 
-def verify_export(value, evidence, native, indexed, sides, source, parts, footprint_plan, *, two_sided_smd=False):
-    """不能仅凭调用方的 PASS 就把旧网表或无版本网表绑定到新副本。"""
-    check = nets.check(*sides)
-    if (not evidence or evidence["fingerprint"] != source
+def verify_receipt(value, evidence, native, sides, source):
+    """普通及装配构建共同核验本次实际工程和原始重开证据。"""
+    if (not evidence or type(evidence["schema"]) is not int or evidence["schema"] != 1
+            or type(native) is not dict or evidence["fingerprint"] != source
             or any(native.get(k) != evidence[k] for k in ("fingerprint", "editor", "sha256"))
-            or nets.review(value["drc"])["status"] != "PASS"
-            or check["connectivity"] != "PASS"):
+            or ("schema" in native and (type(native["schema"]) is not int or native["schema"] != 1))):
         raise ValueError("原生网表版本或验收证据不符")
-    # 不能由发布端的 PASS 代替此处核对；封存摘要只绑定原始值，并不证明类型或覆盖。
+    try:
+        review = nets.review(value["drc"])
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("构建证据 UNKNOWN：缺少原始 DRC、飞线证据") from exc
+    if review["status"] != "PASS":
+        raise ValueError("原始 DRC 或飞线核验未通过，请查阅 nets.json")
+    check = nets.check(*sides)
+    if check["connectivity"] != "PASS":
+        raise ValueError("原始双网表连接不符，请查阅 nets.json")
+    reported_review = native.get("native")
+    if (native.get("status") != "PASS" or type(reported_review) is not dict
+            or set(reported_review) != set(review)
+            or any(type(reported_review[k]) is not type(v) or reported_review[k] != v for k, v in review.items())
+            or any(k in native and native[k] != check[k] for k in ("connectivity", "properties"))):
+        raise ValueError("构建报告与原始 DRC、飞线或双网表验收证据不符")
+
+    # 摘要绑定原始值，并不证明类型或覆盖；报告也须有自己的严格正整数。
     raw_count = export_coverage.ground_count(value)
     try:
         reported_count = export_coverage.ground_count({"groundFills": native.get("ground_fills")})
@@ -235,6 +250,11 @@ def verify_export(value, evidence, native, indexed, sides, source, parts, footpr
         raise ValueError("构建证据 UNKNOWN：报告 ground_fills 必须是正整数") from None
     if raw_count != reported_count:
         raise ValueError("原始 groundFills 与报告 ground_fills 计数不一致")
+    return check, review, raw_count
+
+
+def verify_export(value, evidence, indexed, sides, parts, footprint_plan, *, check, two_sided_smd=False):
+    """显式装配额外核验封装、属性和原生位姿，共同回执已由调用方验证。"""
     if footprint_plan.editor is not None and footprint_plan.editor != evidence["editor"]:
         raise ValueError("封装映射不适用于当前客户端版本")
     for name, side in zip(("sch", "pcb"), sides, strict=True):

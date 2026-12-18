@@ -63,11 +63,14 @@ class BuildBindingTests(unittest.TestCase):
         self.export_names = {}
         self.mapping = self.review = None
         self.editor = "synthetic"
+        self.generation_reply = dict(ok=True, value=dict(fills=1))
         self.out = self.root/str(len(list(self.root.iterdir())))
         self.out.mkdir()
         self.final = self.out/"design.json"
 
     def generator(self, cmd):
+        if "--file" in cmd and Path(cmd[cmd.index("--file")+1]).name == "ground-pour.js":
+            return emit.encode(self.generation_reply)
         if "--design" in cmd:
             path = Path(cmd[cmd.index("--design")+1])
             self.assertNotEqual(path, self.final)
@@ -491,52 +494,157 @@ class BuildBindingTests(unittest.TestCase):
             return report
         return export
 
-    def test_bound_build_rejects_invalid_independently_sealed_count_sources(self):
-        for sent, reported, reason in (
-                (True, 1, r"value\.groundFills"), (1, True, "报告 ground_fills"),
-                (1.0, 1, r"value\.groundFills"), (1, 1.0, "报告 ground_fills"),
-                (-1, -1, r"value\.groundFills"), (1, -1, "报告 ground_fills"),
-                ("nonempty", "nonempty", r"value\.groundFills"), (1, "1", "报告 ground_fills"),
-                (0, 0, r"value\.groundFills"), (1, 0, "报告 ground_fills"),
-                (2, 1, "计数不一致"), (_MISSING, 1, r"value\.groundFills")):
-            with self.subTest(sent=sent, reported=reported):
-                self.inputs(MIXED)
-                with self.assertRaisesRegex(ValueError, reason):
-                    self.build(self.old_count_export(sent, reported))
-                self.assertFalse(self.final.exists())
-                self.assertFalse((self.out/"project").exists())
-                self.assertFalse(list(self.out.rglob("delivery.json")))
-                diagnostic = (self.out/"nets.json").read_bytes()
-                _, _, evidence = nets.decode(diagnostic)
-                self.assertEqual(evidence["editor"], self.editor)
-                value = json.loads(diagnostic)["value"]
-                if sent is _MISSING:
-                    self.assertNotIn("groundFills", value)
-                else:
-                    self.assertIs(type(value["groundFills"]), type(sent))
-                    self.assertEqual(value["groundFills"], sent)
-
+    def legacy_case(self, legacy):
         self.inputs(MIXED)
-        # 构建器既有报告读取先于绑定门禁：缺键时同样不出交付，不更动入口协议。
-        with self.assertRaisesRegex(KeyError, "ground_fills"):
-            self.build(self.old_count_export(1, _MISSING))
-        self.assertTrue((self.out/"nets.json").is_file())
+        if legacy:
+            for part in self.parts:
+                del part["object_id"]
+
+    def assert_unpublished(self, *, diagnostic):
         self.assertFalse(self.final.exists())
         self.assertFalse((self.out/"project").exists())
+        self.assertFalse(list(self.out.rglob("delivery.json")))
+        self.assertEqual((self.out/"nets.json").is_file(), diagnostic)
+
+    def test_both_builds_reject_invalid_independently_sealed_count_sources(self):
+        cases = (
+            (True, 1, r"value\.groundFills"), (1, True, "报告 ground_fills"),
+            (1.0, 1, r"value\.groundFills"), (1, 1.0, "报告 ground_fills"),
+            (-1, -1, r"value\.groundFills"), (1, -1, "报告 ground_fills"),
+            ("nonempty", "nonempty", r"value\.groundFills"), (1, "1", "报告 ground_fills"),
+            (0, 0, r"value\.groundFills"), (1, 0, "报告 ground_fills"),
+            (2, 1, "计数不一致"), (_MISSING, 1, r"value\.groundFills"),
+            (1, _MISSING, "报告 ground_fills"),
+        )
+        for legacy in (True, False):
+            for sent, reported, reason in cases:
+                with self.subTest(legacy=legacy, sent=sent, reported=reported):
+                    self.legacy_case(legacy)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.build(self.old_count_export(sent, reported), legacy=legacy)
+                    self.assert_unpublished(diagnostic=True)
+                    diagnostic = (self.out/"nets.json").read_bytes()
+                    _, _, evidence = nets.decode(diagnostic)
+                    self.assertEqual(evidence["editor"], self.editor)
+                    value = json.loads(diagnostic)["value"]
+                    if sent is _MISSING:
+                        self.assertNotIn("groundFills", value)
+                    else:
+                        self.assertIs(type(value["groundFills"]), type(sent))
+                        self.assertEqual(value["groundFills"], sent)
+
+    def test_both_builds_verify_original_receipt_not_pass_or_shared_count(self):
+        faults = {
+            "raw-drc": "原始 DRC 或飞线",
+            "missing-drc": "缺少原始 DRC、飞线证据",
+            "raw-ratline": "原始 DRC 或飞线",
+            "raw-netlist": "原始双网表连接",
+            "foreign-raw-seal": "原生网表版本",
+            "foreign-shared-seal": "原生网表版本",
+            "unsealed": "原生网表版本",
+            "wrong-report-checksum": "原生网表版本",
+            "wrong-report-editor": "原生网表版本",
+            "wrong-report-drc": "构建报告与原始 DRC",
+        }
+        for legacy in (True, False):
+            for fault, reason in faults.items():
+                with self.subTest(legacy=legacy, fault=fault):
+                    self.legacy_case(legacy)
+                    record = {}
+
+                    def export(args):
+                        saved = project.snapshot(args.project)
+                        report = self.old_count_export(2, 2)(args)
+                        raw = json.loads(args.out.read_bytes())
+                        value = raw["value"]
+                        if fault == "raw-drc":
+                            value["drc"]["layout"] = {"pass": False, "issues": [{"rule": "synthetic"}]}
+                        elif fault == "missing-drc":
+                            del value["drc"]
+                        elif fault == "raw-ratline":
+                            value["drc"]["ratlines"].update(items=[{"net": "a"}], total=1)
+                        elif fault == "raw-netlist":
+                            part = next(iter(value["pcb"]["components"].values()))
+                            part["pinInfoMap"]["1"]["net"] = "other-net"
+
+                        if fault == "unsealed":
+                            del raw["forgepcb"]
+                        elif fault in ("raw-drc", "missing-drc", "raw-ratline", "raw-netlist",
+                                       "foreign-raw-seal", "foreign-shared-seal"):
+                            revision = "a"*64 if fault.startswith("foreign-") else report["fingerprint"]
+                            raw["forgepcb"] = nets.seal(raw, revision, self.editor)
+                            if fault != "foreign-raw-seal":
+                                report.update(raw["forgepcb"])
+                        elif fault == "wrong-report-checksum":
+                            report.update(sha256="a"*64)
+                        elif fault == "wrong-report-editor":
+                            report.update(editor="other")
+                        elif fault == "wrong-report-drc":
+                            report["native"]["layout"] = False
+                        diagnostic = project.canonical(raw).encode("utf-8")
+                        args.out.write_bytes(diagnostic)
+                        self.assertEqual(project.snapshot(args.project), saved)
+                        self.assertEqual(report["status"], "PASS")
+                        self.assertEqual((value["groundFills"], report["ground_fills"]), (2, 2))
+                        record.update(diagnostic=diagnostic, source=project.digest(saved))
+                        return report
+
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.build(export, legacy=legacy)
+                    self.assert_unpublished(diagnostic=True)
+                    self.assertEqual((self.out/"nets.json").read_bytes(), record["diagnostic"])
+                    _, _, evidence = nets.decode(record["diagnostic"])
+                    if fault.startswith("foreign-"):
+                        self.assertNotEqual(evidence["fingerprint"], record["source"])
+
+    def test_generation_fills_reject_before_reopen_in_both_consumers(self):
+        cases = (_MISSING, None, 0, -1, True, False, 1.0, 1.5, "2", [1], {"count": 1})
+        for legacy in (True, False):
+            for count in cases:
+                with self.subTest(legacy=legacy, count=count):
+                    self.legacy_case(legacy)
+                    if count is _MISSING:
+                        self.generation_reply["value"].pop("fills")
+                    else:
+                        self.generation_reply["value"]["fills"] = count
+                    with patch.object(self, "client", wraps=self.client) as reopen:
+                        with self.assertRaisesRegex(ValueError, r"底面覆铜生成 UNKNOWN：value\.fills"):
+                            self.build(legacy=legacy)
+                        reopen.assert_not_called()
+                    self.assert_unpublished(diagnostic=False)
+
+    def test_source_drift_after_reopen_cannot_publish_in_either_consumer(self):
+        for legacy in (True, False):
+            self.legacy_case(legacy)
+            record = {}
+
+            def export(args):
+                report = cli.export(args)
+                # The seal still applies to the real original before a later save.
+                (args.project/"after-reopen.ecfg").write_bytes(b"new native save")
+                record["receipt"] = args.out.read_bytes()
+                return report
+
+            with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, "原工程版本发生变化"):
+                self.build(export, legacy=legacy)
+            self.assert_unpublished(diagnostic=True)
+            self.assertEqual((self.out/"nets.json").read_bytes(), record["receipt"])
 
     def test_matching_positive_counts_preserve_bound_top_and_legacy_delivery(self):
         for legacy, count in ((False, 2), (True, 1)):
             with self.subTest(legacy=legacy):
-                self.inputs(MIXED)
-                if legacy:
-                    for part in self.parts:
-                        del part["object_id"]
+                self.legacy_case(legacy)
+                self.generation_reply["value"]["fills"] = 3
                 report = self.build(self.old_count_export(count, count), legacy=legacy)
+                self.assertEqual(report["generated_ground_fills"], 3)
                 payload = json.loads((self.out/"nets.json").read_bytes())["value"]
                 self.assertEqual((report["ground_fills"], payload["groundFills"]), (count, count))
                 self.assertEqual(report.get("ground_geometry", {"status": "UNKNOWN"})["status"], "UNKNOWN")
                 design = json.loads(self.final.read_bytes())
                 self.assertEqual("assembly" in design, not legacy)
+                if legacy:
+                    self.assertFalse(any("object_id" in p for p in design["parts"]))
+                self.assertTrue(all("object_id" not in row for row in payload["poses"]))
 
     def test_export_without_requested_ground_does_not_require_a_count(self):
         def export(args):
@@ -576,13 +684,19 @@ class BuildBindingTests(unittest.TestCase):
             self.assertFalse(list(self.out.rglob("delivery.json")))
 
     def test_never_replace_original_even_when_created_during_build(self):
-        def export(args):
-            result = cli.export(args)
-            self.final.write_bytes(b"original")
-            return result
+        for legacy in (True, False):
+            self.legacy_case(legacy)
 
-        with self.assertRaises(FileExistsError):
-            self.build(export)
-        with self.assertRaises(FileExistsError):
-            self.build()
-        self.assertEqual(self.final.read_bytes(), b"original")
+            def export(args):
+                result = cli.export(args)
+                self.final.write_bytes(b"original")
+                return result
+
+            with self.subTest(legacy=legacy):
+                with self.assertRaises(FileExistsError):
+                    self.build(export, legacy=legacy)
+                receipt = (self.out/"nets.json").read_bytes()
+                with self.assertRaises(FileExistsError):
+                    self.build(legacy=legacy)
+                self.assertEqual(self.final.read_bytes(), b"original")
+                self.assertEqual((self.out/"nets.json").read_bytes(), receipt)

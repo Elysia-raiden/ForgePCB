@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from forgepcb import builder, control, emit, grid, project, timer_board
+from forgepcb import builder, control, emit, grid, nets, project, timer_board
 from forgepcb.emit import Binding, Page, Plan
 
 
@@ -195,7 +195,10 @@ class EmitTests(unittest.TestCase):
                 clean = dict(errors=0, findings=[], warnings=[])
                 builder.save(path, dict(audit=dict(ok=True), netcheck=dict(match=True),
                                         validate=clean, drc=clean, lint=clean, erc=clean, pcb=dict(rats=0)))
-                project.snapshot(self.stage, path.parent/"raw")
+                raw = path.parent/"raw"
+                project.snapshot(self.stage, raw)
+                builder.save(raw/"synthetic.eprj3", dict(name="synthetic", format="folder",
+                                                       profile=dict(pcbs=["b"], sheets=["base","io","sense"])))
             return emit.encode(dict(ok=True, value=dict(fills=1), summary=dict(error=0, warning=0)))
 
         def export(args):
@@ -205,9 +208,12 @@ class EmitTests(unittest.TestCase):
             side = dict(projectId="demo", version="2.0.0", components={
                 r: dict(props={"Designator": r, "Unique ID": f[0]},
                         pinInfoMap={"1": dict(number="1", net="N")}) for r, f in facts.items()})
-            builder.save(args.out, dict(ok=True, value=dict(sch=side, pcb=side, poses=poses)))
-            return dict(status="PASS", native={}, ground_fills=1, editor="synthetic",
-                        fingerprint=project.digest(project.snapshot(args.project)))
+            clean = {"pass": True, "issues": []}
+            drc = dict(schematic=clean, layout=clean, ratlines=dict(items=[], hasMore=False, total=0))
+            raw = dict(ok=True, value=dict(sch=side, pcb=side, poses=poses, groundFills=1, drc=drc))
+            raw["forgepcb"] = nets.seal(raw, project.digest(project.snapshot(args.project)), "synthetic")
+            builder.save(args.out, raw)
+            return dict(status="PASS", native=nets.review(drc), ground_fills=1) | raw["forgepcb"]
 
         args = Namespace(out=self.root, node="unused", scripts=self.root, format_dir=self.root)
         design = dict(board={}, pcb=dict(place={r: [100, 200, 0] for r in self.circuit["parts"]}))
