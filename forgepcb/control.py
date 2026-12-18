@@ -206,7 +206,8 @@ def build(args, export):
     rules = grid.Rules(step=5, clearance=6, diameter=24, drill=12, tight_bounds=True)
     spec["pcb"]["rules"] = dict(minTrack=8,edge=rules.edge,clearance=rules.clearance)
     report = builder.build(args,export,circuit,spec,widths,rules,wire,verify_parts,
-                           validate_files,emit_plan=emission(circuit),escape={"U1":11},via_cost=520000)
+                           validate_files,emit_plan=emission(circuit),require_wire_sheets=True,
+                           escape={"U1":11},via_cost=520000)
     report.update(status="PASS",scope="controller_candidate",manufacturing="UNKNOWN",
                   firmware=circuit["assignment"]["firmware"],mechanical=circuit["mechanical"])
     builder.save(args.out/"board.json",report)

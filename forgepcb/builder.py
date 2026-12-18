@@ -107,6 +107,27 @@ def _same_sheet(left, right):
     return type(left) is type(right) and left == right
 
 
+def _check_wire_scope_input(design):
+    # Only the explicit build argument can request the wire projection.
+    for values in (design, design.get("board"), design.get("sch")):
+        if type(values) is dict and "require_wire_sheets" in values:
+            raise ValueError("布线页投影范围只能通过独立构建参数声明")
+
+
+def _wire_sheet_refs(design, circuit, indexed, required):
+    """Freeze which of the independently bound schematic rows must name a page."""
+    if required or "sheets" in design or "blocks" in design:
+        refs = frozenset(indexed)
+    else:
+        refs = frozenset(ref for ref in indexed if "sheet" in circuit["parts"][ref])
+    if refs:
+        sch = design.get("sch")
+        place = sch.get("place") if type(sch) is dict else None
+        if type(place) is not dict or not refs <= place.keys():
+            _generator_unknown("geometry", "design.sch.place", "缺少逐页布线要求的完整独立放置")
+    return refs
+
+
 def _js_round(value):
     """Math.round for finite binary64, with half ties toward +infinity."""
     below = math.floor(value)
@@ -136,7 +157,8 @@ def _schematic_tip(pose, at):
     return [_js_round(value) / 1000 for value in scaled]
 
 
-def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan, symbol_plan=None):
+def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan, symbol_plan=None,
+                        wire_sheet_refs=frozenset()):
     geometry = _generator_json(raw, "geometry")
 
     def require(condition, path, reason):
@@ -173,7 +195,7 @@ def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan, symbo
     # by existing rows in the observation or by callback/sample identity.
     expected = {}
     if placed:
-        page_of = {b.ref: page.sheet for page in emit_plan.pages for b in page.bindings}
+        page_of = {b.ref: (page.sheet, b.uid) for page in emit_plan.pages for b in page.bindings}
         inputs = circuit["parts"]
         parts = design.get("parts")
         require(type(parts) is list, "design.parts", "缺少独立原理图器件清单")
@@ -190,16 +212,14 @@ def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan, symbo
                     type(num) is str and bool(num.strip()) and (net is None or type(net) is str)
                     for num, net in pins.items()),
                     "design.parts.pins", "定位器件缺少一致的独立字符串脚号或网络")
-            # Explicit page declarations consume the sheet. Placement
-            # without such a declaration still needs world pin coordinates.
-            page_required = "sheet" in inputs[ref] or "sheets" in design or "blocks" in design
+            page, uid = page_of[ref]
             if "sheet" in inputs[ref]:
-                require(_same_sheet(inputs[ref]["sheet"], page_of[ref]), "design.parts.sheet",
+                require(_same_sheet(inputs[ref]["sheet"], page), "design.parts.sheet",
                         "独立电路与计划页不一致")
             pose = placed[ref]
             require(type(pose) in (list, tuple) and len(pose) == 3 and all(map(clearance.finite, pose)),
                     "design.sch.place", "原理图原点及角度必须是独立的有限数值")
-            expected[ref] = (page_of[ref], page_required, pins, tuple(pose))
+            expected[ref] = (page, uid, pins, tuple(pose))
 
     observed = {ref: set() for ref in expected}
     seen_refs = set()
@@ -213,9 +233,19 @@ def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan, symbo
                 require(_sheet_id(row["sheet"]), f"{loc}.sheet", "必须是明确页标识")
             if expected:
                 require(ref in expected, f"{loc}.ref", "不是独立定位清单中的器件")
-                page, page_required, pins, pose = expected[ref]
-                if page_required or "sheet" in row:
-                    require(_same_sheet(row.get("sheet"), page), f"{loc}.sheet", "与独立计划页不符")
+                page, uid, pins, pose = expected[ref]
+                if ref in wire_sheet_refs:
+                    require("sheet" in row, f"{loc}.sheet", "缺少逐页布线所需的原生页标识")
+                    # Ref locates the independently bound UID. With symbol
+                    # review its pre-wire verifier already checks these claims
+                    # and preserves its explicit source-mismatch diagnosis.
+                    if symbol_plan is None:
+                        for key in ("native_id", "object_id"):
+                            if key in row:
+                                require(type(row[key]) is str and row[key] == uid, f"{loc}.{key}",
+                                        "与独立计划的稳定身份不符")
+                if "sheet" in row:
+                    require(_same_sheet(row["sheet"], page), f"{loc}.sheet", "与独立计划页不符")
                 require(type(row.get("pins")) is list and
                         (bool(row["pins"]) if pins else ref not in seen_refs),
                         f"{loc}.pins", "定位器件需要实际引脚记录")
@@ -477,13 +507,15 @@ def _generator_report(path):
 
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
              *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None,
-             _symbol_plan=None):
+             _symbol_plan=None, _wire_pages=None):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
+    if _wire_pages is None:
+        _wire_pages = _wire_sheet_refs(design, circuit, emit_plan.index(circuit), False)
     geometry = _generator_geometry(_generator_run([*build, str(tmp/"shape.json"), "--geometry"], "geometry"),
                                    two_sided_smd=two_sided_smd, design=design, circuit=circuit, emit_plan=emit_plan,
-                                   symbol_plan=_symbol_plan)
+                                   symbol_plan=_symbol_plan, wire_sheet_refs=_wire_pages)
     capability = {}
     if two_sided_smd:
         # Reconcile actual world pads against independently frozen design
@@ -495,7 +527,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
             raise ValueError("生成器 geometry 证据 UNKNOWN：footprints 稳定身份、镜像、"
                              "焊盘脚号、实际层或位置与独立声明不符") from None
         capability["two_sided_smd"] = True
-    design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd or _symbol_plan is not None else geometry)
+    isolated_geometry = two_sided_smd or _symbol_plan is not None or bool(_wire_pages)
+    design["sch"] = wire(design, deepcopy(geometry) if isolated_geometry else geometry)
+    _check_wire_scope_input(design)
     symbol_source.check_input(design)
     if _symbol_plan is not None:
         symbol_source.guard_design(_symbol_plan, design, stripped=constraints is not None)
@@ -696,7 +730,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
           footprint_review=None, two_sided_smd=False, pose_reader=None,
           ground_evidence_reader=None, ground_trust=None, defer_ground=False, ground_target=None,
-          verify_symbol_source=False, symbol_review=None, **route_options):
+          verify_symbol_source=False, symbol_review=None, require_wire_sheets=False, **route_options):
     """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
 
     双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
@@ -714,8 +748,11 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     覆铜控制参数不得放入设计或板框；板框只提供脚本所需的宽和高。
     交付前重读生成落点的实际原理图，按已冻结的逻辑页、路径、原生身份及成员核对。
     verify_symbol_source 与独立预固定的 symbol_review 同时选择，仅核布线前单元符号局部接点。
+    require_wire_sheets=True 要求整个独立清单具有放置及真实几何页；False 不撤销已有独立页声明。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
+    if type(require_wire_sheets) is not bool:
+        raise ValueError("逐页布线投影要求必须为布尔值")
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
             not two_sided_smd or not callable(pose_reader))):
         raise ValueError("双面能力和可选位姿读回必须显式且受支持")
@@ -733,6 +770,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     symbol_source.validate_option(verify_symbol_source, symbol_review)
     design = deepcopy(design)
     _check_ground_input(design)
+    _check_wire_scope_input(design)
     symbol_source.check_input(design)
     emit_plan = emit.freeze_plan(emit_plan)
     ground_metrology = (pour_evidence.pin_metrology(ground_trust, candidate_dir=args.out)
@@ -746,6 +784,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
             raise FileExistsError(f"拒绝覆盖输出：{entry.name}")
     circuit, intent = deepcopy(circuit), deepcopy(assembly_intent)
     indexed = emit_plan.index(circuit)
+    wire_pages = _wire_sheet_refs(design, circuit, indexed, require_wire_sheets)
     expected = {ref: item.uid for ref, item in indexed.items()}
     locks = deepcopy(emit_plan.locked_mm)
     checked_symbol = (symbol_source.admit(symbol_review, design, circuit, emit_plan, indexed, out=out)
@@ -760,7 +799,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         captured_pages = []
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
                           emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd,
-                          ground_target=ground_target, _page_landings=captured_pages, _symbol_plan=checked_symbol)
+                          ground_target=ground_target, _page_landings=captured_pages, _symbol_plan=checked_symbol,
+                          _wire_pages=wire_pages)
         page_landings = tuple(captured_pages)
         # 从实际生成输入读回，后续不与回调共享可变对象。
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
