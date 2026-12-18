@@ -175,6 +175,125 @@ class CostInputTests(TestCase):
         self.assertEqual(self.run_cost((stock, foreign), channel="external"),
                          self.run_cost((stock,), channel="external"))
 
+    def test_same_proven_stock_on_two_quote_rows_is_consumed_once(self):
+        domestic = record()
+        foreign = record(name="visible-usd", quote=replace(_QUOTE, currency="USD", tiers=((1, 123456789),)))
+        hard = limits(hard=84)
+        alone = self.run_cost((domestic,), budget=hard)
+        self.assertEqual((alone["status"], alone["known_spend"]), ("REJECT", 85))
+        repeated = (domestic, foreign)
+        token = {"R-01": cost_inputs.MaterialQuery(context(), domestic.subject, authorized(context(), *repeated))}
+        outcomes = []
+        for rows in (repeated, repeated[::-1], (*repeated, foreign)):
+            with self.subTest(rows=len(rows)), patch.object(knowledge, "lookup", wraps=knowledge.lookup) as lookup, \
+                    patch.object(boundary, "estimate", wraps=boundary.estimate) as estimate:
+                result = self.run_cost(rows, tokens=token, budget=hard)
+                lookup.assert_called_once()
+                estimate.assert_called_once()
+                self.assertEqual(estimate.call_args.args[3], {"R-01": 5})
+                self.assertEqual(estimate.call_args.args[4],
+                                 {"R-01": boundary.Quote("CNY", "10", 10, _QUOTE.tiers)})
+            self.assertEqual((result["status"], result["known_spend"], result["total"],
+                              result["per_board_material"], result["procurement"]), ("REJECT", 85, 85, 15, 50))
+            item, = result["items"]
+            self.assertEqual((item["required"], item["stock"], item["reused"], item["buy"], item["payment"]),
+                             (13, 5, 5, 10, 50))
+            source, = result["reconciliation"]
+            self.assertEqual({row["fingerprint"] for row in source["stock_sources"]},
+                             {domestic.fingerprint, foreign.fingerprint})
+            self.assertEqual({row["as_of"] for row in source["stock_sources"]}, {11})
+            self.assertEqual(source["quote_source"]["fingerprint"], domestic.fingerprint)
+            self.assertIn(source["stock_source"], source["stock_sources"])
+            self.assertNotIn("private-location-18", repr(source))
+            self.assertNotIn("123456789", repr(result))
+            outcomes.append(result)
+        self.assertTrue(all(result == outcomes[0] for result in outcomes))
+
+        no_stock = replace(foreign, value=replace(foreign.value, stock=None))
+        self.assertEqual(self.run_cost((domestic, no_stock), budget=hard), alone)
+        # Stock dedup does not merge two equally priced current CNY offers.
+        second_domestic = replace(foreign, value=replace(foreign.value, quote=_QUOTE))
+        prices_in_conflict = self.run_cost((domestic, second_domestic), budget=hard)
+        self.assertEqual((prices_in_conflict["status"], prices_in_conflict["known_spend"]), ("UNKNOWN", 35))
+        conflict, = prices_in_conflict["reconciliation"]
+        self.assertEqual(conflict["gaps"], ("ambiguous_quote",))
+        self.assertEqual(len(conflict["stock_sources"]), 2)
+
+    def test_same_amount_is_not_stock_lineage_and_same_lineage_does_not_hide_conflicting_count(self):
+        domestic = record()
+        foreign = record(name="separate-usd", quote=replace(_QUOTE, currency="USD"))
+        different = (
+            ("different original reference", replace(foreign, source=replace(foreign.source, reference="other-store"))),
+            ("different source revision", replace(foreign, source=replace(foreign.source, revision="other-revision"))),
+            ("different document bytes", replace(foreign, source=replace(foreign.source, sha256="b" * 64))),
+            ("different stock row", replace(foreign, locator="different-stock-row")),
+            ("different stock observation time", replace(foreign, value=replace(foreign.value, stock_at=12))),
+            ("same fact source but contradictory stock", replace(foreign, value=replace(foreign.value, stock=6))),
+        )
+        for label, alternative in different:
+            with self.subTest(label=label), patch.object(boundary, "estimate", wraps=boundary.estimate) as estimate:
+                result = self.run_cost((domestic, alternative), budget=limits(hard=84))
+                self.assertEqual(estimate.call_args.args[3], {})
+                self.assertEqual(set(estimate.call_args.args[4]), {"R-01"})
+                self.assertEqual((result["status"], result["known_spend"], result["total"]), ("UNKNOWN", 35, None))
+                basis, = result["reconciliation"]
+                self.assertEqual(basis["gaps"], ("ambiguous_stock",))
+                self.assertEqual(basis["stock_sources"], ())
+                self.assertIsNone(basis["stock_source"])
+
+    def test_stock_dedup_observes_current_source_validity_and_access_before_grouping(self):
+        domestic = record()
+        foreign = record(name="visible-usd", quote=replace(_QUOTE, currency="USD", expires_at=20))
+        now = 20
+        hard = limits(hard=84)
+        rows = (domestic, foreign)
+        grant = proof_for(*rows)
+        ready = self.run_cost(rows, budget=hard, now=now)
+        # An expired quote isn't a stock revocation: the separately checked stock is still current.
+        self.assertEqual((ready["status"], ready["known_spend"]), ("REJECT", 85))
+        self.assertEqual(len(ready["reconciliation"][0]["stock_sources"]), 2)
+        for replacement, issue in ((replace(grant[foreign.fingerprint], expires_at=now), "out_of_date"),
+                                   (replace(grant[foreign.fingerprint], withdrawn=True), "withdrawn"),
+                                   (replace(grant[foreign.fingerprint], locator="another-proof-location"), "unverified")):
+            with self.subTest(issue=issue):
+                got = self.run_cost(rows, budget=hard, now=now, evidence=grant | {foreign.fingerprint: replacement})
+                self.assertEqual((got["status"], got["known_spend"]), ("REJECT", 85))
+                basis, = got["reconciliation"]
+                self.assertEqual([row["fingerprint"] for row in basis["stock_sources"]], [domestic.fingerprint])
+                self.assertEqual(basis["visible_source_issues"], (issue,))
+        lost = self.run_cost(rows, budget=hard, now=now,
+                             evidence=grant | {domestic.fingerprint: replace(grant[domestic.fingerprint],
+                                                                            withdrawn=True)})
+        self.assertEqual((lost["status"], lost["known_spend"]), ("UNKNOWN", 35))
+        self.assertEqual(lost["reconciliation"][0]["stock_source"]["fingerprint"], foreign.fingerprint)
+        self.assertIsNone(lost["reconciliation"][0]["quote_source"])
+
+        only_domestic = {"R-01": cost_inputs.MaterialQuery(context(), domestic.subject, authorized(context(), domestic))}
+        self.assertEqual(self.run_cost(rows, tokens=only_domestic, budget=hard),
+                         self.run_cost((domestic,), tokens=only_domestic, budget=hard))
+        self.assertEqual(self.run_cost(rows, channel="external", budget=hard),
+                         self.run_cost((), channel="external", budget=hard))
+
+    def test_stock_fact_binding_is_material_scoped_and_key_order_independent(self):
+        domestic = record()
+        foreign = record(name="visible-usd", quote=replace(_QUOTE, currency="USD"))
+        # Same file/locator/time and value are not a licence to transfer facts across material contexts.
+        alternate = record(name="different-material", ctx=context("R-2"))
+        demand = (*_DEMANDS, boundary.Demand("ModuleC", "R-2", 1))
+        tokens = {r.context.model: cost_inputs.MaterialQuery(r.context, r.subject,
+                                                            authorized(r.context, domestic, foreign, alternate))
+                  for r in (domestic, alternate)}
+        rows = (domestic, foreign, alternate)
+        with patch.object(boundary, "estimate", wraps=boundary.estimate) as estimate:
+            result = self.run_cost(rows, demands=demand, tokens=tokens)
+            self.assertEqual(estimate.call_args.args[3], {"R-01": 5, "R-2": 5})
+        reordered = self.run_cost(rows[::-1], demands=demand[::-1], tokens=dict(reversed(tuple(tokens.items()))))
+        self.assertEqual(result, reordered)
+        scopes = {row["material"]: row for row in result["reconciliation"]}
+        self.assertEqual({s["fingerprint"] for s in scopes["R-01"]["stock_sources"]},
+                         {domestic.fingerprint, foreign.fingerprint})
+        self.assertEqual([s["fingerprint"] for s in scopes["R-2"]["stock_sources"]], [alternate.fingerprint])
+
     def test_denied_expired_access_and_external_results_are_independent_of_private_records(self):
         original = record(quote=replace(_QUOTE, tiers=((5, 123456789),)))
         ctx = context()
