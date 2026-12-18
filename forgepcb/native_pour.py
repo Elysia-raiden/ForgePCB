@@ -9,7 +9,7 @@ from fractions import Fraction
 import json
 from itertools import pairwise
 
-from . import board, native_poses, nets
+from . import board, ground_role, native_poses, nets
 
 
 MARGIN_MIL = 22
@@ -70,7 +70,7 @@ def _solid(fills, *, reopened=False):
     return native_poses._text(fill["id"]), _rect(fill["path"], reopened=reopened)
 
 
-def _saved(records):
+def _saved(records, *, expected_net="GND"):
     if len(records["POUR"]) > 1 or len(records["POURED"]) > 1:
         raise ValueError("保存的 PCB 含未核验图元或指令：额外覆铜边界或实铺")
     if not records["POUR"] or not records["POURED"]:
@@ -82,7 +82,7 @@ def _saved(records):
         raise ValueError("保存的 PCB 含未核验图元或指令：实铺未绑定当前边界")
     if (parent.keys() - _BOUNDARY_FIELDS or parent.get("partitionId") not in (None, "")
             or parent.get("groupId") not in (None, "", 0, "0")
-            or parent.get("keepIsland") is not False or parent.get("netName") != "GND"
+            or parent.get("keepIsland") is not False or parent.get("netName") != expected_net
             or type(parent.get("layerId")) is not int or parent["layerId"] != 2):
         raise ValueError("保存的覆铜边界网、实际层或分组配置不符")
     mode = parent.get("pourType")
@@ -95,7 +95,7 @@ def _saved(records):
     return owner, _rect(parent["path"]), _solid(result["pourFill"])
 
 
-def _reopened(observations, fingerprint):
+def _reopened(observations, fingerprint, *, expected_net="GND"):
     _, _, evidence = nets.decode(observations)
     if not evidence or type(evidence["schema"]) is not int or evidence["fingerprint"] != fingerprint:
         raise ValueError("底面地铜导出不是当前保存版本")
@@ -108,7 +108,7 @@ def _reopened(observations, fingerprint):
             or type(ground["schema"]) is not int or ground["schema"] != 1):
         _unknown("独立覆铜导出模式不受支持")
     uid = native_poses._text(ground["pour_id"])
-    if (ground["parent_id"] != uid or ground["net"] != "GND"
+    if (ground["parent_id"] != uid or ground["net"] != expected_net
             or type(ground["layer"]) is not int or ground["layer"] != 2):
         raise ValueError("重开覆铜网、实际层或父归属不符")
     fill = _solid(ground["fills"], reopened=True)
@@ -175,15 +175,16 @@ def _board_rect(records, outline):
     return frame
 
 
-def verify(records, *, fingerprint, observations, saved_pads, outline, rules):
+def verify(records, *, fingerprint, observations, saved_pads, outline, rules, ground_target=None):
     """只消费已经独立绑定的实读 PAD_NET/焊盘与保存 PCB 记录。
 
     此函数的调用者另验其他铜图元、所请求的走线/孔、板框和整板连接。
     没有可证明的矩形之外的填充即停止，不以采样或外接盒替代实际铜。
     """
     native_poses._layers(records)
-    own, boundary, (fill_id, region) = _saved(records)
-    if (own, boundary, (fill_id, region)) != _reopened(observations, fingerprint):
+    expected_net = ground_role.net_name(ground_target)
+    own, boundary, (fill_id, region) = _saved(records, expected_net=expected_net)
+    if (own, boundary, (fill_id, region)) != _reopened(observations, fingerprint, expected_net=expected_net):
         raise ValueError("磁盘与重开覆铜的身份、边界或实铺几何不同")
     _,_,w,h = _board_rect(records, outline)
     margin = MARGIN_MIL
@@ -193,32 +194,38 @@ def verify(records, *, fingerprint, observations, saved_pads, outline, rules):
     if not (_inside(region,boundary) and _inside(region,(edge,edge,w-edge,h-edge)) and min(edge,gap) >= 0):
         raise ValueError("实铺铜超出边界或板边净距")
     touch = 0
-    for net, layer, x,y,w,h in saved_pads.values():
+    anchored = False
+    for key, (net, layer, x,y,w,h) in saved_pads.items():
         if layer != 2:
             continue
         x,y,w,h = map(_number,(x,y,w,h))
         pad = (x-w/2,y-h/2,x+w/2,y+h/2)
-        if net == "GND":
-            touch += _contact(region,pad)
+        if net == expected_net:
+            contacts = _contact(region,pad)
+            touch += contacts
+            if ground_target is not None and key == ground_target.endpoint:
+                anchored = contacts
         else:
             dist = _gap2(region,pad)
             if dist == 0 or dist < gap**2:
                 raise ValueError("实际覆铜与异网底面焊盘净距不足")
     for via in records["VIA"].values():
-        if via["netName"] != "GND":
+        if via["netName"] != expected_net:
             x,y,d = map(_number,(via["centerX"],via["centerY"],via["viaDiameter"]))
             dist = _gap2(region,(x,y,x,y))
             if dist < (gap+d/2)**2 or dist == (d/2)**2:
                 raise ValueError("实际覆铜与异网贯通过孔净距不足")
     for line in records["LINE"].values():
-        if line["layerId"] == 2 and line["netName"] != "GND":
+        if line["layerId"] == 2 and line["netName"] != expected_net:
             a = tuple(map(_number,(line["startX"],line["startY"])))
             b = tuple(map(_number,(line["endX"],line["endY"])))
             r = _number(line["width"])/2
             dist = _segment_box2(a,b,region)
             if dist < (gap+r)**2 or dist == r**2:
                 raise ValueError("实际覆铜与异网底面线段净距不足")
+    if ground_target is not None and not anchored:
+        raise ValueError("底面实铺没有与独立声明的底面网络端点正面积接触")
     if not touch:
         raise ValueError("底面实铺没有与已证明的底面 GND 焊盘正面积接触")
-    return dict(status="PASS", scope="single_solid_rectangular_ground", layer=2, net="GND",
+    return dict(status="PASS", scope="single_solid_rectangular_ground", layer=2, net=expected_net,
                 boundary=1, solid=1, touching_ground_pads=touch)

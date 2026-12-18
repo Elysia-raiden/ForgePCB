@@ -49,6 +49,24 @@ const eda = {
     activateDocument: async () => true,
     waitForDocumentReady: async () => true,
   },
+  pcb_ManufactureData: {getNetlistFile: async (...args) => {
+    trace("netlist", args);
+    const netlist = {version:"2.0.0",components:{
+      exact:{props:{"Unique ID":"native-b",Designator:"U9"},pinInfoMap:{
+        "01":{number:"01",net:scenario.actualNet ?? "RTN_A"},
+        "1":{number:"1",net:scenario.otherNet ?? "GND"}
+      }},
+      near:{props:{"Unique ID":"native-b1",Designator:"U1"},pinInfoMap:{
+        "01":{number:"01",net:"RTN_a"}
+      }}
+    }};
+    return {text:async () => JSON.stringify(netlist)};
+  }},
+  pcb_PrimitiveComponent: {getAll: async () => {
+    trace("components", []);
+    return [{getState_Designator:()=>"U9",getState_Layer:()=>scenario.layer ?? 2},
+            {getState_Designator:()=>"U1",getState_Layer:()=>2}];
+  }},
   pcb_PrimitivePour: {
     getAll: async (...args) => {
       trace("getAll", args);
@@ -90,7 +108,7 @@ _VALIDATED = _BEFORE_READ + ["read"]
 @skipUnless(_NODE, "需要 Node.js 才能运行隔离的合成覆铜 API")
 class GroundPourScriptTests(TestCase):
     def observe(self, **scenario):
-        args = {"width": 150, "height": 120, "groundMarginMil": 18}
+        args = {"width": 150, "height": 120, "groundMarginMil": 18} | scenario.pop("options", {})
         result = subprocess.run(
             [_NODE, "-e", _HARNESS, str(_SCRIPT), json.dumps(dict(scenario, args=args))],
             text=True, encoding="utf-8", capture_output=True, check=True, timeout=10,
@@ -145,3 +163,35 @@ class GroundPourScriptTests(TestCase):
                         ["rebuild", []], ["read", []], ["save", []],
                     ],
                 })
+
+    def test_exact_ground_role_is_used_in_actual_node_create_and_save(self):
+        for net in ("RTN_A", "GND_ISO"):
+            with self.subTest(net=net):
+                target = dict(net=net, object_id="native-b", pin="01")
+                got = self.observe(options={"ground_target": target}, actualNet=net)
+                self.assertEqual(got["value"], {"fills": 2})
+                calls = got["calls"]
+                self.assertEqual([n for n, _ in calls], ["netlist", "components", *_VALIDATED, "save"])
+                create = dict(calls)["create"]
+                self.assertEqual((create[0], create[1], create[5]), (net, 2, net))
+
+    def test_wrong_live_named_ground_endpoint_never_creates_or_saves(self):
+        base = dict(net="RTN_A", object_id="native-b", pin="01")
+        for label, target, calls, reason in (
+                ("pin", base | {"pin": "1"}, ["netlist"], "稳定端点"),
+                ("new ID", base | {"object_id": "native-b1"}, ["netlist"], "稳定端点"),
+                ("case", base | {"net": "RTN_a"}, ["netlist"], "稳定端点"),
+                ("leading space", base | {"net": " RTN_A"}, [], "原名"),
+                ("wrong type", base | {"pin": 1}, [], "字符串"),
+                ("top", base, ["netlist", "components"], "底面端点")):
+            with self.subTest(case=label):
+                self.rejected(calls, reason, options={"ground_target": target}, layer=1 if label == "top" else 2)
+
+
+    def test_explicit_dual_default_requires_actual_bottom_exact_gnd_before_create(self):
+        options = {"require_bottom_gnd": True}
+        got = self.observe(options=options)
+        self.assertEqual(dict(got["calls"])["create"][0], "GND")
+        for fault in ({"otherNet": "GND_ISO"}, {"otherNet": "gnd"}, {"layer": 1}):
+            with self.subTest(fault=fault):
+                self.rejected(["netlist", "components"], "底面端点", options=options, **fault)

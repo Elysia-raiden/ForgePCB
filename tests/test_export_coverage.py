@@ -186,11 +186,14 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
   const source = fs.readFileSync(pick("--file"),"utf8");
   if (fixture.drift) fs.writeFileSync(path.join(pick("--dir"),"local.ecfg"),"changed");
   const side = {version:"2.0.0",projectId:"synthetic",components:{one:{
-    props:{"Unique ID":"unit","Designator":"J7"},pinInfoMap:{"01":{number:"01",net:"N1"}}
+    props:{"Unique ID":"unit","Designator":"J7"},pinInfoMap:{
+      "01":{number:"01",net:fixture.endpointNet ?? "N1"}}
   }}};
+  if (fixture.endpointNet !== undefined) side.components.one.pinInfoMap["1"] = {number:"1",net:"GND"};
   const net = observed => ({getNetlistFile:async () => ({text:async () => JSON.stringify(observed)})});
   const other = JSON.parse(JSON.stringify(side));
   if (fixture.connectionFail) other.components.one.pinInfoMap["01"].net = "N2";
+  if (fixture.pcbPinNumber) other.components.one.pinInfoMap["01"].number = fixture.pcbPinNumber;
   const drc = bad => ({check:async (_,__,issues) => issues ? [] : !bad});
   function mutateFills(stage) {
     if (fixture.changeAt !== stage) return;
@@ -269,7 +272,7 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
   let collectionReads = 0;
   const pour = {
     getState_PrimitiveId:() => "ground",
-    getState_Net:() => "GND",
+    getState_Net:() => fixture.pourNet ?? "GND",
     getState_Layer:() => 2,
     getState_ComplexPolygon:() => {
       if (fixture.noGeometry) throw Error("unexpected boundary read");
@@ -467,3 +470,27 @@ class NativeCollectionCoverage(TestCase):
         for change in ("append", "delete", "replace", "inherited", "reorder"):
             with self.subTest(change=change):
                 self.rejected(COUNT, data | {"changeAt": "poses", "change": change}, "客户端导出失败")
+
+
+    def test_explicit_role_cannot_use_count_only_export(self):
+        opts = COUNT | {"ground_target": dict(net="RTN_A", object_id="unit", pin="01")}
+        with patch.object(cli, "run") as adapter, self.assertRaisesRegex(ValueError, "需要同版几何"):
+            cli.export(self.args(opts, {}))
+        adapter.assert_not_called()
+        self.assertFalse(self.fixture.out.exists())
+
+    def test_real_node_reopen_keeps_two_actual_names_and_rejects_wrong_unrewritten_net(self):
+        for net in ("RTN_A", "GND_ISO"):
+            opts = COUNT | {"ground_geometry": True, "ground_target": dict(net=net, object_id="unit", pin="01")}
+            data = dict(fills=[dict(id="calibrated", fill=True, lineWidth=0)], withGeometry=True,
+                        path=["R", 22, 50, 48, 28, 0, 0], endpointNet=net, pourNet=net)
+            with self.subTest(net=net):
+                report = cli.export(self.args(opts, data))
+                observed = json.loads(self.fixture.out.read_bytes())["value"]
+                self.assertEqual(report["status"], "PASS")
+                self.assertEqual(observed["groundGeometry"]["net"], net)
+                self.assertEqual(observed["pcb"]["components"]["one"]["pinInfoMap"]["1"]["net"], "GND")
+                self.fixture.out.unlink()
+                self.rejected(opts, data | {"pourNet": "GND"}, r"value\.groundGeometry\.net")
+                self.rejected(opts, data | {"connectionFail": True}, "客户端导出失败")
+                self.rejected(opts, data | {"pcbPinNumber": "1"}, "客户端导出失败")

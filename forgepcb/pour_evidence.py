@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import board, build_routing, native_poses, native_pour, nets, project
+from . import board, build_routing, ground_role, native_poses, native_pour, nets, project
 
 
 PCB_RECEIPT = "forgepcb-pcb-pour-observation-v1"
@@ -212,14 +212,14 @@ def _equal(left, right):
             _require(a == b, f"raw.fills[{i}].{field}", "saved/reopened values differ", conflict=True)
 
 
-def _rectangle_equivalence(saved, reopened, records):
+def _rectangle_equivalence(saved, reopened, records, expected_net):
     # Only representation may differ. Never ignore the boundary/result
     # identity, actual layer, net, fill bit, line width or extra paths.
     for field in ("owner", "parent", "net", "layer"):
         _require(getattr(saved, field) == getattr(reopened, field), f"equivalence.{field}",
                  "重开覆铜网、实际层或父归属不符", conflict=True)
     try:
-        shape = native_pour._saved(records)
+        shape = native_pour._saved(records, expected_net=expected_net)
     except native_pour.UnknownPour as exc:
         raise _Gap("saved.POURED", str(exc)) from None
     try:
@@ -269,7 +269,7 @@ def _metrology(data):
     basis = _json(data, "basis.source")
     _require(basis.get("format") == WORLD_METROLOGY
              and not basis.keys() - {"format", "pcb_id", "editor", "units", "coordinates",
-                                     "world_layer", "rectangles_mil", "world_pads"},
+                                     "world_layer", "rectangles_mil", "world_pads", "ground_target"},
              "basis.source.format", "expected an independent original metrology file")
     _text(basis.get("pcb_id"), "basis.source.pcb_id")
     return basis
@@ -351,10 +351,13 @@ def _domains(basis, key, domains, value):
     return True
 
 
-def _world_layer(basis, saved, document):
+def _world_layer(basis, saved, document, target):
     layer = basis.get("world_layer")
-    _require(type(layer) is int and layer == saved.layer == 2 and saved.net == "GND", "basis.world_layer",
-             "independent bottom copper world-layer mapping for this GND pour is missing or differs")
+    expected = target.wire() if target is not None else None
+    _require((basis.get("ground_target") == expected if target is not None else "ground_target" not in basis),
+             "basis.ground_target", "independent metrology does not identify the frozen ground target")
+    _require(type(layer) is int and layer == saved.layer == 2 and saved.net == ground_role.net_name(target),
+             "basis.world_layer", "independent bottom copper mapping for the exact ground target is missing or differs")
     # Labels, numeric IDs and the separate authority are not enough if the
     # current PCB's active physical stack does not corroborate the role.
     layers = {"LAYER": {}, "LAYER_PHYS": {}}
@@ -476,7 +479,7 @@ def _pads(basis, saved_pads):
 
 
 def audit(root, *, fingerprint, observations, observations_sha256=None,
-          metrology=None, checkpoint=None, outline=None, rules=None):
+          metrology=None, checkpoint=None, outline=None, rules=None, ground_target=None):
     """Report raw equality, exact rectangle equivalence, and physical scope.
 
     For a PCB-only receipt, the original independent producer records its
@@ -543,12 +546,12 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
             _attempt(ev, "version", lambda: _version(basis, editor))
             _attempt(ev, "units", lambda: _domains(basis, "units", _DOMAINS, "mil"))
             _attempt(ev, "coordinates", lambda: _domains(basis, "coordinates", _COORDINATES, "native_top"))
-            _attempt(ev, "world_layer", lambda: _world_layer(basis, saved, doc))
+            _attempt(ev, "world_layer", lambda: _world_layer(basis, saved, doc, ground_target))
             # Do not interpret any path as physical until the coordinate domains are established.
             if all(ev[key]["status"] == "PASS" for key in _BASIS):
                 def equivalent():
                     records = doc.project(poses=False)
-                    return records, _rectangle_equivalence(saved, reopened, records)
+                    return records, _rectangle_equivalence(saved, reopened, records, ground_role.net_name(ground_target))
 
                 pair = _attempt(report, "equivalence", equivalent, ok="EQUIVALENT", contradiction="MISMATCH")
                 records = None
@@ -569,7 +572,8 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
                             _require(rules is not None, "physical.rules", "no independently declared clearance rules")
                             build_routing._check_pcb_records(records, checked_pour=True)
                             return native_pour.verify(records, fingerprint=fingerprint, observations=observations,
-                                                      saved_pads=pads, outline=outline, rules=rules)
+                                                      saved_pads=pads, outline=outline, rules=rules,
+                                                      ground_target=ground_target)
 
                         verified = _attempt(report, "physical", physical)
                         if verified is not None:

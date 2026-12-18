@@ -27,6 +27,9 @@ def export(args):
         if not options["drc"] or not options["ground"]:
             raise ValueError("覆铜几何需同一份地铜和 DRC 导出")
         options["ground_geometry"] = True
+    if getattr(args, "ground_target", None) is not None:
+        options["ground_target"] = export_coverage.ground_request(
+            args.ground_target, geometry=options.get("ground_geometry", False))
     if options["ground"] and not options["drc"]:
         raise ValueError("地铜计数需同一份 DRC 导出")
     frozen = export_guard.capture(root, "原始快照")
@@ -62,7 +65,8 @@ def export(args):
         sch, pcb, _ = nets.decode(payload)
         count = export_coverage.ground_count(raw["value"]) if options["ground"] else None
         if options.get("ground_geometry"):
-            export_coverage.ground_geometry(raw["value"], count)
+            export_coverage.ground_geometry(raw["value"], count,
+                                            target=options.get("ground_target"), sides=(sch, pcb))
         report = nets.check(sch, pcb, args.limit)
         if options["drc"]:
             report["native"] = nets.review(raw["value"]["drc"])

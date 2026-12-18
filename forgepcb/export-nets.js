@@ -1,4 +1,34 @@
 // 作为 eda.js run 的异步函数体执行。不保存，不选取多块 PCB 中的任意一块。
+const target = (() => {
+  if (!Object.prototype.hasOwnProperty.call(__args, "ground_target")) return null;
+  const row = __args.ground_target;
+  if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).length !== 3 ||
+      !["net", "object_id", "pin"].every(key => Object.prototype.hasOwnProperty.call(row, key) &&
+        typeof row[key] === "string" && row[key] && row[key].trim() === row[key] && !/[\p{C}\p{Zl}\p{Zp}]/u.test(row[key]))) {
+    throw Error("覆铜目标需要原名网络、稳定身份及精确字符串脚号");
+  }
+  return {net:row.net, object_id:row.object_id, pin:row.pin};
+})();
+if (target && (!__args.drc || !__args.ground || !__args.ground_geometry)) {
+  throw Error("明确覆铜目标需要同次 DRC 和原生几何");
+}
+function groundEndpoint(netlist) {
+  if (netlist?.version !== "2.0.0" || !netlist.components ||
+      typeof netlist.components !== "object" || Array.isArray(netlist.components)) {
+    throw Error("覆铜目标缺少当前原生网表");
+  }
+  const rows = Object.values(netlist.components);
+  const matches = rows.filter(row => row?.props?.["Unique ID"] === target.object_id);
+  const ref = matches[0]?.props?.Designator;
+  const pins = matches[0]?.pinInfoMap;
+  if (matches.length !== 1 || typeof ref !== "string" || !ref ||
+      rows.filter(row => row?.props?.Designator === ref).length !== 1 || !pins ||
+      typeof pins !== "object" || Array.isArray(pins) || !Object.prototype.hasOwnProperty.call(pins, target.pin) ||
+      pins[target.pin]?.number !== target.pin || pins[target.pin]?.net !== target.net) {
+    throw Error("原生网表的覆铜目标网络或稳定端点不符");
+  }
+  return ref;
+}
 const sheets = await pagesOf();
 const boards = await pcbsOf();
 if (!Array.isArray(sheets) || !sheets.length || !Array.isArray(boards) || boards.length !== 1) {
@@ -51,6 +81,10 @@ const sch = await exportFile(eda.sch_ManufactureData, "schematic");
 const schematic = __args.drc ? await review(eda.sch_Drc) : null;
 await activate(board, "PCB");
 const pcb = await exportFile(eda.pcb_ManufactureData, "board");
+if (target) {
+  groundEndpoint(sch);
+  groundEndpoint(pcb);
+}
 if (!__args.drc) return {sch, pcb};
 const doc = eda.pcb_Document;
 if (await doc.getCalculatingRatlineStatus() !== "active") {

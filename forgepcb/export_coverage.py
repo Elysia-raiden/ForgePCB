@@ -1,6 +1,8 @@
 """Seal 前核对已请求的原始导出覆盖；不授权设计变更或制造。"""
 from math import isfinite
 
+from . import ground_role
+
 
 def ground_count(value):
     """只在请求地铜时调用。布尔、零和被字符串化的数都不是计数证据。"""
@@ -65,8 +67,20 @@ def _path(value, field):
         _primitive(value, field)
 
 
-def ground_geometry(value, count):
-    """核对已请求的 v1 底面 GND 原始读回；原样保留所有轮廓与弧，不作实铜裁决。"""
+def ground_request(target, *, geometry):
+    """Validate an explicit target before passing it to a native export."""
+    if not geometry:
+        raise ValueError("明确覆铜目标需要同版几何导出")
+    return ground_role.parse(target).wire()
+
+
+def ground_geometry(value, count, *, target=None, sides=None):
+    """核对已请求的 v1 底面目标网原始读回；原样保留所有轮廓与弧，不作实铜裁决。"""
+    target = ground_role.parse(target) if target is not None else None
+    if target is not None:
+        _require(sides is not None, "value.groundGeometry.net", "缺少目标的同版双网表")
+        ground_role.check_netlists(sides, target)
+    expected_net = ground_role.net_name(target)
     loc = "value.groundGeometry"
     result = value.get("groundGeometry")
     _require(type(result) is dict, loc, "请求几何但没有原生观测对象")
@@ -78,7 +92,7 @@ def ground_geometry(value, count):
              loc + ".schema", "不支持的原始观测版本")
     _require(_identifier(result["pour_id"]), loc + ".pour_id", "缺少原生覆铜 ID")
     for key, ok in (("parent_id", _identifier(result["parent_id"]) and result["parent_id"] == result["pour_id"]),
-                    ("net", result["net"] == "GND"),
+                    ("net", result["net"] == expected_net),
                     ("layer", type(result["layer"]) is int and result["layer"] == 2)):
         _require(ok, loc + "." + key, "重开覆铜网、实际层或父归属不符")
     _path(result["boundary"], loc + ".boundary")

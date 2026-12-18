@@ -352,7 +352,7 @@ class BuildJoinTests(unittest.TestCase):
 
     def run_join(self, *, escape=(ESCAPE,), via_cost=280000, two_sided_smd=True, with_intent=True,
                  pose_reader=None, export=None, wire=lambda d, g: {}, ground_reader=DEFAULT_EVIDENCE,
-                 trust=DEFAULT_EVIDENCE, defer_ground=False):
+                 trust=DEFAULT_EVIDENCE, defer_ground=False, ground_target=None):
         args = Namespace(out=self.out, scripts=self.root, format_dir=self.root, node="unused")
         decl = self.intent if with_intent else None
         before = deepcopy((self.design, self.circuit, self.intent, self.geodata))
@@ -366,7 +366,8 @@ class BuildJoinTests(unittest.TestCase):
                                      wire, lambda a,b,_: nets.check(a,b), emit_plan=self.plan,
                                      assembly_intent=decl, escape=escape, via_cost=via_cost,
                                      two_sided_smd=two_sided_smd, pose_reader=pose_reader,
-                                     ground_evidence_reader=ground_reader, ground_trust=trust, defer_ground=defer_ground)
+                                     ground_evidence_reader=ground_reader, ground_trust=trust, defer_ground=defer_ground,
+                                     ground_target=ground_target)
             finally:
                 self.assertEqual(before, (self.design, self.circuit, self.intent, self.geodata))
 
@@ -791,7 +792,7 @@ class BuildJoinTests(unittest.TestCase):
                 self.assertEqual((self.out/"nets.json").read_bytes(), self.original_receipt)
                 self.assertFalse(self.final.exists())
 
-    def prepare_late_fill(self, *, native_fill="assigned-on-save", reopen_as_rectangle=True):
+    def prepare_late_fill(self, *, native_fill="assigned-on-save", reopen_as_rectangle=True, ground_target=None):
         calls = []
         original = self.generator
         assigned = []
@@ -810,7 +811,7 @@ class BuildJoinTests(unittest.TestCase):
             return original(cmd)
 
         with patch.object(self, "generator", side_effect=producer):
-            pending = self.run_join(escape=None, defer_ground=True)
+            pending = self.run_join(escape=None, defer_ground=True, ground_target=ground_target)
         self.assertEqual(calls, ["native-save"])
         self.assertEqual(assigned, [native_fill])
         self.assertEqual(pending.report["status"], "UNKNOWN")

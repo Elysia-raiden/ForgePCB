@@ -11,7 +11,7 @@ import tempfile
 from threading import Lock
 from typing import Callable
 
-from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, mechanical, native_pour, nets, pour_evidence, project, routing
+from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing
 from .probe import read, run
 
 
@@ -51,7 +51,7 @@ def verify_board(path, design, widths):
 
 
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
-             *, emit_plan, constraints=None, two_sided_smd=False):
+             *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
@@ -79,6 +79,10 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     files = emit.materialize(stage, dest, circuit, plan=emit_plan)
     script = Path(__file__).with_name("ground-pour.js")
     pour_args = dict(design["board"], groundMarginMil=native_pour.MARGIN_MIL)
+    if ground_target is not None:
+        pour_args["ground_target"] = ground_target.wire()
+    elif two_sided_smd:
+        pour_args["require_bottom_gnd"] = True
     result = json.loads(run([args.node, str(args.scripts/"eda.js"), "run", "--dir", str(dest),
                              "--file", str(script), "--args", json.dumps(pour_args),
                              "--timeout", "150000"]), object_pairs_hook=nets.unique_object)
@@ -127,11 +131,15 @@ class PendingGroundBuild:
         return self._finish(metrology, ground_evidence)
 
 
-def _checked_ground(target, source, raw, report, design, widths, rules, netlists, footprint_plan, proof, metrology):
+def _checked_ground(target, source, raw, report, design, widths, rules, netlists, footprint_plan,
+                    proof, metrology, ground_target):
     report["saved_pads"], report["ground_audit"] = build_routing.verify_saved(
         target, source, design, report.pop("_routed_pads"), netlists, footprint_plan,
-        observations=raw, rules=rules, ground_evidence=proof, ground_metrology=metrology)
+        observations=raw, rules=rules, ground_evidence=proof, ground_metrology=metrology,
+        ground_target=ground_target)
     report["ground_geometry"] = report["ground_audit"]["physical"]
+    if ground_target is not None:
+        report["ground_target"] = ground_target.wire()
     _verify_delivered_board(target, design, widths)
 
 
@@ -176,7 +184,7 @@ def _candidate_entries(out):
 
 
 def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, netlists, footprint_plan,
-                    intent, indexed, expected, locks, declared_sides):
+                    intent, indexed, expected, locks, declared_sides, ground_target):
     """Keep prepared facts private; never reconstruct expected facts from files at resume time."""
     target, output = out/"project", out/"design.json"
     source = project.digest(frozen)
@@ -195,7 +203,7 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
     # authority is expected here, and never marks a contract as passed.
     try:
         _checked_ground(target, source, raw, deepcopy(report), design, widths, rules,
-                        netlists, footprint_plan, None, None)
+                        netlists, footprint_plan, None, None, ground_target)
     except pour_evidence.UnprovenGround as exc:
         diagnostic = dict(status="UNKNOWN", scope="pending_ground", fingerprint=source, editor=report["editor"],
                           ground_audit=exc.report, ground_geometry=exc.report["physical"])
@@ -226,7 +234,7 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
                 target, fingerprint=source, observations=raw, pcb=netlists[1],
                 expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=None)
             _checked_ground(target, source, raw, result, design, widths, rules,
-                            netlists, footprint_plan, ground_evidence, metrology)
+                            netlists, footprint_plan, ground_evidence, metrology, ground_target)
             final = _final_design(target, design, result, intent, indexed, expected, footprint_plan)
             _publish(out, final, raw, source, metrology, verify_candidate=verify_candidate)
             published = True
@@ -238,7 +246,7 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
 def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
           footprint_review=None, two_sided_smd=False, pose_reader=None,
-          ground_evidence_reader=None, ground_trust=None, defer_ground=False, **route_options):
+          ground_evidence_reader=None, ground_trust=None, defer_ground=False, ground_target=None, **route_options):
     """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
 
     双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
@@ -251,6 +259,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     不预知未来工程摘要，不为本次构建补封证据；物理非 PASS 不发布装配合同。
     显式双面 defer_ground=True 改为保全本次候选并返回 PendingGroundBuild。
     该模式不接受覆铜回调或早期依据；由验收方另行 pin_metrology 后以 complete 只读核对。
+    显式 ground_target={net, object_id, pin} 仅用于双面，按独立设计中的原名、稳定身份、
+    字符串脚号和底层提前冻结；省略只使用精确 GND 默认，不猜近似名称。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
@@ -263,6 +273,10 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     if type(defer_ground) is not bool or (defer_ground and (
             not two_sided_smd or ground_trust is not None or ground_evidence_reader is not None)):
         raise ValueError("延后覆铜复验仅用于显式双面且不接受构建期覆铜依据或回调")
+    if ground_target is not None:
+        if not two_sided_smd:
+            raise ValueError("明确覆铜目标仅用于显式双面构建")
+        ground_target = ground_role.parse(ground_target)
     ground_metrology = (pour_evidence.pin_metrology(ground_trust, candidate_dir=args.out)
                         if ground_trust is not None else None)
     out = args.out.resolve(strict=True) if defer_ground else args.out
@@ -279,10 +293,13 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     constraints, footprint_plan, declared_sides = build_binding.prepare(
         design, circuit, indexed, intent, deepcopy(footprint_map), footprint_review,
         two_sided_smd=two_sided_smd, locks=locks)
+    if two_sided_smd:
+        ground_role.check_design(design, ground_target)
     with tempfile.TemporaryDirectory(dir=out) as work:
         tmp = Path(work)
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
-                          emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd)
+                          emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd,
+                          ground_target=ground_target)
         # 从实际生成输入读回，后续不与回调共享可变对象。
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
         if project.canonical(generated) != project.canonical(design):
@@ -293,9 +310,10 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         frozen = project.snapshot(native_project)
         project.validate(native_project, frozen)
         source = project.digest(frozen)
+        export_options = {"ground_target": ground_target.wire()} if ground_target is not None else {}
         native = export(Namespace(project=native_project, out=path, scripts=args.scripts,
                                   node=args.node, limit=3, drc=True, ground=True,
-                                  ground_geometry=two_sided_smd))
+                                  ground_geometry=two_sided_smd, **export_options))
         raw = path.read_bytes()
         try:
             sch, pcb, evidence = nets.decode(raw)
@@ -307,6 +325,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         for name, side in (("sch", sch), ("pcb", pcb)):
             if {part.ref: uid for uid, part in side.items()} != expected:
                 raise ValueError(f"{name} 原生网表稳定身份与生成清单不一致")
+        ground_role.check_netlists((sch, pcb), ground_target)
         if intent is not None:
             build_binding.verify_export(value, evidence, indexed, (sch, pcb), design["parts"],
                                         footprint_plan, check=check, two_sided_smd=two_sided_smd)
@@ -331,10 +350,10 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
             expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=pose_reader)
         if defer_ground:
             return _pending_ground(out, entries, frozen, raw, report, design, widths, rules, (sch, pcb), footprint_plan,
-                                   intent, indexed, expected, locks, declared_sides)
+                                   intent, indexed, expected, locks, declared_sides, ground_target)
         proof = ground_evidence_reader() if ground_evidence_reader is not None else None
         _checked_ground(target, source, raw, report, design, widths, rules,
-                        (sch, pcb), footprint_plan, proof, ground_metrology)
+                        (sch, pcb), footprint_plan, proof, ground_metrology, ground_target)
     else:
         report["ground_geometry"] = dict(status="UNKNOWN", reason="legacy_top_count_only")
     design = _final_design(target, design, report, intent, indexed, expected, footprint_plan)
