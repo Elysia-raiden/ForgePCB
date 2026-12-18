@@ -15,8 +15,15 @@ PCB PAD_NET 并逐脚比对独立预期清单；并非独立重建原理图电�
 pin_inventory_path），并在 Binding.pin_inventory_sha256 提供事先可信的摘要。
 JSON 根字段为 format="forgepcb-jlc-pin-inventory-v1"、project_id、revision、
 components（条目含 native_id、package、原始字符串 pins 列表）。清单必须完整
-覆盖该版组件，不接受引用回本次 native 的证据。将待验文件的自报摘要事后填入
-Binding 不能建立信任；本模块校验绑定与一致性，不签发或认证可信来源。
+覆盖该版组件，不接受引用回本次 native 的证据。SCH 同文档键删除再建时，
+v1 不证明归属；可用 v2（format="forgepcb-jlc-pin-inventory-v2"，新增
+schematic_generations）提供独立审核的当代原理图、属性和 PCB 端点绑定摘要。
+v2 可选 schematic_wire_generations 则为同页同键重建的 WIRE 提供独立确证，
+覆盖实际 NET 属性、PCB 网及纳入逻辑的全部 PCB 脚网。该代网使用含墓碑锚
+的键，不把旧的「页/键」当持续身份。未断代的 WIRE 仍用原键和原证据格式。
+这里只比对 NET 属性与导出可读的 PCB 脚网，不还原原理图上每根线的引脚拓扑。
+将待验原件的自报摘要事后填入 Binding、或自动重包选中的记录，不建立信任；
+本模块只校验一致性，不生产或签发可信归属。
 格式：https://prodocs.lceda.cn/cn/api/guide/cli.html
 层厚：https://prodocs.lceda.cn/en/format/primitives/pcb/layer_phys/
 画布：https://prodocs.lceda.cn/cn/format/primitives/pcb/canvas/
@@ -25,6 +32,7 @@ Binding 不能建立信任；本模块校验绑定与一致性，不签发或认
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -46,6 +54,8 @@ _KINDS = {
     "SCH_PAGE": {"CANVAS", "COMPONENT", "ATTR", "WIRE", "META"},
 }
 _INVALID = (KeyError, TypeError, ValueError, ArithmeticError, RecursionError)
+_SCH_IDENTITY = ("Unique ID", "Designator", "Footprint")
+_PCB_IDENTITY = ("Designator", "Footprint")
 
 
 def artifact(source: Path | str | bytes, *, location: str | None = None) -> Artifact:
@@ -128,7 +138,7 @@ class _Evidence:
         self.opaque.append(Opaque(s.native_id, s.kind, s.locator, reason))
 
 
-def _records(file, evidence):
+def _records(file, evidence, *, read_pad_nets):
     """同一 DOCHEAD 身份内，所有种类、墓碑共用键。先查所有等票冲突再取最新。"""
     try:
         text = file.text().replace("\r\n", "\n").replace("\r", "\n")
@@ -173,15 +183,46 @@ def _records(file, evidence):
         row = _Row(RecordSource(kind, uid, where, ticket, client), data, value)
         version = ticket, client
         old = versions[uid].get(version)
-        if old and (old.source.kind, old.raw) != (kind, value):
-            evidence.block(old, "conflicting_ticket")
-            evidence.block(row, "conflicting_ticket")
+        identity_scope = doc[0] == "PCB" or read_pad_nets
+        if old and ((old.source.kind, old.raw) != (kind, value)
+                    or (doc[0] == "PCB" and kind in {"COMPONENT", "ATTR", "PAD_NET"})):
+            if identity_scope or not {old.source.kind, kind} <= {"COMPONENT", "ATTR", "WIRE"}:
+                evidence.block(old, "conflicting_ticket")
+                evidence.block(row, "conflicting_ticket")
+            # SCH 的逻辑身份票据不作 PCB 几何证据，歧义行仍不输出为已解析记录。
             conflicts.add(uid)
         else:
             versions[uid][version] = row
     if doc is None:
         evidence.gap("missing_dochead", file.location)
         return None
+    deletions = {}
+    is_pcb = doc[0] == "PCB"
+    if is_pcb or read_pad_nets:
+        tracked = {"COMPONENT"} if is_pcb else {"COMPONENT", "WIRE"}
+        for uid, rows in versions.items():
+            kinds = {row.source.kind for row in rows.values()}
+            tombstones = [k for k, row in rows.items()
+                          if row.source.kind in tracked and row.body is None]
+            if tombstones:
+                deletions[uid] = rows[max(tombstones)]
+            if len(kinds) != 1 and (tombstones or is_pcb and "COMPONENT" in kinds):
+                conflicts.add(uid)
+                reason = ("wire_record_kind_collision" if not is_pcb and "WIRE" in kinds
+                          else "component_record_kind_collision")
+                evidence.block(rows[max(rows)], reason)
+            if (is_pcb and kinds & {"COMPONENT", "ATTR", "PAD_NET"}
+                    and len({r.source.ticket for r in rows.values()}) != len(rows)):
+                conflicts.add(uid)
+                evidence.block(rows[max(rows)], "conflicting_ticket")
+    if not is_pcb and deletions:
+        for uid, rows in versions.items():
+            # 已有普通 SCH 不变。代次及本案涉入的外置键才需拒绝跨 client 等票顺序。
+            claim = uid in deletions or any(r.body is not None and
+                        _belongs_to_deleted_identity(r, deletions, False) for r in rows.values())
+            if claim and len({r.source.ticket for r in rows.values()}) != len(rows):
+                conflicts.add(uid)
+                evidence.block(rows[max(rows)], "conflicting_ticket")
     selected = defaultdict(list)
     for uid, rows in sorted(versions.items()):
         if uid in conflicts:
@@ -191,9 +232,27 @@ def _records(file, evidence):
         if row.body is not None:
             if row.source.kind not in _KINDS[doc[0]]:
                 evidence.block(row, "unsupported_primitive")
+            elif doc[0] == "PCB" and deletions and _belongs_to_deleted_identity(
+                    row, deletions, read_pad_nets):
+                evidence.block(row, "unproven_component_generation")
             else:
                 selected[row.source.kind].append(row)
-    return doc, selected
+    return doc, selected, deletions
+
+
+def _belongs_to_deleted_identity(row, deletions, read_pad_nets):
+    # 父关联只给出原始行键，不给出器件或 WIRE 代次；跨键票据及行序均非证据。
+    try:
+        if row.source.kind == "ATTR":
+            parent = row.body.get("parentId")
+        elif read_pad_nets and row.source.kind == "PAD_NET":
+            parent, _, _ = _tuple_id(row, 3)
+        else:
+            return False
+        return type(parent) is str and bool(parent) and board.normalized(parent) in deletions
+    except _INVALID:
+        return False  # 无法解析的行仍交给原动作的格式检查，不当作已核实。
+
 
 
 _SIZE_KEYS = ("gridXSize", "gridYSize", "snapXSize", "snapYSize")
@@ -250,7 +309,7 @@ def _canvas(doc, rows, evidence):
             evidence.block(row, "invalid_or_unsupported_canvas")
 
 
-def _index(entry, documents, evidence):
+def _index(entry, documents, evidence, *, read_pad_nets):
     try:
         root = _object(entry.text())
         profile = root["profile"]
@@ -266,24 +325,25 @@ def _index(entry, documents, evidence):
     expected = {("PCB", next(iter(boards))), *(("SCH_PAGE", uid) for uid in sheets)}
     found = {}
     for file in documents:
-        result = _records(file, evidence)
+        result = _records(file, evidence, read_pad_nets=read_pad_nets)
         if result is None:
             continue
-        key, rows = result
+        key, rows, deletions = result
         _canvas(key, rows["CANVAS"], evidence)
         if key not in expected or key in found:
             evidence.gap("unexpected_or_duplicate_document", file.location, key[1])
         else:
-            found[key] = rows
+            found[key] = rows, deletions
     for kind, uid in sorted(expected - found.keys()):
         section = "pcbs" if kind == "PCB" else "sheets"
         evidence.gap("missing_document", f"{entry.location}#/profile/{section}", uid)
     if expected - found.keys():
         return None
-    return found["PCB", next(iter(boards))], {uid: found["SCH_PAGE", uid] for uid in sheets}
+    board_id = next(iter(boards))
+    return board_id, found["PCB", board_id][0], {uid: found["SCH_PAGE", uid] for uid in sheets}
 
 
-def _attrs(rows, evidence):
+def _attrs(rows, evidence, *, origins=None):
     parents = {r.source.native_id for kind in ("COMPONENT", "WIRE") for r in rows[kind]}
     attrs = defaultdict(dict)
     for row in rows["ATTR"]:
@@ -292,6 +352,8 @@ def _attrs(rows, evidence):
             if parent not in parents or key in attrs[parent]:
                 raise ValueError
             attrs[parent][key] = row.body["value"]
+            if origins is not None:
+                origins[parent][key] = row
         except _INVALID:
             evidence.block(row, "orphan_or_duplicate_attribute")
     return attrs
@@ -301,7 +363,7 @@ def _uid(row, attrs):
     embedded = row.body.get("attrs", {})
     if type(embedded) is not dict or embedded.get("Reuse Block") or row.body.get("partitionId"):
         raise ValueError
-    shared = embedded.keys() & attrs.keys() & {"Unique ID", "Footprint", "Designator"}
+    shared = embedded.keys() & attrs.keys() & set(_SCH_IDENTITY)
     if any(embedded[k] != attrs[k] for k in shared):
         raise ValueError
     return required(embedded, "Unique ID")
@@ -312,6 +374,96 @@ def _tuple_id(row, count):
     if type(key) is not list or len(key) != count + 1 or key[0] != row.source.kind:
         raise ValueError
     return key[1:]
+
+
+@dataclass(frozen=True)
+class _Inventory:
+    pins: dict
+    generations: dict
+    wire_generations: dict
+
+
+def _generations(rows, source, evidence, *, wire=False):
+    if type(rows) is not list:
+        raise ValueError("需要独立审核的原理图代次列表")
+    field = "schematic_wire_generations" if wire else "schematic_generations"
+    key_field = "wire_id" if wire else "component_id"
+    reason = "invalid_schematic_wire_generation_evidence" if wire else "invalid_schematic_generation_evidence"
+    result = {}
+    for i, row in enumerate(rows):
+        locator = f"{source.location}#/{field}/{i}"
+        try:
+            if type(row) is not dict or row.keys() != {"page_id", key_field, "ownership_sha256"}:
+                raise ValueError
+            page, native, checksum = row["page_id"], row[key_field], row["ownership_sha256"]
+            adapters._text(page, native, checksum)
+            key = page, native
+            if board.normalized(native) != native or key in result or not re.fullmatch("[0-9a-f]{64}", checksum):
+                raise ValueError
+            result[key] = checksum, locator
+        except _INVALID:
+            evidence.gap(reason, locator)
+    return result
+
+
+def _record_stamp(row):
+    r = row.source
+    return [r.kind, r.native_id, r.ticket, r.client, sha256(row.raw.encode("utf-8")).hexdigest()]
+
+
+def _stamped_digest(data):
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return sha256(raw).hexdigest()
+
+
+def _generation_digest(project, revision, page, tomb, sch, attributes, board_id, pcb, pcb_attrs, pins, pads):
+    """v2 独立声明的比对格式，不是签发。
+
+    UTF-8 紧凑 JSON 数组：域、工程/修订、原理图页、同键最近墓碑与当前行、
+    UID/位号/封装属性（此顺序）、PCB 文档及当前器件、PCB 位号/封装属性、
+    按字面脚号排序的 [脚号, 所属页/原生 WIRE 的稳定网络键, PAD_NET 行]。
+    若脚网使用重建 WIRE，网键含当代墓碑锚；原器件确证不得用旧网键续认。
+    行为 [种类, 规范行键, 票据, client, 原始载荷（原有尾部竖线保留、无换行）的 SHA-256]；
+    只在同键内判断寿命，不在父与 ATTR 或 PAD_NET 之间比较票据。不绑定文件名或行号。
+    """
+    data = ["forgepcb-jlc-schematic-generation/1", project, revision, page,
+            _record_stamp(tomb), _record_stamp(sch),
+            [_record_stamp(attributes[key]) for key in _SCH_IDENTITY],
+            board_id, _record_stamp(pcb), [_record_stamp(pcb_attrs[key]) for key in _PCB_IDENTITY],
+            [[pin, value.net_id, _record_stamp(pads[pin])] for pin, value in sorted(pins.items())]]
+    return _stamped_digest(data)
+
+
+def _wire_key(page, row, tomb):
+    key = [page, row.source.native_id]
+    if tomb is not None:
+        key.append(_stamped_digest(["forgepcb-jlc-wire-epoch/1", *key, _record_stamp(tomb)]))
+    return json.dumps(key, separators=(",", ":"))
+
+
+def _verify_wires(project, revision, board_id, rebuilt, net_rows, endpoints, approvals, evidence):
+    for net, (page, tomb, wire, attr) in sorted(rebuilt.items()):
+        key = wire.source.native_id
+        expected, locator = approvals.pop((page, key))
+        pcb_net, actual_pads = net_rows.get(net), endpoints[net]
+        if pcb_net is None or not actual_pads:
+            evidence.block(wire, "wire_generation_endpoints_unknown")
+            evidence.gap("wire_generation_endpoints_unknown", attr.source.locator, key)
+            continue
+        # 绑定的是本适配器已消费的 PCB 脚网与相应当前器件，并非按 WIRE
+        # 坐标补画原理图引脚图。所有实际 PAD_NET 精确行都需纳入独立确证。
+        actual = _stamped_digest([
+            "forgepcb-jlc-wire-generation/1", project, revision, page,
+            _record_stamp(tomb), _record_stamp(wire), _record_stamp(attr),
+            board_id, _record_stamp(pcb_net),
+            [[uid, pin, sch_page, _record_stamp(sch), _record_stamp(pcb), _record_stamp(pad)]
+             for (uid, pin), (sch_page, sch, pcb, pad) in sorted(actual_pads.items())],
+        ])
+        if expected != actual:
+            evidence.block(wire, "unproven_wire_generation")
+            evidence.gap("schematic_wire_generation_binding_mismatch", locator, key)
+    for (_, key), (_, locator) in sorted(approvals.items()):
+        evidence.gap("unused_schematic_wire_generation_evidence", locator, key)
 
 
 def _pin_inventory(source, native, binding, evidence, location):
@@ -328,10 +480,18 @@ def _pin_inventory(source, native, binding, evidence, location):
         return None
     try:
         data = _object(source.text())
-        if (data.keys() != {"format", "project_id", "revision", "components"}
-                or data["format"] != "forgepcb-jlc-pin-inventory-v1"
-                or type(data["components"]) is not list or not data["components"]):
+        version = data.get("format")
+        expected_fields = {"format", "project_id", "revision", "components"}
+        if version == "forgepcb-jlc-pin-inventory-v2":
+            expected_fields.add("schematic_generations")
+            if "schematic_wire_generations" in data:
+                expected_fields.add("schematic_wire_generations")
+        elif version != "forgepcb-jlc-pin-inventory-v1":
             raise ValueError
+        if data.keys() != expected_fields or type(data["components"]) is not list or not data["components"]:
+            raise ValueError
+        generations = _generations(data.get("schematic_generations", []), source, evidence)
+        wire_generations = _generations(data.get("schematic_wire_generations", []), source, evidence, wire=True)
         for key in ("project_id", "revision"):
             adapters._text(data[key])
             if data[key] != getattr(binding, key):
@@ -352,7 +512,7 @@ def _pin_inventory(source, native, binding, evidence, location):
                 inventory[uid] = package, frozenset(pins), locator
             except _INVALID:
                 evidence.gap("invalid_pin_inventory_entry", locator)
-        return inventory if not evidence.gaps else None
+        return _Inventory(inventory, generations, wire_generations) if not evidence.gaps else None
     except _INVALID:
         evidence.gap("invalid_pin_inventory", source.location)
         return None
@@ -386,10 +546,14 @@ def _compare_pin_inventory(inventory, components, positions, pad_rows, evidence)
         evidence.gap("missing_native_component", inventory[uid][2], uid)
 
 
-def _logical(project, pcb, pages, evidence, inventory):
+def _logical(project, revision, board_id, pcb, pages, evidence, inventory):
     labels, parts, wires = {}, {}, {}
-    for page, rows in pages.items():
-        attrs = _attrs(rows, evidence)
+    approvals = dict(inventory.generations) if inventory else {}
+    generations, rebuilt_wires = {}, {}
+    wire_approvals = dict(inventory.wire_generations) if inventory else {}
+    for page, (rows, deletions) in pages.items():
+        origins = defaultdict(dict)
+        attrs = _attrs(rows, evidence, origins=origins)
         labels[page] = ""
         for meta in rows["META"]:
             if len(rows["META"]) != 1 or type(meta.body.get("title")) is not str:
@@ -397,35 +561,57 @@ def _logical(project, pcb, pages, evidence, inventory):
             else:
                 labels[page] = meta.body["title"]
         for row in rows["COMPONENT"]:
+            key = row.source.native_id
+            tomb = deletions.get(key)
+            if tomb is not None and (page, key) not in approvals:
+                evidence.block(row, "unproven_component_generation")
+                for name, origin in sorted(origins[key].items()):
+                    if name in _SCH_IDENTITY:
+                        evidence.block(origin, "unproven_component_generation")
+                continue
             try:
-                fields = attrs[row.source.native_id]
+                fields = attrs[key]
                 uid = required(fields, "Unique ID")
                 embedded = row.body.get("attrs", {})
                 if (type(embedded) is not dict or uid in parts or embedded.get("Reuse Block")
-                        or embedded.get("Unique ID", uid) != uid):
+                        or embedded.get("Unique ID", uid) != uid
+                        or (tomb is not None and any(embedded[k] != fields[k]
+                              for k in embedded.keys() & set(_PCB_IDENTITY)))):
                     raise ValueError
                 parts[uid] = (page, required(fields, "Designator"), required(fields, "Footprint"), row)
+                if tomb is not None:
+                    generations[uid] = tomb, origins[key]
             except _INVALID:
                 evidence.block(row, "invalid_schematic_identity")
         for row in rows["WIRE"]:
-            # 网名只用于本版内交叉核对；不把它或端点签名作为跨版 ID。
+            # 显示网名和 PCB 脚数不能为断代重建证明当前 NET 属性的归属。
+            key = row.source.native_id
+            tomb = deletions.get(key)
+            if tomb is not None and (page, key) not in wire_approvals:
+                evidence.block(row, "unproven_wire_generation")
+                if "NET" in origins[key]:
+                    evidence.block(origins[key]["NET"], "unproven_wire_generation")
+                continue
             try:
-                key = row.source.native_id
                 name = required(attrs[key], "NET")
                 if name in wires:
                     raise ValueError
-                # 对象 ID 只在所属文档内唯一。
-                wires[name] = json.dumps([page, key], separators=(",", ":"))
+                net = _wire_key(page, row, tomb)
+                wires[name] = net
+                if tomb is not None:
+                    rebuilt_wires[net] = page, tomb, row, origins[key]["NET"]
             except _INVALID:
                 evidence.block(row, "ambiguous_wire")
 
     names, pins = {}, defaultdict(dict)
-    pad_rows = defaultdict(dict)
+    net_rows, pad_rows, endpoints = {}, defaultdict(dict), defaultdict(dict)
     for row in pcb["NET"]:
         try:
             name, = _tuple_id(row, 1)
             adapters._text(name)
-            names[wires[name]] = name
+            net = wires[name]
+            names[net] = name
+            net_rows[net] = row
         except _INVALID:
             evidence.block(row, "unbound_net")
     for row in pcb["PAD_NET"]:
@@ -440,17 +626,30 @@ def _logical(project, pcb, pages, evidence, inventory):
         except _INVALID:
             evidence.block(row, "unresolved_pad_net")
 
-    attrs = _attrs(pcb, evidence)
+    pcb_origins = defaultdict(dict)
+    attrs = _attrs(pcb, evidence, origins=pcb_origins)
     components, positions = [], {}
     for row in pcb["COMPONENT"]:
         key = row.source.native_id
         try:
             fields = attrs[key]
             uid = _uid(row, fields)
-            page, ref, package, _ = parts[uid]
+            page, ref, package, schematic = parts[uid]
             if (not pins.get(key) or required(fields, "Footprint") != package
                     or required(fields, "Designator") != ref or row.body.get("pinSwap")):
                 raise ValueError
+            for number, pin in pins[key].items():
+                if pin.net_id in rebuilt_wires:
+                    endpoints[pin.net_id][uid, number] = page, schematic, row, pad_rows[key][number]
+            if uid in generations:
+                tomb, origins = generations[uid]
+                expected, proof = approvals.pop((page, schematic.source.native_id))
+                actual = _generation_digest(project, revision, page, tomb, schematic, origins,
+                                            board_id, row, pcb_origins[key], pins[key], pad_rows[key])
+                if expected != actual:
+                    evidence.block(schematic, "unproven_component_generation")
+                    evidence.gap("schematic_generation_binding_mismatch", proof, schematic.source.native_id)
+                    continue
             components.append(identity.Component((), uid, page, ref, package, pins.pop(key)))
             positions[uid] = row
             del parts[uid]
@@ -464,7 +663,11 @@ def _logical(project, pcb, pages, evidence, inventory):
     if not components or len(names) != len(wires):
         evidence.gap("incomplete_logical_inventory", pcb["COMPONENT"][0].source.locator
                      if pcb["COMPONENT"] else "profile/pcbs")
-    _compare_pin_inventory(inventory, components, positions, pad_rows, evidence)
+    _verify_wires(project, revision, board_id, rebuilt_wires, net_rows, endpoints, wire_approvals, evidence)
+    for (_, component), (_, locator) in sorted(approvals.items()):
+        evidence.gap("unused_schematic_generation_evidence", locator, component)
+    if inventory is not None:
+        _compare_pin_inventory(inventory.pins, components, positions, pad_rows, evidence)
     if inventory is not None and not evidence.gaps:
         return identity.Snapshot(project, labels, names, tuple(components))
 
@@ -623,11 +826,12 @@ class StaticJLC:
                 inventory = _pin_inventory(self.pin_inventory, (artifact, *self.documents),
                                            source, evidence, artifact.location)
         if not stale:
-            index = _index(artifact, self.documents, evidence)
+            index = _index(artifact, self.documents, evidence, read_pad_nets=scope == LOGICAL)
             if index:
-                pcb, pages = index
+                board_id, pcb, pages = index
                 if scope == LOGICAL:
-                    data["logical"] = _logical(source.project_id, pcb, pages, evidence, inventory)
+                    data["logical"] = _logical(source.project_id, source.revision, board_id,
+                                               pcb, pages, evidence, inventory)
                 else:
                     data = _geometry(pcb, source.frame, evidence, artifact.location)
         return NativeView(self.profile.tool, source.editor, source.project_id, source.revision,
