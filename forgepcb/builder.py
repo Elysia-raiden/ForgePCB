@@ -104,18 +104,24 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
 
 def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
-          footprint_review=None, two_sided_smd=False, pose_reader=None, **route_options):
+          footprint_review=None, two_sided_smd=False, pose_reader=None,
+          ground_evidence_reader=None, **route_options):
     """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
 
     双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
     dx/dy 是 native_top 同面局部 mil。需与实际保存 PCB 内嵌封装及 PAD_NET 齐套一致。
 
     pose_reader(root, *, fingerprint, observations) 可补充读回，不能代替独立保存核验。
+    双面 ground_evidence_reader() 在原件落盘、原始重开导出及副本保全后接收
+    独立渠道已持有的 GroundEvidence。无参数，不向提供者传设计、待验摘要或回包；
+    不为本次构建推算/补封证据，物理非 PASS 不发布装配合同。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
             not two_sided_smd or not callable(pose_reader))):
         raise ValueError("双面能力和可选位姿读回必须显式且受支持")
+    if ground_evidence_reader is not None and (not two_sided_smd or not callable(ground_evidence_reader)):
+        raise ValueError("独立覆铜凭证提供者仅用于显式双面构建")
     target, path, output = args.out/"project", args.out/"nets.json", args.out/"design.json"
     for entry in (target, path, output):
         if entry.exists() or entry.is_symlink():
@@ -170,9 +176,11 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         report["poses"] = build_binding.verify_poses(
             target, fingerprint=source, observations=raw, pcb=pcb,
             expected=design["pcb"]["place"], locks=locks, sides=declared_sides, pose_reader=pose_reader)
-        report["saved_pads"], report["ground_geometry"] = build_routing.verify_saved(
+        ground_evidence = ground_evidence_reader() if ground_evidence_reader is not None else None
+        report["saved_pads"], report["ground_audit"] = build_routing.verify_saved(
             target, source, design, report.pop("_routed_pads"), (sch, pcb), footprint_plan,
-            observations=raw, rules=rules)
+            observations=raw, rules=rules, ground_evidence=ground_evidence)
+        report["ground_geometry"] = report["ground_audit"]["physical"]
         delivered, = (p for p in project.native_files(target) if p.suffix.lower() == ".epcb2")
         verify_board(delivered, design, widths)
     else:

@@ -1,7 +1,7 @@
 """双面构建入口的独立身份、面别和逐脚几何联结。"""
 from decimal import Decimal, Inexact, localcontext
 
-from . import board, grid, native_poses, native_pour, project
+from . import board, grid, native_poses, project
 
 
 # 原生层编号和角色必须共证；不能根据文字、netName 为空或显示用途猜测非导体。
@@ -269,14 +269,14 @@ def _placed(body, local):
 
 
 def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
-                 observations=None, rules=None):
+                 observations=None, rules=None, ground_evidence=None):
     """封存版本的 PCB PAD_NET → COMPONENT UID → 嵌入 FOOTPRINT PAD 实读联结。
 
     原生字段约定见 https://prodocs.lceda.cn/en/api/guide/cli.html 和
     https://prodocs.lceda.cn/en/format/primitives/pcb/pad/ 。
     保存与实例同面的零原点封装；底面局部几何已声明为 native_top。
-    仅在给定同版重开观测和规则时独立核对地铜；其他区域和未知指令仍阻断。
-    有观测时返回 (逐脚计数, 地铜证据)，无观测时保持原逐脚计数接口。
+    有观测时必须由独立封存凭证在严格入口取得物理 PASS；不走历史矩形回退。
+    有观测时返回 (逐脚计数, 完整地铜审计)，无观测时保持原逐脚计数接口。
     """
     files = project.snapshot(root)
     if project.digest(files) != fingerprint:
@@ -352,9 +352,18 @@ def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
         if observations is not None:
             if rules is None:
                 raise ValueError("覆铜证据缺少同版构建规则")
-            # 先证实两条记录的唯一绑定，再允许其通过独立铜图元守卫。
-            ground = native_pour.verify(records, fingerprint=fingerprint, observations=observations,
-                                        saved_pads=actual, outline=design["board"], rules=rules)
+            # Local import: the audit independently reads the native pad coverage,
+            # using the same supported footprint/copper primitives as this module.
+            from . import pour_evidence
+            proof = ground_evidence if ground_evidence is not None else pour_evidence.GroundEvidence()
+            if type(proof) is not pour_evidence.GroundEvidence:
+                raise ValueError("底面地铜 UNKNOWN：需要独立覆铜凭证")
+            ground = pour_evidence.audit(
+                root, fingerprint=fingerprint, observations=observations,
+                observations_sha256=proof.observations_sha256, authority=proof.authority,
+                authority_sha256=proof.authority_sha256, outline=design["board"], rules=rules)
+            if ground["physical"]["status"] != "PASS":
+                raise pour_evidence.UnprovenGround(ground)
         _check_pcb_records(records, checked_pour=ground is not None)
     except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
         raise ValueError(f"缺少可核验的原生 PAD_NET 或封装焊盘证据：{exc}") from exc

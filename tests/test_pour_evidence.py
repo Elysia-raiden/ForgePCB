@@ -148,6 +148,31 @@ class PourEvidenceTests(unittest.TestCase):
         self.assertEqual(result["physical"], dict(status="PASS", scope="single_solid_rectangular_ground",
                                                   layer=2, net="GND", boundary=1, solid=1, touching_ground_pads=1))
 
+    def test_only_a_proven_exact_r_l_rectangle_is_eligible_for_physical_verification(self):
+        # The reverse winding and start vertex are different; the rectangle is not.
+        self.runtime["fills"][0]["path"] = [124, 199, "L", 124, 226, 82, 226, 82, 199, 124, 199]
+        obs = self.observation()
+        no_basis = self.audit(obs)
+        self.assertEqual(no_basis["raw"]["status"], "MISMATCH")
+        self.assertEqual(no_basis["equivalence"]["status"], "UNKNOWN")
+        self.assertEqual(no_basis["physical"]["status"], "UNKNOWN")
+        verified = self.audit(obs, self.external_basis(obs))
+        self.assertEqual(verified["raw"]["status"], "MISMATCH")
+        self.assertEqual(verified["equivalence"]["status"], "EQUIVALENT")
+        self.assertEqual(verified["physical"]["status"], "PASS")
+        for path, wanted in (
+            ([124,199,"L",82,226,124,226,82,199,124,199], "UNKNOWN"),  # crossing diagonals, same bounds
+            ([124,199,"L",124,227,82,227,82,199,124,199], "MISMATCH"),  # exactly one mil taller
+            ([124,199,"L",124,226,82,226,82,199], "UNKNOWN"),           # no closing vertex
+        ):
+            with self.subTest(path=path):
+                self.runtime["fills"][0]["path"] = path
+                obs = self.observation()
+                actual = self.audit(obs, self.external_basis(obs))
+                self.assertEqual(actual["raw"]["status"], "MISMATCH")
+                self.assertEqual(actual["equivalence"]["status"], wanted)
+                self.assertEqual(actual["physical"]["status"], "UNKNOWN")
+
     def test_matching_multi_ring_arc_and_four_strokes_are_raw_not_contact(self):
         outer_inner = [["R",82,226,42,27,0,0],[99,205,"ARC",180,107,205,"ARC",180,99,205]]
         self.saved_fills = [dict(id="solid-a",fill=True,strokeWidth=0,path=outer_inner)]

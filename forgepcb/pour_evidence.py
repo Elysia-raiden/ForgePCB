@@ -5,9 +5,9 @@ physical use, an independent, versioned world-evidence receipt. A digest is a
 binding, not provenance or a signature. This module never makes either receipt
 or their expected digests from a readback request, design, or the saved file.
 
-The old builder is not a caller of this interface. The sole physical subset is
-the existing exact, single, solid no-stroke rectangle. A PCB-only receipt can
-prove raw correspondence, not approve contact or manufacture.
+A matching or geometrically equivalent observation is not a physical pass.
+The sole physical subset is the existing exact, single, no-stroke solid
+rectangle. A PCB-only receipt cannot approve contact or manufacture.
 """
 from dataclasses import dataclass
 from decimal import Decimal, Inexact, localcontext
@@ -27,6 +27,24 @@ _DOMAINS = ("saved_boundary", "saved_fill", "saved_stroke_width",
 _COORDINATES = tuple(d for d in _DOMAINS if not d.endswith("stroke_width"))
 _BASIS = ("source", "version", "units", "coordinates", "world_layer")
 _STAGES = (*_BASIS, "full_export", "pad_world", "registration")
+
+
+@dataclass(frozen=True)
+class GroundEvidence:
+    """Caller-held out-of-band receipts; no derivation from a build request."""
+
+    observations_sha256: str | None = None
+    authority: bytes | None = None
+    authority_sha256: str | None = None
+
+
+class UnprovenGround(native_pour.UnknownPour):
+    """Stop publication, preserving the independent findings for review."""
+
+    def __init__(self, report):
+        self.report = report
+        result = report["physical"]
+        super().__init__(f"底面地铜 UNKNOWN [{result['location']}]：{result['reason']}")
 
 
 class _Gap(ValueError):
@@ -177,6 +195,30 @@ def _equal(left, right):
     for i, (saved, reopened) in enumerate(zip(left.fills, right.fills, strict=True)):
         for field, a, b in zip(("id", "fill", "strokeWidth", "path"), saved, reopened, strict=True):
             _require(a == b, f"raw.fills[{i}].{field}", "saved/reopened values differ", conflict=True)
+
+
+def _rectangle_equivalence(saved, reopened, records):
+    # Only representation may differ. Never ignore the boundary/result
+    # identity, actual layer, net, fill bit, line width or extra paths.
+    for field in ("owner", "parent", "net", "layer"):
+        _require(getattr(saved, field) == getattr(reopened, field), f"equivalence.{field}",
+                 "重开覆铜网、实际层或父归属不符", conflict=True)
+    try:
+        shape = native_pour._saved(records)
+    except native_pour.UnknownPour as exc:
+        raise _Gap("saved.POURED", str(exc)) from None
+    try:
+        _require(len(reopened.fills) == 1, "reopened.fills", "缺少唯一矩形实铺")
+        ident, fill, stroke, paths = reopened.fills[0]
+        _require(fill is True and native_pour._number(stroke) == 0, "reopened.fills[0]",
+                 "重开实铺不是无描边实体填充")
+        runtime = (reopened.owner, native_pour._rect([list(row) for row in reopened.boundary]),
+                   (ident, native_pour._rect([list(row) for row in paths])))
+    except native_pour.UnknownPour as exc:
+        raise _Gap("reopened.groundGeometry", str(exc)) from None
+    _require(shape == runtime, "equivalence.rectangles", "磁盘与重开覆铜的身份、边界或实铺几何不同",
+             conflict=True)
+    return shape
 
 
 def _unknown(where, reason):
@@ -359,7 +401,7 @@ def _pads(basis, saved_pads):
 
 def audit(root, *, fingerprint, observations, observations_sha256=None,
           authority=None, authority_sha256=None, outline=None, rules=None):
-    """Report raw equality, world authority stages, and only then physical scope.
+    """Report raw equality, exact rectangle equivalence, and physical scope.
 
     For a PCB-only receipt, the original independent producer records its
     exact editor build, PCB document ID and equal before/after fingerprint.
@@ -379,6 +421,7 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
     """
     report = {
         "raw": _unknown("saved.revision", "same saved version not verified"),
+        "equivalence": _unknown("equivalence", "independent coordinate domains not established"),
         "evidence": {key: _unknown("basis."+key, "not independently established") for key in _STAGES},
         "physical": _unknown("physical", "raw correspondence and independent authority are required"),
     }
@@ -408,12 +451,12 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
         document = native_poses._read_saved(saved_bytes, pcb_id)
         actual = _saved_raw(document)
         scope, editor, reopened = _runtime(observations, observations_sha256, fingerprint, pcb_id)
-        _equal(actual, reopened)
-        return document, saved_bytes, actual, scope, editor, pcb_id
+        return document, saved_bytes, actual, reopened, scope, editor, pcb_id
 
-    checked = _attempt(report, "raw", compare, ok="MATCH", contradiction="MISMATCH")
+    checked = _attempt(report, "raw", compare, contradiction="MISMATCH")
     if checked is not None:
-        doc, saved_bytes, saved, scope, editor, pcb_id = checked
+        doc, saved_bytes, saved, reopened, scope, editor, pcb_id = checked
+        _attempt(report, "raw", lambda: _equal(saved, reopened), ok="MATCH", contradiction="MISMATCH")
         report["raw"].update(scope=scope, fill_records=len(saved.fills), fingerprint=fingerprint)
         ev = report["evidence"]
         basis = _attempt(ev, "source", lambda: _authority(
@@ -425,16 +468,20 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
             _attempt(ev, "world_layer", lambda: _world_layer(basis, saved, doc))
             # Do not interpret any path as physical until the coordinate domains are established.
             if all(ev[key]["status"] == "PASS" for key in _BASIS):
-                def register():
+                def equivalent():
                     records = doc.project(poses=False)
-                    try:
-                        shape = native_pour._saved(records)
-                    except native_pour.UnknownPour as exc:
-                        raise _Gap("saved.POURED", str(exc)) from None
-                    _registration(basis, saved, shape, records, outline)
-                    return records
+                    return records, _rectangle_equivalence(saved, reopened, records)
 
-                records = _attempt(ev, "registration", register)
+                pair = _attempt(report, "equivalence", equivalent, ok="EQUIVALENT", contradiction="MISMATCH")
+                records = None
+                if pair is not None:
+                    records, shape = pair
+                    registered = _attempt(ev, "registration", lambda: _registration(
+                        basis, saved, shape, records, outline))
+                    if registered is None:
+                        records = None
+                else:
+                    ev["registration"] = report["equivalence"] | {"status": "UNKNOWN"}
                 if scope == "full_export":
                     netlists = _attempt(ev, "full_export", lambda: _full_export(observations))
                     pads = None if netlists is None else _attempt(ev, "pad_world", lambda: _pads(
@@ -456,7 +503,7 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
             reason = next((ev[key] for key in (*_BASIS, "registration", "full_export", "pad_world")
                            if ev[key]["status"] != "PASS"), None)
             if reason is not None:
-                report["physical"] = reason.copy()
+                report["physical"] = reason | {"status": "UNKNOWN"}
     else:
         report["physical"] = report["raw"] | {"status": "UNKNOWN"}
     try:
@@ -465,6 +512,7 @@ def audit(root, *, fingerprint, observations, observations_sha256=None,
         stable = False
     if not stable:
         report["raw"] = _unknown("saved.revision", "saved project changed during readback")
+        report["equivalence"] = report["raw"].copy()
         report["evidence"] = {key: _unknown("saved.revision", "saved project changed") for key in _STAGES}
         report["physical"] = _unknown("saved.revision", "saved project changed")
     return report
