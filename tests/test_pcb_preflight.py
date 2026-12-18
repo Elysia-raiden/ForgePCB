@@ -345,6 +345,126 @@ class PCBPreflightTests(unittest.TestCase):
                 got = self.blocked(stage, pcb, code, domain=domain, document=document, key=key, kind=kind)
                 self.assertNotIn("copper_net_evidence", got)
 
+    def test_same_native_key_cannot_change_between_pcb_line_and_via(self):
+        bodies = {
+            "LINE": dict(layerId=1, netName="A", width=8, startX=350, startY=300, endX=365, endY=300),
+            "VIA": dict(viaType="NORMAL", netName="A", centerX=380, centerY=300, holeDiameter=10, viaDiameter=22),
+        }
+        key = "铜行键: native-41"
+        for earlier, current in (("LINE", "VIA"), ("VIA", "LINE")):
+            for newest_written_first in (False, True):
+                with self.subTest(earlier=earlier, current=current, newest_written_first=newest_written_first):
+                    stage, pcb = self.fixture(library_first=not newest_written_first)
+                    edit(pcb, "PCB", "p-b", lambda rows: rows.append(record("NET", ["NET", "A"], dict(retLine=True))))
+                    clean = self.checked(stage)
+                    self.assertEqual(clean["status"], "SUPPORTED")
+                    evidence, = [row["witnesses"] for row in clean["copper_net_evidence"] if row["net_name"] == "A"]
+                    self.assertEqual({item["kind"] for item in evidence}, {"NET", "PAD_NET"})
+                    old = dict(type=earlier, id=key, ticket=7301), bodies[earlier]
+                    live = dict(type=current, id=key, ticket=7302), bodies[current]
+                    pairs = (live, old) if newest_written_first else (old, live)
+                    edit(pcb, "PCB", "p-b", lambda rows: rows.extend(pairs))
+                    got = self.checked(stage)
+                    self.assertEqual(got["status"], "UNKNOWN", got)
+                    issue = got["issue"]
+                    self.assertEqual(issue["code"], "COPPER_LIFECYCLE")
+                    self.assertNotIn("copper_net_evidence", got)
+                    self.assertNotIn("coverage", got)
+                    prior, = issue["related"]
+                    for at, (head, body) in ((issue["location"], live), (prior, old)):
+                        self.assertEqual((at["domain"], at["document"], at["object_id"], at["kind"], at["path"]),
+                                         ("PCB", "p-b", key, head["type"], pcb.relative_to(stage).as_posix()))
+                        raw = pcb.read_bytes().split(b"\n")[at["line"]-1]
+                        raw_head, _, payload = raw.partition(b"||")
+                        self.assertEqual(json.loads(raw_head), head)
+                        self.assertEqual(json.loads(payload[:-1]), body)
+
+    def test_copper_same_kind_revisions_and_reused_key_in_other_documents_are_supported(self):
+        for first in (True, False):
+            with self.subTest(library_first=first):
+                stage, pcb = self.fixture(library_first=first)
+                silk = dict(layerId=4, width=6, startX=0, startY=2, endX=15, endY=2)
+                edit(pcb, "FOOTPRINT", BOTTOM, lambda rows: rows.extend((
+                    record("LAYER", ["LAYER", 4], dict(layerId=4, layerType="BOT_SILK", use=True)),
+                    record("LINE", "via:0", silk))))
+                unique_net = "证实的 NET 无焊盘"
+
+                def revise(rows):
+                    for kind, key, geometry in (("LINE", "track:0", dict(width=13)),
+                                                ("VIA", "via:0", dict(centerX=401))):
+                        head, body = next((h, b) for h, b in rows if h["id"] == key)
+                        self.assertEqual(head["type"], kind)
+                        # Writes are not in ticket order; a same-kind tombstone
+                        # and successive snapshots retain the existing replay.
+                        rows.extend(((head | {"ticket": 8310}, body | geometry | {"netName": unique_net}),
+                                     (head | {"ticket": 8300}, None),
+                                     (head | {"ticket": 8305}, body)))
+                    rows.append(record("NET", ["NET", unique_net], dict(retLine=True)))
+
+                edit(pcb, "PCB", "p-b", revise)
+                got = self.checked(stage)
+                self.assertEqual(got["status"], "SUPPORTED")
+                net, = [row for row in got["copper_net_evidence"] if row["net_name"] == unique_net]
+                self.assertEqual([(row["domain"], row["kind"]) for row in net["witnesses"]], [("PCB", "NET")])
+                loc = net["witnesses"][0]
+                self.assertEqual(loc["line"], location(pcb, "p-b", loc["object_id"]))
+
+    def test_retiring_the_earlier_copper_does_not_make_the_changed_kind_unambiguous(self):
+        stage, pcb = self.fixture()
+        body = dict(viaType="NORMAL", netName="A", centerX=430, centerY=310, holeDiameter=12, viaDiameter=24)
+        key = "track:1"
+        edit(pcb, "PCB", "p-b", lambda rows: rows.extend(((dict(type="LINE", id=key, ticket=8100), None),
+                                                         (dict(type="VIA", id=key, ticket=8101), body))))
+        got = self.checked(stage)
+        self.assertEqual(got["status"], "UNKNOWN")
+        self.assertEqual(got["issue"]["code"], "COPPER_LIFECYCLE")
+        self.assertEqual(got["issue"]["location"]["kind"], "VIA")
+        old, = got["issue"]["related"]
+        self.assertEqual((old["kind"], old["object_id"]), ("LINE", key))
+
+    def test_actual_routed_stage_blocks_cross_category_before_copy_without_a_net_table(self):
+        for earlier, current in (("LINE", "VIA"), ("VIA", "LINE")):
+            with self.subTest(earlier=earlier, current=current):
+                case = self.case
+                case.set_case(library_first=current == "VIA")
+                generate = case.generator
+                seen = []
+
+                class StopAtPreflight(Exception):
+                    pass
+
+                def observe(command):
+                    result = generate(command)
+                    if "--report" in command:
+                        stage = Path(command[command.index("--report")+1]).parent/"raw"
+                        pcb = stage/"b.epcb2"
+                        clean = self.checked(stage)
+                        self.assertEqual(clean["status"], "SUPPORTED")
+                        self.assertTrue(clean["copper_net_evidence"])
+                        self.assertTrue(all(s["kind"] == "PAD_NET" for e in clean["copper_net_evidence"] for s in e["witnesses"]))
+                        self.assertFalse((stage.parent/"project").exists())
+
+                        def change(rows):
+                            header, old = next((h,b) for h,b in rows if h["type"] == earlier)
+                            _, shape = next((h,b) for h,b in rows if h["type"] == current)
+                            rows.append((header | {"type": current, "ticket": 7100}, shape | {"netName": old["netName"]}))
+
+                        edit(pcb, "PCB", "p-b", change)
+                        check = self.checked(stage)
+                        self.assertEqual(check["status"], "UNKNOWN", check)
+                        self.assertEqual(check["issue"]["code"], "COPPER_LIFECYCLE")
+                        self.assertFalse((stage.parent/"project").exists())
+                        seen.append("preflight")
+                        raise StopAtPreflight
+                    if "--file" in command:
+                        seen.append("native-save")
+                    return result
+
+                with patch.object(case, "generator", side_effect=observe), self.assertRaises(StopAtPreflight):
+                    case.run_join(escape=None)
+                self.assertEqual(seen, ["preflight"])
+                self.assertFalse(case.final.exists())
+
     def test_net_cannot_promote_same_native_key_from_an_old_copper_category(self):
         name = "生命周期/独立网"
         key = board.normalized(json.dumps(["NET", name]))

@@ -153,6 +153,21 @@ class _Origins:
             raise _Unknown("NET_LIFECYCLE", "同一 PCB 原生行键曾跨图元类别；不能作为独立网证据",
                            active, related)
 
+    def check_copper_lifecycles(self, pcb):
+        # The admitted reader has already checked framing, scope and tickets.
+        # Its latest-row projection cannot erase a LINE/VIA identity conflict.
+        for (document, key), kinds in sorted(self.board_kinds.items()):
+            if document != pcb or not {"LINE", "VIA"} <= kinds.keys():
+                continue
+            active = self.on(pcb, key)
+            if active.kind in ("LINE", "VIA"):
+                first, other = active, kinds["VIA" if active.kind == "LINE" else "LINE"]
+            else:
+                # Another latest kind cannot serve as either copper witness.
+                first, other = kinds["LINE"], kinds["VIA"]
+            raise _Unknown("COPPER_LIFECYCLE", "同一 PCB 原生行键曾跨走线与通孔类别；铜对象身份不明",
+                           first, (other,))
+
 
 def _check_records(records, libraries, origins, pcb):
     def checked(check, rows, items, local_sample, document, code, message):
@@ -470,6 +485,7 @@ def _inspect(raw, entry, board_path, entry_path, outline, report):
         raise _Unknown("FOOTPRINT_DOMAIN", "独立封装解析没有得到受支持的同版原生记录", origins.on(pcb)) from None
     _check_records(records, libraries, origins, pcb)
     origins.check_net_lifecycles(pcb)
+    origins.check_copper_lifecycles(pcb)
     copper = _native_shapes(records, origins, pcb, frame)
     components, pads, pad_nets = _associations(records, libraries, origins, pcb, frame)
     report["copper_net_evidence"] = _copper_net_evidence(records, copper, pad_nets, origins, pcb)
