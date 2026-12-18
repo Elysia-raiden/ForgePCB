@@ -10,7 +10,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-from . import export_guard, index, nets, oscillator, placement, project, routing
+from . import export_coverage, export_guard, index, nets, oscillator, placement, project, routing
 from .project import snapshot
 from .probe import run
 
@@ -23,6 +23,8 @@ def export(args):
     except OSError:
         raise ValueError("导出路径不可用：原工程、工具目录或输出") from None
     options = {"drc": getattr(args, "drc", False), "ground": getattr(args, "ground", False)}
+    if options["ground"] and not options["drc"]:
+        raise ValueError("地铜计数需同一份 DRC 导出")
     frozen = export_guard.capture(root, "原始快照")
     if sum(key.lower().endswith(".eprj3") for key in frozen) != 1:
         raise ValueError("原始快照必须包含唯一 .eprj3 入口")
@@ -54,11 +56,12 @@ def export(args):
         if "forgepcb" in raw:
             raise ValueError("拒绝重封已有导出证据")
         sch, pcb, _ = nets.decode(payload)
+        count = export_coverage.ground_count(raw["value"]) if options["ground"] else None
         report = nets.check(sch, pcb, args.limit)
         if options["drc"]:
             report["native"] = nets.review(raw["value"]["drc"])
             if options["ground"]:
-                report["ground_fills"] = raw["value"]["groundFills"]
+                report["ground_fills"] = count
             report["status"] = ("PASS" if report["native"]["status"] == report["connectivity"] == "PASS"
                                 else "FAIL")
 
