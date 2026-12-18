@@ -491,7 +491,7 @@ class JLCAdapterTests(unittest.TestCase):
         return entry, board_source, page_source
 
     @staticmethod
-    def _attested_generation(*, page_id="p", revision="r1", duplicate=False):
+    def _attested_generation(*, page_id="p", revision="r1", duplicate=False, net_id=None):
         # 独立手录的合成审查材料：不扫描输入文件、不读取观察结果、不调用适配器摘要函数。
         # 明确指出低于父票据的当前 ATTR，并独立逐字面脚绑定 PAD_NET 与 WIRE。
         def witness(kind, key, body, ticket):
@@ -499,6 +499,7 @@ class JLCAdapterTests(unittest.TestCase):
             payload = ("" if body is None else encode(body)) + "|"
             return [kind, normalized, ticket, "a", sha256(payload.encode()).hexdigest()]
 
+        net_id = net_id or json.dumps(["p", WIRE], separators=(",", ":"))
         own = [
             "forgepcb-jlc-schematic-generation/1", PROJECT, revision, "p",
             witness("COMPONENT", SCH_ID, None, 90),
@@ -516,9 +517,9 @@ class JLCAdapterTests(unittest.TestCase):
                 witness("ATTR", PCB_ID+"e10", {"parentId": PCB_ID, "key": "Footprint", "value": "NEW-PKG"}, 10),
             ],
             [
-                ["01", json.dumps(["p", WIRE], separators=(",", ":")),
+                ["01", net_id,
                  witness("PAD_NET", ["PAD_NET", PCB_ID, "01", "e7"], {"padNet": "$3"}, 13)],
-                ["1", json.dumps(["p", WIRE], separators=(",", ":")),
+                ["1", net_id,
                  witness("PAD_NET", ["PAD_NET", PCB_ID, "1", "e8"], {"padNet": "$3"}, 14)],
             ]]
         h = sha256(json.dumps(own, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
@@ -688,6 +689,215 @@ class JLCAdapterTests(unittest.TestCase):
                 self.assertIsNone(rejected.logical)
                 self.assertIn("schematic_generation_binding_mismatch", {g.reason for g in rejected.gaps})
                 self.assertEqual(observe(items).status, "READ")
+
+    @staticmethod
+    def _new_wire(page_source, *, name="$3", current_key=WIRE, reverse=False):
+        # 明确退役旧的外置 NET；新外置行的票据比同名父行低，跨键没有排序意义。
+        records = [
+            ("WIRE", WIRE, None, 80),
+            ("WIRE", current_key, {"zIndex": 10}, 90),
+            ("ATTR", WIRE+"e7", None, 190),
+            ("ATTR", "current-wire-net", {"parentId": current_key, "key": "NET", "value": name}, 8),
+        ]
+        if reverse:
+            records.reverse()
+        return replace(page_source, raw=page_source.raw + "".join(row(*r) for r in records).encode())
+
+    @staticmethod
+    def _wire_witness(*, rebuilt_component=False, peer=False, declared_page=None):
+        """独立合成见证，按已知原件事先手录，不调用适配器的摘要函数或选取当前输入行。"""
+        def stamp(kind, key, raw_payload, ticket):
+            key = json.dumps(key, separators=(",", ":")) if type(key) is list else key
+            return [kind, key, ticket, "a", sha256(raw_payload.encode()).hexdigest()]
+
+        def commitment(value):
+            return sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+        page_id = "peer" if peer else "p"
+        name = "$peer" if peer else "$3"
+        uid = "new-owner" if rebuilt_component else UID
+        board_key = "peer-pcb" if peer else PCB_ID
+        board_body = ('{"x": 100, "y": 0, "angle": 0, "layerId": 1, "attrs": {"Unique ID": "'
+                      + uid + '"}}|' if peer else
+                      '{"x": 12.5, "y": -10, "angle": 15.625, "layerId": 2, "attrs": {"Unique ID": "'
+                      + uid + '", "Channel ID": "$1I9"}}|')
+        tomb = stamp("WIRE", WIRE, "|", 80)
+        generation = commitment(["forgepcb-jlc-wire-epoch/1", page_id, WIRE, tomb])
+        net_id = json.dumps([page_id, WIRE, generation], separators=(",", ":"))
+        endpoints = (("01", "p1", 21), ("1", "p2", 22)) if peer else (("01", "e7", 13), ("1", "e8", 14))
+        attested = ["forgepcb-jlc-wire-generation/1", PROJECT, "r1", page_id,
+                    tomb, stamp("WIRE", WIRE, '{"zIndex": 10}|', 90),
+                    stamp("ATTR", "current-wire-net", '{"parentId": "'+WIRE+'", "key": "NET", "value": "'
+                          + name+'"}|', 8),
+                    "board-id", stamp("NET", ["NET", name], '{"retLine": true}|', 45 if peer else 12),
+                    [[uid, pin, page_id,
+                      stamp("COMPONENT", SCH_ID, '{"x": 10, "y": -20, "rotation": 90}|',
+                            91 if rebuilt_component else 2),
+                      stamp("COMPONENT", board_key, board_body, 18 if peer else 9),
+                      stamp("PAD_NET", ["PAD_NET", board_key, pin, local], '{"padNet": "'+name+'"}|', ticket)]
+                     for pin, local, ticket in endpoints]]
+        return net_id, {"page_id": declared_page or page_id, "wire_id": WIRE,
+                        "ownership_sha256": commitment(attested)}
+
+    @staticmethod
+    def _wire_inventory(receipt, *, comp=None, peer=False):
+        if comp is None:
+            value = json.loads(expected_pins().raw)
+            value.update(format="forgepcb-jlc-pin-inventory-v2", schematic_generations=[])
+        else:
+            value = json.loads(comp.raw)
+            if peer:
+                value["components"].append(PIN_RECORD)
+        value["schematic_wire_generations"] = [receipt]
+        return artifact(encode(value).encode(), location="独立当代线网归属.json")
+
+    def test_same_wire_key_tombstone_never_inherits_legacy_net_even_with_high_attr_ticket(self):
+        for original, pins in ((files(), expected_pins()), (self._life_case(), self._attested_generation())):
+            entry, pcb, sch = original
+            self.assertEqual(observe(original, LOGICAL, pins=pins).status, "READ")
+            before = observe(original)
+            tomb = row("WIRE", WIRE, None, 80)
+            live = row("WIRE", WIRE, {"zIndex": 10}, 90)
+            old = row("ATTR", WIRE+"e7", {"parentId": WIRE, "key": "NET", "value": "$3"}, 990)
+            for extra in (tomb+live, live+tomb, old+live+tomb, tomb+live+old):
+                with self.subTest(order=extra):
+                    items = entry, pcb, replace(sch, raw=sch.raw+extra.encode())
+                    observed = observe(items, LOGICAL, pins=pins)
+                    self.assertEqual(observed.status, "UNKNOWN")
+                    self.assertIsNone(observed.logical)
+                    wire_gap = [g for g in observed.gaps if g.reason == "unproven_wire_generation"]
+                    self.assertEqual({g.native_id for g in wire_gap}, {WIRE, WIRE+"e7"})
+                    self.assertTrue(all(g.locator.startswith(sch.location+":") for g in wire_gap))
+                    self.assertNotIn("orphan_or_duplicate_attribute", {g.reason for g in observed.gaps})
+                    after = observe(items)
+                    self.assertEqual((after.status, after.placements, after.gaps), ("READ", before.placements, ()))
+            ordinary = entry, pcb, replace(sch, raw=sch.raw+(old+live).encode())
+            updated = observe(ordinary, LOGICAL, pins=pins)
+            self.assertEqual(updated.status, "READ")
+            self.assertEqual(updated.logical.nets, {json.dumps(["p", WIRE], separators=(",", ":")): "$3"})
+
+    def test_wire_equal_ticket_or_kind_collision_blocks_logical_only(self):
+        entry, pcb, sch = files()
+        live = row("WIRE", WIRE, {"zIndex": 10}, 90)
+        equal = row("WIRE", WIRE, None, 90)
+        for extra, reason in ((live+doc("SCH_PAGE", "p", "different")+equal, "conflicting_ticket"),
+                              (equal+row("COMPONENT", WIRE, {"x": 10, "y": -20}, 91),
+                               "wire_record_kind_collision")):
+            with self.subTest(reason=reason):
+                items = entry, pcb, replace(sch, raw=sch.raw+extra.encode())
+                logic = observe(items, LOGICAL)
+                self.assertEqual(logic.status, "UNKNOWN")
+                self.assertIn(reason, {g.reason for g in logic.gaps})
+                self.assertEqual(observe(items).status, "READ")
+
+    def test_independent_current_wire_approval_and_explicit_different_key_are_usable(self):
+        entry, pcb, sch = files()
+        legacy_key = json.dumps(["p", WIRE], separators=(",", ":"))
+        net_id, receipt = self._wire_witness()
+        for reverse in (False, True):
+            current = entry, pcb, self._new_wire(sch, reverse=reverse)
+            result = observe(current, LOGICAL, pins=self._wire_inventory(receipt))
+            self.assertEqual((result.status, result.gaps), ("READ", ()))
+            self.assertNotEqual(net_id, legacy_key)
+            self.assertEqual(result.logical.nets, {net_id: "$3"})
+            component, = result.logical.components
+            self.assertEqual({number: pin.net_id for number, pin in component.pins.items()},
+                             {"01": net_id, "1": net_id})
+            # 只换当前证据不足的来源，不得把重新包装当独立确认。
+            unverified = observe(current, LOGICAL, pins=self._wire_inventory(receipt), binding=bind(current))
+            self.assertIn("untrusted_pin_inventory_bytes", {g.reason for g in unverified.gaps})
+            self.assertIsNone(unverified.logical)
+            new_key = "fresh-wire"
+            replaced = observe((entry, pcb, self._new_wire(sch, current_key=new_key, reverse=reverse)), LOGICAL)
+            self.assertEqual(replaced.status, "READ")
+            self.assertEqual(replaced.logical.nets, {json.dumps(["p", new_key], separators=(",", ":")): "$3"})
+
+    def test_rebuilt_component_old_v2_approval_cannot_bless_a_different_wire_epoch(self):
+        entry, pcb, sch = self._life_case()
+        net, receipt = self._wire_witness(rebuilt_component=True)
+        current = entry, pcb, self._new_wire(sch, reverse=True)
+        old = observe(current, LOGICAL, pins=self._wire_inventory(receipt, comp=self._attested_generation()))
+        self.assertEqual(old.status, "UNKNOWN")
+        self.assertIsNone(old.logical)
+        self.assertIn("schematic_generation_binding_mismatch", {g.reason for g in old.gaps})
+        self.assertNotIn("schematic_wire_generation_binding_mismatch", {g.reason for g in old.gaps})
+        new = observe(current, LOGICAL, pins=self._wire_inventory(
+            receipt, comp=self._attested_generation(net_id=net)))
+        self.assertEqual((new.status, new.gaps), ("READ", ()))
+        self.assertEqual(new.logical.nets, {net: "$3"})
+
+    def test_wire_proof_checks_real_net_attribute_pcb_net_and_every_string_pad(self):
+        entry, pcb, sch = files()
+        sch = self._new_wire(sch)
+        _, receipt = self._wire_witness()
+        pins = self._wire_inventory(receipt)
+        changes = (
+            (pcb.raw, sch.raw + row("WIRE", WIRE, {"zIndex": 77}, 95).encode()),
+            (pcb.raw, sch.raw.replace(b"current-wire-net", b"copied-net-attribute")),
+            (pcb.raw + row("NET", ["NET", "$3"], {"retLine": False}, 100).encode(), sch.raw),
+            (pcb.raw + row("PAD_NET", ["PAD_NET", PCB_ID, "01", "e7"], {"padNet": "$3", "attrsMap": {}}, 99)
+             .encode(), sch.raw),
+            (pcb.raw + row("NET", ["NET", "changed"], {"retLine": True}, 66).encode()
+             + row("PAD_NET", ["PAD_NET", PCB_ID, "01", "e7"], {"padNet": "changed"}, 99).encode(),
+             sch.raw + (row("WIRE", "changed-wire", {"zIndex": 11}, 66) + attr("changed-wire", "NET", "changed", 67))
+             .encode()),
+        )
+        for pcb_raw, sch_raw in changes:
+            with self.subTest(expected="changed native evidence"):
+                items = entry, replace(pcb, raw=pcb_raw), replace(sch, raw=sch_raw)
+                result = observe(items, LOGICAL, pins=pins)
+                self.assertEqual((result.status, result.logical), ("UNKNOWN", None))
+                self.assertIn("schematic_wire_generation_binding_mismatch", {g.reason for g in result.gaps})
+                self.assertEqual(observe(items).status, "READ")
+
+        empty = replace(pcb, raw=pcb.raw + (row("PAD_NET", ["PAD_NET", PCB_ID, "01", "e7"], None, 100)
+                                          + row("PAD_NET", ["PAD_NET", PCB_ID, "1", "e8"], None, 100)).encode())
+        no_refs = observe((entry, empty, sch), LOGICAL, pins=pins)
+        self.assertEqual((no_refs.status, no_refs.logical), ("UNKNOWN", None))
+        self.assertIn("wire_generation_endpoints_unknown", {g.reason for g in no_refs.gaps})
+        same_origin = replace(pins, location=sch.location)
+        not_independent = observe((entry, pcb, sch), LOGICAL, pins=same_origin)
+        self.assertIn("pin_inventory_not_independent", {g.reason for g in not_independent.gaps})
+        self.assertIsNone(not_independent.logical)
+        wrong_doc = self._wire_witness(declared_page="alien")[1]
+        wrong_scope = observe((entry, pcb, sch), LOGICAL, pins=self._wire_inventory(wrong_doc))
+        self.assertIn("unused_schematic_wire_generation_evidence", {g.reason for g in wrong_scope.gaps})
+        self.assertIsNone(wrong_scope.logical)
+
+    def test_same_wire_key_on_another_page_does_not_revoke_unaffected_component_approval(self):
+        entry, pcb, first = self._life_case()
+        header = json.loads(entry.raw)
+        header["profile"]["sheets"]["peer"] = {}
+        entry = replace(entry, raw=encode(header).encode())
+        original_wire = row("WIRE", WIRE, {"zIndex": 10}, 6) + attr(WIRE, "NET", "$peer", 7)
+        peer = artifact((page("peer", "独立页", "J4", "$peer", None)+original_wire).encode(),
+                        location="页 peer.esch2")
+        peer = self._new_wire(peer, name="$peer")
+        peer_pcb = (row("COMPONENT", "peer-pcb", dict(x=100, y=0, angle=0, layerId=1,
+                   attrs={"Unique ID": UID}), 18)
+                    + attr("peer-pcb", "Footprint", "PKG-8", 19)
+                    + attr("peer-pcb", "Designator", "J4", 20)
+                    + row("NET", ["NET", "$peer"], {"retLine": True}, 45)
+                    + row("PAD_NET", ["PAD_NET", "peer-pcb", "01", "p1"], {"padNet": "$peer"}, 21)
+                    + row("PAD_NET", ["PAD_NET", "peer-pcb", "1", "p2"], {"padNet": "$peer"}, 22))
+        pcb = replace(pcb, raw=pcb.raw+peer_pcb.encode())
+        items = entry, pcb, first, peer
+        net_id, receipt = self._wire_witness(peer=True)
+        old_component = self._attested_generation()
+        inventory = self._wire_inventory(receipt, comp=old_component, peer=True)
+        verified = observe(items, LOGICAL, pins=inventory)
+        self.assertEqual((verified.status, verified.gaps), ("READ", ()))
+        self.assertEqual(verified.logical.nets,
+                         {json.dumps(["p", WIRE], separators=(",", ":")): "$3", net_id: "$peer"})
+        self.assertEqual({p.page_id: p.native_id for p in verified.logical.components},
+                         {"p": "new-owner", "peer": UID})
+        wrong_doc = self._wire_witness(peer=True, declared_page="p")[1]
+        wrong = observe(items, LOGICAL, pins=self._wire_inventory(wrong_doc, comp=old_component, peer=True))
+        missing = [g for g in wrong.gaps if g.reason == "unproven_wire_generation"]
+        self.assertTrue(missing)
+        self.assertTrue(all(g.locator.startswith(peer.location+":") for g in missing))
+        self.assertIsNone(wrong.logical)
+        self.assertEqual(observe(items).status, "READ")
 
     def test_dangling_attrs_unresolved_nets_and_missing_identity_are_not_guessed(self):
         items = files()
