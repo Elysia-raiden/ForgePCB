@@ -105,6 +105,7 @@ class _Origins:
     def __init__(self, raw, path):
         self.path = path
         self.lines, self.headers, self.active = {}, {}, {}
+        self.board_kinds = {}
         scope = _At(path)
         for number, text in enumerate(raw.decode("utf-8-sig").split("\n"), 1):
             if not text.strip():
@@ -126,8 +127,11 @@ class _Origins:
                     key = board.normalized(key)
                     here = _At(path, number, scope.domain, scope.document, kind, key)
                     ticket, index = head.get("ticket"), (scope.document, key)
-                    if type(ticket) is int and (index not in self.active or ticket > self.active[index][0]):
-                        self.active[index] = ticket, here
+                    if type(ticket) is int:
+                        if scope.domain == "PCB":
+                            self.board_kinds.setdefault(index, {}).setdefault(kind, here)
+                        if index not in self.active or ticket > self.active[index][0]:
+                            self.active[index] = ticket, here
             except _NATIVE_ERRORS:
                 pass  # still retain the line; this pass does not approve any record
             finally:
@@ -136,6 +140,18 @@ class _Origins:
     def on(self, document, key=None):
         header = self.headers.get(document, _At(self.path, document=document))
         return self.active.get((document, key), (0, header))[1]
+
+    def check_net_lifecycles(self, pcb):
+        # Called only after authoritative framing, scope, ticket uniqueness and
+        # tombstone replay succeeded. The latest-row projection alone cannot
+        # prove an identity was always an independent net or pad association.
+        for (document, key), kinds in sorted(self.board_kinds.items()):
+            if document != pcb or len(kinds) == 1 or not kinds.keys() & {"NET", "PAD_NET"}:
+                continue
+            active = self.on(pcb, key)
+            related = tuple(kinds[kind] for kind in sorted(kinds) if kind != active.kind)
+            raise _Unknown("NET_LIFECYCLE", "同一 PCB 原生行键曾跨图元类别；不能作为独立网证据",
+                           active, related)
 
 
 def _check_records(records, libraries, origins, pcb):
@@ -215,6 +231,7 @@ def _layer_and_frame(records, outline, origins, pcb):
 
 def _native_shapes(records, origins, pcb, frame):
     # Routed shapes in this scope are candidates, not proved clear copper.
+    copper = []
     for kind, coords, sizes in (
         ("LINE", ("startX", "startY", "endX", "endY"), ("width",)),
         ("VIA", ("centerX", "centerY"), ("holeDiameter", "viaDiameter")),
@@ -232,7 +249,7 @@ def _native_shapes(records, origins, pcb, frame):
                 raise _Unknown("COPPER_GEOMETRY", "现有走线或通孔没有受支持的原生几何",
                                origins.on(pcb, key)) from None
             try:
-                native_poses._text(row["netName"])
+                name = native_poses._text(row["netName"])
             except _NATIVE_ERRORS:
                 raise _Unknown("COPPER_NET", "现有走线或通孔没有明确的原生网名；不能判定网归属",
                                origins.on(pcb, key)) from None
@@ -240,6 +257,53 @@ def _native_shapes(records, origins, pcb, frame):
                    for x, y in zip(location[::2], location[1::2])):
                 raise _Unknown("COPPER_BOUNDARY", "现有走线端点或通孔中心不属于该原生板框",
                                origins.on(pcb, key))
+            copper.append((key, name))
+    return copper
+
+
+_NET_FLAGS = ("retLine", "isPositiveNet")
+_NET_LABELS = ("netType", "differentialName", "equalLengthGroupName")
+_NET_FIELDS = {*_NET_FLAGS, *_NET_LABELS, "specialColor"}
+
+
+def _net_declaration(key, body):
+    # TNet fields: https://prodocs.lceda.cn/en/format/primitives/pcb/net/
+    # Retain already supported sparse declarations; still require recognized
+    # payload evidence and the published value type for every supplied setting.
+    # Legacy empty association slots are checked by _check_pcb_records.
+    ident = board.decode(key)
+    color = body.get("specialColor")
+    if (type(ident) is not list or len(ident) != 2 or ident[0] != "NET"
+            or not body.keys() & _NET_FIELDS
+            or any(k in body and type(body[k]) is not bool for k in _NET_FLAGS)
+            or any(body.get(k) is not None and type(body[k]) is not str for k in _NET_LABELS)
+            or (color is not None and
+                (type(color) is not str or not re.fullmatch(r"(?:#[0-9A-Fa-f]{6})?", color)))):
+        raise ValueError
+    return "" if ident[1] == "" else native_poses._text(ident[1])
+
+
+def _copper_net_evidence(records, copper, pad_nets, origins, pcb):
+    # The active PCB NET id is a declaration, not a connection. An independently
+    # bound PAD_NET can witness the same name even when the NET table is partial.
+    # Neither LINE nor VIA is a source for itself or other copper on that net.
+    declared = {}
+    for key in sorted(records["NET"]):
+        try:
+            name = _net_declaration(key, records["NET"][key])
+        except _NATIVE_ERRORS:
+            raise _Unknown("NET_EVIDENCE", "PCB NET 声明的原生网身份或设置值无效",
+                           origins.on(pcb, key)) from None
+        if name:  # default/no-net settings do not witness a named net
+            declared[name] = origins.on(pcb, key)
+    used = set()
+    for key, name in copper:
+        if name not in declared and name not in pad_nets:
+            raise _Unknown("COPPER_NET_UNPROVEN", "现有走线或通孔网名未由本板有效 NET 或已绑定 PAD_NET 独立证实",
+                           origins.on(pcb, key))
+        used.add(name)
+    return [{"net_name": name, "witnesses": [asdict(group[name]) for group in (declared, pad_nets) if name in group]}
+            for name in sorted(used)]
 
 
 def _template(library, layer, uid, origins):
@@ -340,7 +404,7 @@ def _associations(records, libraries, origins, pcb, frame):
                             raise _Unknown("PAD_BOUNDARY", "按本板实例位姿关联的矩形焊盘不能确认为板框内",
                                            origins.on(pcb, key), (origins.on(uid, local_id),)) from None
                 owners[key] = pads
-    actual = set()
+    actual, pad_nets = set(), {}
     for key, row in records["PAD_NET"].items():
         try:
             tag, owner, pin, local = board.decode(key)
@@ -354,11 +418,19 @@ def _associations(records, libraries, origins, pcb, frame):
             raise _Unknown("PAD_NET_OWNER", "PAD_NET 未唯一绑定本板组件及其封装中的精确字符串脚号、局部焊盘",
                            origins.on(pcb, key)) from None
         actual.add((owner, pin))
+        if row["padNet"]:
+            try:
+                name = native_poses._text(row["padNet"])
+            except _NATIVE_ERRORS:
+                raise _Unknown("PAD_NET_EVIDENCE", "已绑定焊盘没有明确的原生网名",
+                               origins.on(pcb, key)) from None
+            if name not in pad_nets or key < pad_nets[name]:
+                pad_nets[name] = key
     for owner, items in owners.items():
         if any((owner, pin) not in actual for pin in items):
             raise _Unknown("PAD_NET_COVERAGE", "本板 PAD_NET 未覆盖当前封装的物理端点；不能从设计补齐",
                            origins.on(pcb, owner))
-    return len(owners), len(actual)
+    return len(owners), len(actual), {name: origins.on(pcb, key) for name, key in pad_nets.items()}
 
 
 def _inspect(raw, entry, board_path, entry_path, outline, report):
@@ -397,8 +469,10 @@ def _inspect(raw, entry, board_path, entry_path, outline, report):
     except _NATIVE_ERRORS:
         raise _Unknown("FOOTPRINT_DOMAIN", "独立封装解析没有得到受支持的同版原生记录", origins.on(pcb)) from None
     _check_records(records, libraries, origins, pcb)
-    _native_shapes(records, origins, pcb, frame)
-    components, pads = _associations(records, libraries, origins, pcb, frame)
+    origins.check_net_lifecycles(pcb)
+    copper = _native_shapes(records, origins, pcb, frame)
+    components, pads, pad_nets = _associations(records, libraries, origins, pcb, frame)
+    report["copper_net_evidence"] = _copper_net_evidence(records, copper, pad_nets, origins, pcb)
     report["coverage"] = dict(components=components, linked_pads=pads, library_footprints=len(libraries))
 
 
@@ -406,7 +480,8 @@ def preflight(stage, *, outline):
     """Inspect only the explicit stage directory and its caller-held outline.
 
     The outline supplies independent width/height in mil. SUPPORTED only
-    recognizes this native representation and its local associations; it
+    recognizes this native representation and its local associations. Net
+    witnesses confirm a native name, not connectivity or clearance. This
     neither grants writes nor accepts the physical board. UNKNOWN reports a
     first blocker, not exhaustive diagnostics.
     """
@@ -436,6 +511,7 @@ def preflight(stage, *, outline):
         except (OSError, ValueError):
             report.pop("coverage", None)
             report.pop("ground", None)
+            report.pop("copper_net_evidence", None)
             raise _Unknown("STAGE_DRIFT", "读取前后的 stage 路径、入口或板文件原字节不一致",
                            _At(pcb_path)) from None
         if issue is None:

@@ -115,6 +115,7 @@ class PCBPreflightTests(unittest.TestCase):
                         through = [body["netName"] for head, body in board_doc if head["type"] == "VIA"]
                         self.assertTrue(through)
                         self.assertTrue(all(type(name) is str and name for name in through))
+                        self.assertFalse(any(head["type"] == "NET" for head, _ in board_doc))
                         with patch.object(pcb_preflight, "_read", wraps=pcb_preflight._read) as read:
                             got = self.checked(raw)
                         self.assertEqual([call.args[1] for call in read.call_args_list],
@@ -122,6 +123,13 @@ class PCBPreflightTests(unittest.TestCase):
                         self.assertFalse(saved.exists())
                         self.assertEqual(got["sources"], {name: before[name] for name in ("b.epcb2", "synthetic.eprj3")})
                         self.assertEqual(got["coverage"], dict(components=4, linked_pads=8, library_footprints=4))
+                        for net in got["copper_net_evidence"]:
+                            witness, = net["witnesses"]
+                            self.assertEqual((witness["domain"], witness["kind"]), ("PCB", "PAD_NET"))
+                            self.assertEqual(witness["line"], location(raw/"b.epcb2", "p-b", witness["object_id"]))
+                            _, row = next((head, body) for head, body in board_doc
+                                          if board.normalized(head["id"]) == witness["object_id"])
+                            self.assertEqual(row["padNet"], net["net_name"])
                         self.assertEqual(got["ground"], dict(status="NOT_GENERATED_IN_STAGE", boundaries=0, filled=0))
                         before_copy.append(got["status"])
                         phases.append("preflight")
@@ -231,6 +239,194 @@ class PCBPreflightTests(unittest.TestCase):
                 else:
                     self.blocked(stage, pcb, "COPPER_NET", domain="PCB", document="p-b", key="via:0", kind="VIA")
 
+    def test_actual_generated_stage_rejects_one_unregistered_through_via_before_copy(self):
+        case = self.case
+        case.set_case(library_first=True)
+        generate = case.generator
+        phases = []
+
+        class StopAtPreflight(Exception):
+            pass
+
+        def observe(command):
+            result = generate(command)
+            if "--report" in command:
+                stage = Path(command[command.index("--report")+1]).parent/"raw"
+                pcb = stage/"b.epcb2"
+                self.assertFalse((stage.parent/"project").exists())
+                self.assertEqual(self.checked(stage)["status"], "SUPPORTED")
+                keys = []
+
+                def change(rows):
+                    key, body = next((h["id"], b) for h, b in rows if h["type"] == "VIA")
+                    keys.append(key)
+                    body["netName"] = "unregistered-native-net"
+
+                edit(pcb, "PCB", "p-b", change)
+                self.blocked(stage, pcb, "COPPER_NET_UNPROVEN", domain="PCB", document="p-b",
+                             key=keys[0], kind="VIA")
+                self.assertFalse((stage.parent/"project").exists())
+                phases.append("preflight")
+                raise StopAtPreflight
+            elif "--file" in command:
+                phases.append("native-save")
+            return result
+
+        with patch.object(case, "generator", side_effect=observe), self.assertRaises(StopAtPreflight):
+            case.run_join(escape=None)
+        self.assertEqual(phases, ["preflight"])
+        self.assertFalse(case.final.exists())
+
+    def test_exact_copper_names_require_board_net_or_bound_pad_not_a_complete_net_table(self):
+        stage, pcb = self.fixture()
+        # A valid declaration with no attached pad is enough to identify a name,
+        # but not to prove that the resulting copper is connected to anything.
+        def declared(rows):
+            rows.extend((record("NET", ["NET", "aux/唯一"], {"retLine": True}),
+                         record("NET", ["NET", "A"], {"specialColor": "#0000aa"}),
+                         record("NET", ["NET", ""], {"retLine": False})))
+            next(b for h, b in rows if h["id"] == "via:0")["netName"] = "aux/唯一"
+
+        edit(pcb, "PCB", "p-b", declared)
+        report = self.checked(stage)
+        self.assertEqual(report["status"], "SUPPORTED")
+        found = {row["net_name"]: row["witnesses"] for row in report["copper_net_evidence"]}
+        self.assertEqual(set(found), {"A", "B", "aux/唯一"})
+        self.assertEqual([w["kind"] for w in found["A"]], ["NET", "PAD_NET"])
+        self.assertEqual([w["kind"] for w in found["B"]], ["PAD_NET"])
+        self.assertEqual([w["kind"] for w in found["aux/唯一"]], ["NET"])
+        for witnesses in found.values():
+            for witness in witnesses:
+                self.assertEqual(witness["line"], location(pcb, "p-b", witness["object_id"]))
+                self.assertEqual(witness["path"], pcb.relative_to(stage).as_posix())
+        self.assertIn("design_conformance_and_electrical_connectivity", report["unverified"])
+
+    def test_copper_cannot_witness_itself_with_another_track_via_or_retired_net(self):
+        for case in ("line-alone", "same-name-line-via", "case-changed", "retired-net"):
+            with self.subTest(case=case):
+                stage, pcb = self.fixture()
+                name = "a" if case == "case-changed" else "not-in-pcb-declarations"
+
+                def vary(rows):
+                    if case in ("line-alone", "same-name-line-via"):
+                        next(b for h, b in rows if h["id"] == "track:0")["netName"] = name
+                    if case != "line-alone":
+                        next(b for h, b in rows if h["id"] == "via:0")["netName"] = name
+                    if case == "retired-net":
+                        head, payload = record("NET", ["NET", name], {"retLine": True})
+                        rows.extend(((head | {"ticket": 8999}, payload), record("NET", ["NET", name], None)))
+
+                edit(pcb, "PCB", "p-b", vary)
+                kind, key = ("LINE", "track:0") if case in ("line-alone", "same-name-line-via") else ("VIA", "via:0")
+                got = self.blocked(stage, pcb, "COPPER_NET_UNPROVEN", domain="PCB", document="p-b", key=key, kind=kind)
+                self.assertNotIn("copper_net_evidence", got)
+
+    def test_wrong_domain_or_conflicting_declaration_is_not_independent_evidence(self):
+        ghost = "extra-net"
+        for case, kind, key0, code in (
+            ("wrong-kind-id", "NET", ["LINE", ghost], "NET_EVIDENCE"),
+            ("contradictory-declaration", "NET", ["NET", ghost], "PCB_OBJECT_UNKNOWN"),
+            ("local-library", "NET", ["NET", ghost], "FOOTPRINT_OBJECT_UNKNOWN"),
+            ("unowned-pad", "PAD_NET", ["PAD_NET", "unowned", "01", "e6"], "PAD_NET_OWNER"),
+        ):
+            with self.subTest(case=case):
+                stage, pcb = self.fixture()
+                edit(pcb, "PCB", "p-b", lambda doc: next(b for h, b in doc if h["id"] == "via:0").update(netName=ghost))
+                body = {"retLine": True}
+                if case == "contradictory-declaration":
+                    body["net"] = "A"
+                elif case == "local-library":
+                    body["isPositiveNet"] = False
+                elif case == "unowned-pad":
+                    body = {"padNet": ghost}
+                domain, document = ("FOOTPRINT", BOTTOM) if case == "local-library" else ("PCB", "p-b")
+                edit(pcb, domain, document, lambda doc: doc.append(record(kind, key0, body)))
+                key = board.normalized(json.dumps(key0))
+                got = self.blocked(stage, pcb, code, domain=domain, document=document, key=key, kind=kind)
+                self.assertNotIn("copper_net_evidence", got)
+
+    def test_net_cannot_promote_same_native_key_from_an_old_copper_category(self):
+        name = "生命周期/独立网"
+        key = board.normalized(json.dumps(["NET", name]))
+        for library_first in (False, True):
+            for on_disk_latest_first in (False, True):
+                with self.subTest(library_first=library_first, on_disk_latest_first=on_disk_latest_first):
+                    stage, pcb = self.fixture(library_first=library_first)
+                    old = (dict(type="LINE", id=key, ticket=7899),
+                           dict(netName=name, layerId=1, width=2, startX=100, startY=100, endX=105, endY=100))
+                    live = (dict(type="NET", id=key, ticket=7901), {"retLine":True})
+                    rows = (live, old) if on_disk_latest_first else (old, live)
+
+                    def vary(doc):
+                        next(b for h,b in doc if h["id"]=="via:0")["netName"] = name
+                        doc[1:1] = rows
+
+                    edit(pcb,"PCB","p-b",vary)
+                    report = self.checked(stage)
+                    self.assertEqual(report["status"],"UNKNOWN")
+                    self.assertEqual(report["issue"]["code"],"NET_LIFECYCLE")
+                    self.assertNotIn("copper_net_evidence",report)
+                    at = report["issue"]["location"]
+                    earlier, = report["issue"]["related"]
+                    for location, kind, ticket in ((at,"NET",7901),(earlier,"LINE",7899)):
+                        self.assertEqual((location["kind"],location["object_id"],location["document"],
+                                          location["domain"],location["path"]),
+                                         (kind,key,"p-b","PCB",pcb.relative_to(stage).as_posix()))
+                        header = pcb.read_bytes().splitlines()[location["line"]-1].partition(b"||")[0]
+                        self.assertEqual(json.loads(header),dict(type=kind,id=key,ticket=ticket))
+
+    def test_pad_net_proof_also_rejects_a_repurposed_copper_row_identity(self):
+        stage, pcb = self.fixture()
+        def vary(doc):
+            real, = [(h,b) for h,b in doc if h["type"]=="PAD_NET" and b.get("padNet")=="GND"
+                     and json.loads(h["id"])[1]==PAD_OWNER]
+            header, body = real
+            doc.extend(((header | {"type":"VIA","ticket":7804}, dict(netName="GND", centerX=400, centerY=310,
+                        holeDiameter=12, viaDiameter=24, viaType="NORMAL")),
+                        (header | {"ticket":7805}, body)))
+        edit(pcb,"PCB","p-b",vary)
+        got = self.checked(stage)
+        self.assertEqual(got["issue"]["code"],"NET_LIFECYCLE")
+        self.assertEqual(got["issue"]["location"]["kind"],"PAD_NET")
+        related, = got["issue"]["related"]
+        self.assertEqual(related["kind"],"VIA")
+        self.assertEqual(related["object_id"],got["issue"]["location"]["object_id"])
+        self.assertNotIn("copper_net_evidence",got)
+
+    def test_active_declaration_requires_valid_native_settings_but_updates_remain_supported(self):
+        name = "独立 网:正例"
+        key = board.normalized(json.dumps(["NET",name]))
+        for bad in ({}, {"retLine":"not-a-flag"}, {"retLine":1}, {"isPositiveNet": "false"},
+                    {"specialColor":"#xx1234"}, {"netType":{}}, {"differentialName":[]},
+                    {"equalLengthGroupName":42}):
+            with self.subTest(bad=bad):
+                stage,pcb = self.fixture()
+                def vary(doc):
+                    next(b for h,b in doc if h["id"]=="via:0")["netName"] = name
+                    doc.append(record("NET", ["NET",name],bad))
+                edit(pcb,"PCB","p-b",vary)
+                result = self.blocked(stage,pcb,"NET_EVIDENCE",domain="PCB",document="p-b",key=key,kind="NET")
+                self.assertNotIn("copper_net_evidence",result)
+
+        for library_first in (False,True):
+            stage,pcb = self.fixture(library_first=library_first)
+            def vary(doc):
+                next(b for h,b in doc if h["id"]=="via:0")["netName"] = name
+                head,body = record("NET",["NET",name],dict(netType=None,specialColor="#00aA00",
+                                     retLine=True,differentialName=None,isPositiveNet=False,
+                                     equalLengthGroupName="exact",componentId="",primitiveId="",net=""))
+                # Native ticket order, independent of the physical file order.
+                doc[1:1] = ((head,body),(head | {"ticket":8998},dict(retLine=False)),
+                            (head | {"ticket":8999},None))
+            edit(pcb,"PCB","p-b",vary)
+            got = self.checked(stage)
+            self.assertEqual(got["status"],"SUPPORTED",got)
+            witness, = next(r["witnesses"] for r in got["copper_net_evidence"] if r["net_name"]==name)
+            self.assertEqual((witness["kind"],witness["object_id"],witness["line"]),
+                             ("NET",key,location(pcb,"p-b",key)))
+            self.assertEqual(json.loads(pcb.read_bytes().splitlines()[witness["line"]-1].partition(b"||")[0])
+                             ["ticket"],9000)
+
     def test_stage_associations_do_not_borrow_other_owners_or_footprint_pads(self):
         for case in ("parent", "footprint", "pad-local", "pad-string", "pad-owner", "pad-missing",
                      "pad-layer", "pad-position", "device-domain"):
@@ -301,6 +497,7 @@ class PCBPreflightTests(unittest.TestCase):
                 self.assertEqual(result["issue"]["code"], "STAGE_DRIFT")
                 self.assertNotIn("coverage", result)
                 self.assertNotIn("ground", result)
+                self.assertNotIn("copper_net_evidence", result)
         stage, _ = self.fixture()
         (stage/"second.epcb2").write_bytes(b"not the board")
         with patch.object(pcb_preflight, "_read") as native:
