@@ -13,7 +13,7 @@ import tempfile
 from threading import Lock
 from typing import Callable
 
-from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing
+from . import board, build_binding, build_routing, clearance, emit, export_coverage, grid, ground_role, mechanical, native_pour, nets, pour_evidence, project, routing, symbol_source
 from .probe import run
 
 
@@ -136,7 +136,7 @@ def _schematic_tip(pose, at):
     return [_js_round(value) / 1000 for value in scaled]
 
 
-def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan):
+def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan, symbol_plan=None):
     geometry = _generator_json(raw, "geometry")
 
     def require(condition, path, reason):
@@ -236,6 +236,8 @@ def _generator_geometry(raw, *, two_sided_smd, design, circuit, emit_plan):
     # complete endpoint inventory is exact irrespective of row/part order.
     require(seen_refs == expected.keys() and all(observed[ref] == pins.keys() for ref, (_, _, pins, _) in expected.items()),
             "parts.pins", "未齐套覆盖独立定位器件和逐脚清单")
+    if symbol_plan is not None:
+        symbol_source.verify(symbol_plan, raw)
     for path, pin, net, pose in pending_tips:
         observed_net = pin.get("net")
         if net not in (None, ""):
@@ -474,12 +476,14 @@ def _generator_report(path):
 
 
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
-             *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None):
+             *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None,
+             _symbol_plan=None):
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
     geometry = _generator_geometry(_generator_run([*build, str(tmp/"shape.json"), "--geometry"], "geometry"),
-                                   two_sided_smd=two_sided_smd, design=design, circuit=circuit, emit_plan=emit_plan)
+                                   two_sided_smd=two_sided_smd, design=design, circuit=circuit, emit_plan=emit_plan,
+                                   symbol_plan=_symbol_plan)
     capability = {}
     if two_sided_smd:
         # Reconcile actual world pads against independently frozen design
@@ -491,7 +495,10 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
             raise ValueError("生成器 geometry 证据 UNKNOWN：footprints 稳定身份、镜像、"
                              "焊盘脚号、实际层或位置与独立声明不符") from None
         capability["two_sided_smd"] = True
-    design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd else geometry)
+    design["sch"] = wire(design, deepcopy(geometry) if two_sided_smd or _symbol_plan is not None else geometry)
+    symbol_source.check_input(design)
+    if _symbol_plan is not None:
+        symbol_source.guard_design(_symbol_plan, design, stripped=constraints is not None)
     _check_ground_input(design)
     build_binding.check_inputs(design, constraints)
     tracks, vias, expanded = grid.route(design["board"], geometry, widths, list(widths), rules,
@@ -546,6 +553,8 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
             "erc_warnings": review["erc"]["warnings"], "validation_warnings": review["validate"]["warnings"]}
     if two_sided_smd:
         report["_routed_pads"] = routed_pads
+    if _symbol_plan is not None:
+        report["symbol_source"] = _symbol_plan.report()
     return report
 
 
@@ -646,6 +655,8 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
                           ground_audit=exc.report, ground_geometry=exc.report["physical"])
     else:
         raise RuntimeError("待核候选没有计量依据，不得提前通过")
+    if "symbol_source" in report:
+        diagnostic["symbol_source"] = report["symbol_source"]
     _verify_delivered_board(target, design, widths)
     build_binding.verify_delivery(target, indexed, footprint_plan)
     verify_candidate()
@@ -684,7 +695,8 @@ def _pending_ground(out, entries, frozen, raw, report, design, widths, rules, ne
 def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           validate_files=None, *, emit_plan, assembly_intent=None, footprint_map=None,
           footprint_review=None, two_sided_smd=False, pose_reader=None,
-          ground_evidence_reader=None, ground_trust=None, defer_ground=False, ground_target=None, **route_options):
+          ground_evidence_reader=None, ground_trust=None, defer_ground=False, ground_target=None,
+          verify_symbol_source=False, symbol_review=None, **route_options):
     """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
 
     双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
@@ -701,6 +713,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     字符串脚号和底层提前冻结；省略只使用精确 GND 默认，不猜近似名称。
     覆铜控制参数不得放入设计或板框；板框只提供脚本所需的宽和高。
     交付前重读生成落点的实际原理图，按已冻结的逻辑页、路径、原生身份及成员核对。
+    verify_symbol_source 与独立预固定的 symbol_review 同时选择，仅核布线前单元符号局部接点。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
     """
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
@@ -717,8 +730,10 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         if not two_sided_smd:
             raise ValueError("明确覆铜目标仅用于显式双面构建")
         ground_target = ground_role.parse(ground_target)
+    symbol_source.validate_option(verify_symbol_source, symbol_review)
     design = deepcopy(design)
     _check_ground_input(design)
+    symbol_source.check_input(design)
     emit_plan = emit.freeze_plan(emit_plan)
     ground_metrology = (pour_evidence.pin_metrology(ground_trust, candidate_dir=args.out)
                         if ground_trust is not None else None)
@@ -733,6 +748,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     indexed = emit_plan.index(circuit)
     expected = {ref: item.uid for ref, item in indexed.items()}
     locks = deepcopy(emit_plan.locked_mm)
+    checked_symbol = (symbol_source.admit(symbol_review, design, circuit, emit_plan, indexed, out=out)
+                      if verify_symbol_source else None)
     constraints, footprint_plan, declared_sides = build_binding.prepare(
         design, circuit, indexed, intent, deepcopy(footprint_map), footprint_review,
         two_sided_smd=two_sided_smd, locks=locks)
@@ -743,7 +760,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         captured_pages = []
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
                           emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd,
-                          ground_target=ground_target, _page_landings=captured_pages)
+                          ground_target=ground_target, _page_landings=captured_pages, _symbol_plan=checked_symbol)
         page_landings = tuple(captured_pages)
         # 从实际生成输入读回，后续不与回调共享可变对象。
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
