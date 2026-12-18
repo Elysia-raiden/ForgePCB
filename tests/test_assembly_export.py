@@ -182,12 +182,59 @@ class AssemblyExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fabrication._verify_outputs(self.root, tables, plan)
 
-    def export(self, folder, rows, *, stale=False, swap=False, missing=False, bottom=False):
+    def export(self, folder, rows, *, stale=False, swap=False, missing=False, bottom=False, replacement=None):
         design, raw = fragment(rows, bottom=bottom)
         source, out = folder/"candidate", folder/"out"
         root = source/"project"
         root.mkdir(parents=True)
-        (root/"stub.epcb2").write_bytes(b"fragment")
+        design["board"] = dict(width=200, height=120, layers=2)
+        widths = {"CTRL": 10, "DIS": 10, "TIME": 10, "OUT": 10, "VCC": 12, "GND": 12}
+        design["pcb"]["tracks"] = [
+            dict(net=n, layer=1, width=w, points=[[20, y], [40, y]])
+            for y, (n, w) in enumerate(widths.items(), 20)
+        ]
+        (root/"folder.eprj3").write_text(json.dumps(dict(
+            name="synthetic", format="folder", profile=dict(pcbs={"pcb": {}}, sheets={"sheet": {}}))))
+        def record(kind, body, key=None, ticket=0):
+            header = {"type": kind} if key is None else dict(type=kind, id=key, ticket=ticket)
+            return f"{json.dumps(header)}||{json.dumps(body) if body is not None else ''}|\n"
+
+        (root/"sheet.esch2").write_text(record("DOCHEAD", dict(docType="SCH_PAGE", uuid="sheet", client="fixture")))
+        saved = [record("DOCHEAD", dict(docType="PCB", uuid="pcb", client="fixture"))]
+        for layer, role in ((1, "TOP"), (2, "BOTTOM"), (11, "BOARD_OUTLINE")):
+            saved.append(record("LAYER", dict(layerId=layer, layerType=role, use=True),
+                                json.dumps(["LAYER", layer])))
+            if layer != 11:
+                saved.append(record("LAYER_PHYS", dict(zIndex=layer), json.dumps(["LAYER_PHYS", layer])))
+        saved.append(record("POLY", dict(layerId=11, polyType="BOARD_OUTLINE", path=["R", 0, 120, 200, 120, 0, 0]),
+                            "frame"))
+        for i, tr in enumerate(design["pcb"]["tracks"]):
+            (x0, y0), (x1, y1) = tr["points"]
+            saved.append(record("LINE", dict(layerId=tr["layer"], width=tr["width"], netName=tr["net"],
+                                              startX=x0, startY=y0, endX=x1, endY=y1), f"line-{i}"))
+        poses = []
+        for i, part in enumerate(design["parts"], 1):
+            key, ref, uid = f"local-{i}", part["id"], part["object_id"]
+            x, y, angle = design["pcb"]["place"][ref]
+            layer = 2 if bottom and i == 1 else 1
+            native_pose = dict(x=x, y=y, angle=angle, locked=False)
+            attrs = {"Designator": ref, "Unique ID": uid}
+            body = native_pose | dict(layerId=layer, attrs=attrs)
+            if replacement is not None and i == 1:
+                old = body | dict(attrs=attrs | {"Unique ID": "native:departed"})
+                saved.append(record("COMPONENT", old, key, 2))
+                if replacement != "continuous":
+                    saved.append(record("COMPONENT", None, key, 10))
+                if replacement in {"continuous", "unproven-attr"}:
+                    body = body | dict(attrs={"Designator": ref})
+                    saved.append(record("ATTR", dict(parentId=key, key="Unique ID", value=uid),
+                                        key+":external-uid", 900))
+                if replacement == "unproven-pad":
+                    saved.append(record("PAD_NET", dict(padNet="GND"),
+                                        json.dumps(["PAD_NET", key, "1", "e5"]), 901))
+            saved.append(record("COMPONENT", body, key, 20))
+            poses.append(native_pose | dict(ref=ref, object_id=uid, layer=layer))
+        (root/"saved.epcb2").write_bytes("".join(saved).encode())
         fingerprint = project.digest(project.snapshot(root))
         design["revision"] = design["assembly"]["revision"] = "old" if stale else fingerprint
         parts = design["parts"]
@@ -195,7 +242,7 @@ class AssemblyExportTests(unittest.TestCase):
             p["id"]: dict(props={"Unique ID": p["object_id"], "Designator": p["id"]},
                           pinInfoMap={k: dict(number=k, net=v) for k, v in p["pins"].items()})
             for p in parts})
-        evidence = dict(ok=True, value=dict(sch=native, pcb=native, groundFills=True, drc={
+        evidence = dict(ok=True, value=dict(sch=native, pcb=native, poses=poses, groundFills=True, drc={
             "schematic": {"pass": True, "issues": []},
             "layout": {"pass": True, "issues": []},
             "ratlines": {"items": [], "hasMore": False, "total": 0},
@@ -214,16 +261,21 @@ class AssemblyExportTests(unittest.TestCase):
         raw.update({"gerber.zip": b"paste-stub", "board.ipc": b"ipc-stub"})
         payload = {k: dict(size=len(raw[v]), data=b64encode(raw[v]).decode())
                    for k, v in fabrication.FILES.items()}
-        with (patch.object(fabrication.timer_board, "verify_parts"),
-              patch.object(project, "validate"), patch.object(fabrication.builder, "verify_board"),
-              patch.object(fabrication, "run", return_value=json.dumps(dict(ok=True, value=payload))),
-              patch.object(fabrication.plots, "board_pads", return_value={}),
-              patch.object(fabrication.plots, "ipc_check", return_value=0),
-              patch.object(fabrication.plots, "parse_zip", return_value=dict(GTO="", GTS="")),
-              patch.object(fabrication.plots, "verify", return_value={}),
-              patch.object(fabrication.silk, "check", return_value=dict(violations=0, openings=0))):
-            result = execute(Namespace(command="fabrication", source=source, out=out, node="", scripts=self.root))
-        self.assertEqual(before, {p: p.read_bytes() for p in source.rglob("*") if p.is_file()})
+        try:
+            with (patch.object(fabrication.timer_board, "verify_parts"),
+                  patch.object(fabrication, "run", return_value=json.dumps(dict(ok=True, value=payload))) as exporter,
+                  patch.object(fabrication.plots, "board_pads", return_value={}),
+                  patch.object(fabrication.plots, "ipc_check", return_value=0),
+                  patch.object(fabrication.plots, "parse_zip", return_value=dict(GTO="", GTS="")),
+                  patch.object(fabrication.plots, "verify", return_value={}),
+                  patch.object(fabrication.silk, "check", return_value=dict(violations=0, openings=0))):
+                try:
+                    result = execute(Namespace(command="fabrication", source=source, out=out, node="", scripts=self.root))
+                except ValueError:
+                    exporter.assert_not_called()
+                    raise
+        finally:
+            self.assertEqual(before, {p: p.read_bytes() for p in source.rglob("*") if p.is_file()})
         for name, content in raw.items():
             self.assertEqual((out/name).read_bytes(), content)
         report = json.loads((out/"verification.json").read_bytes())
@@ -258,6 +310,16 @@ class AssemblyExportTests(unittest.TestCase):
         self.assertEqual(j1["pose"], dict(layer="B", x_nm=2540000, y_nm=1270000, rotation_mdeg=270000))
         self.assertEqual(report["assembly_parts"], 2)
         self.assertIn("J1\t2.54mm\t1270um\tB\t270", (out/"assembly-positions.tsv").read_text(encoding="utf-16"))
+
+    def test_export_rechecks_saved_identity_after_component_deletion(self):
+        for mode in ("proven", "continuous"):
+            self.export(self.root/mode, MIXED, bottom=True, replacement=mode)
+        for kind in ("ATTR", "PAD_NET"):
+            mode = "unproven-"+("attr" if kind == "ATTR" else "pad")
+            target = self.root/mode
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f"外置 {kind} 没有当前代归属证据"):
+                self.export(target, MIXED, bottom=True, replacement=mode)
+            self.assertFalse((target/"out").exists())
 
     def test_missing_declaration_or_wrong_native_identity_or_version_block_before_export(self):
         for kwargs in (dict(stale=True), dict(swap=True), dict(missing=True)):

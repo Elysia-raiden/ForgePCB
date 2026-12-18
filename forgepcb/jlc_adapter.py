@@ -128,7 +128,7 @@ class _Evidence:
         self.opaque.append(Opaque(s.native_id, s.kind, s.locator, reason))
 
 
-def _records(file, evidence):
+def _records(file, evidence, *, read_pad_nets):
     """同一 DOCHEAD 身份内，所有种类、墓碑共用键。先查所有等票冲突再取最新。"""
     try:
         text = file.text().replace("\r\n", "\n").replace("\r", "\n")
@@ -173,7 +173,8 @@ def _records(file, evidence):
         row = _Row(RecordSource(kind, uid, where, ticket, client), data, value)
         version = ticket, client
         old = versions[uid].get(version)
-        if old and (old.source.kind, old.raw) != (kind, value):
+        if old and ((old.source.kind, old.raw) != (kind, value)
+                    or (doc[0] == "PCB" and kind in {"COMPONENT", "ATTR", "PAD_NET"})):
             evidence.block(old, "conflicting_ticket")
             evidence.block(row, "conflicting_ticket")
             conflicts.add(uid)
@@ -182,6 +183,19 @@ def _records(file, evidence):
     if doc is None:
         evidence.gap("missing_dochead", file.location)
         return None
+    deletions = set()
+    if doc[0] == "PCB":
+        for uid, rows in versions.items():
+            kinds = {row.source.kind for row in rows.values()}
+            if "COMPONENT" in kinds:
+                if len(kinds) != 1:
+                    conflicts.add(uid)
+                    evidence.block(rows[max(rows)], "component_record_kind_collision")
+                if any(row.source.kind == "COMPONENT" and row.body is None for row in rows.values()):
+                    deletions.add(uid)
+            if kinds & {"COMPONENT", "ATTR", "PAD_NET"} and len({r.source.ticket for r in rows.values()}) != len(rows):
+                conflicts.add(uid)
+                evidence.block(rows[max(rows)], "conflicting_ticket")
     selected = defaultdict(list)
     for uid, rows in sorted(versions.items()):
         if uid in conflicts:
@@ -191,9 +205,26 @@ def _records(file, evidence):
         if row.body is not None:
             if row.source.kind not in _KINDS[doc[0]]:
                 evidence.block(row, "unsupported_primitive")
+            elif deletions and _belongs_to_deleted_pcb_component(row, deletions, read_pad_nets):
+                evidence.block(row, "unproven_component_generation")
             else:
                 selected[row.source.kind].append(row)
     return doc, selected
+
+
+def _belongs_to_deleted_pcb_component(row, deletions, read_pad_nets):
+    # 父关联只给出原始行键，不给出器件代次；跨行键票据和行序都不是证据。
+    try:
+        if row.source.kind == "ATTR":
+            parent = row.body.get("parentId")
+        elif read_pad_nets and row.source.kind == "PAD_NET":
+            parent, _, _ = _tuple_id(row, 3)
+        else:
+            return False
+        return type(parent) is str and bool(parent) and board.normalized(parent) in deletions
+    except _INVALID:
+        return False  # 无法解析的行仍交给原动作的格式检查，不当作已核实。
+
 
 
 _SIZE_KEYS = ("gridXSize", "gridYSize", "snapXSize", "snapYSize")
@@ -250,7 +281,7 @@ def _canvas(doc, rows, evidence):
             evidence.block(row, "invalid_or_unsupported_canvas")
 
 
-def _index(entry, documents, evidence):
+def _index(entry, documents, evidence, *, read_pad_nets):
     try:
         root = _object(entry.text())
         profile = root["profile"]
@@ -266,7 +297,7 @@ def _index(entry, documents, evidence):
     expected = {("PCB", next(iter(boards))), *(("SCH_PAGE", uid) for uid in sheets)}
     found = {}
     for file in documents:
-        result = _records(file, evidence)
+        result = _records(file, evidence, read_pad_nets=read_pad_nets)
         if result is None:
             continue
         key, rows = result
@@ -623,7 +654,7 @@ class StaticJLC:
                 inventory = _pin_inventory(self.pin_inventory, (artifact, *self.documents),
                                            source, evidence, artifact.location)
         if not stale:
-            index = _index(artifact, self.documents, evidence)
+            index = _index(artifact, self.documents, evidence, read_pad_nets=scope == LOGICAL)
             if index:
                 pcb, pages = index
                 if scope == LOGICAL:

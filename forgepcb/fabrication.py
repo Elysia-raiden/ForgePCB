@@ -7,12 +7,24 @@ import json
 from pathlib import Path
 import tempfile
 
-from . import assembly_plan, builder, nets, placement, plots, project, silk, timer_board
+from . import assembly_plan, builder, native_poses, nets, placement, plots, project, silk, timer_board
 from .constraints import scaled_integer
 from .probe import read, run
 
 
 FILES = {"gerber": "gerber.zip", "ipc": "board.ipc", "positions": "positions.tsv", "bom": "bom.tsv"}
+
+
+def _component_lifetimes(copy, source, path, fingerprint, observations):
+    """原件有断代时，网表和装配声明都不能代替当前保存的身份。"""
+    entry, = (key for key in source if key.lower().endswith(".eprj3"))
+    manifest = native_poses._object(native_poses._saved_bytes(copy, source, entry))
+    pcb_id, = manifest["profile"]["pcbs"]
+    pcb = native_poses._saved_bytes(copy, source, path.relative_to(copy).as_posix())
+    saved = native_poses._read_saved(pcb, pcb_id)
+    if saved.component_deletions:
+        saved.project(poses=False)  # 仍在活跃的外置 ATTR/PAD_NET 必须有明确当前代归属。
+        native_poses.read_poses(copy, fingerprint=fingerprint, observations=observations)
 
 
 def collect(args, design):
@@ -37,6 +49,7 @@ def collect(args, design):
         if not project.digest(source) == evidence["fingerprint"] == report["fingerprint"]:
             raise ValueError("工程与已验收指纹不符，不能沿用旧证据")
         path, = copy.rglob("*.epcb2")
+        _component_lifetimes(copy, source, path, evidence["fingerprint"], raw)
         builder.verify_board(path, design, timer_board.WIDTHS)
         for part in design["parts"]:
             spec = circuit["parts"][part["id"]]

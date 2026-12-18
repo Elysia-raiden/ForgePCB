@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from forgepcb import __main__ as cli
-from forgepcb import assembly_plan, build_routing, builder, clearance, emit, fabrication, grid, native_poses, nets, project
+from forgepcb import (assembly_plan, build_binding, build_routing, builder, clearance, emit, fabrication,
+                      grid, native_poses, nets, project)
 
 
 FRAME = dict(frame="native_top", length_unit="mil", angle_unit="deg")
@@ -131,6 +132,7 @@ class BuildJoinTests(unittest.TestCase):
         self.ground_rows = saved_ground()
         self.reopened_ground = reopened_ground()
         self.reopen_drift = False
+        self.after_pour = None
 
     def binding(self, i):
         uid = UIDS[i]
@@ -238,6 +240,8 @@ class BuildJoinTests(unittest.TestCase):
                 pcb_doc.append((dict(type=kind,id=json.dumps(key) if type(key) is list else key,ticket=i),data))
             dest.write_bytes("".join(f"{emit.encode(h)}||{emit.encode(b)}|\n"
                                      for doc in docs for h,b in doc).encode())
+            if self.after_pour:
+                self.after_pour(dest)
         return emit.encode(dict(ok=True, value=dict(fills=1), summary=dict(error=0, warning=0)))
 
     def client(self, cmd):
@@ -682,6 +686,60 @@ class BuildJoinTests(unittest.TestCase):
             self.assertEqual(json.loads(self.exported["observations"])["value"], baseline)
             self.assertNotEqual(evidence["fingerprint"], fp)
             self.assertEqual(evidence["fingerprint"], project.digest(project.snapshot(self.out/"project")))
+
+    def test_reused_raw_component_cannot_carry_old_attributes_or_pads_into_assembly(self):
+        self.set_case(library_first=True)
+        baseline = self.run_join(escape=None)
+        self.assertEqual(baseline["saved_pads"], 8)
+        self.assertTrue(self.final.exists())
+        for drop_uid, rejected_kind in ((True, "ATTR"), (False, "PAD_NET")):
+            with self.subTest(rejected_kind=rejected_kind):
+                self.set_case(library_first=True)
+                uid = "uid-b"
+                owner = "local:"+uid
+
+                def save_replacement(path):
+                    docs = emit.sections(path, "PCB", saved=True)
+                    pcb = next(d for d in docs if d[0][1]["docType"] == "PCB")
+                    base = max(h["ticket"] for h, _ in pcb)
+                    header, old = next((h,b) for h,b in pcb if h["type"] == "COMPONENT" and h["id"] == owner)
+                    current = deepcopy(old)
+                    old["attrs"]["Unique ID"] = "uid-former"
+                    for index, (h,b) in enumerate(list(pcb)):
+                        if h["type"] == "ATTR" and b["parentId"] == owner and not drop_uid:
+                            current["attrs"][b["key"]] = b["value"]
+                            pcb[index] = h, None   # 相同子键的最终记录是它自己的墓碑。
+                    if drop_uid:
+                        del current["attrs"]["Unique ID"]
+                        pcb.append((dict(type="ATTR", id=owner+":previous-uid", ticket=base+900),
+                                    dict(parentId=owner, key="Unique ID", value=uid)))
+                    pcb.extend(((header | {"ticket": base+1}, None),
+                                (header | {"ticket": base+2}, current)))
+                    path.write_bytes("".join(f"{emit.encode(h)}||{emit.encode(b) if b is not None else ''}|\n"
+                                             for doc in docs for h,b in doc).encode())
+
+                self.after_pour = save_replacement
+                with self.assertRaisesRegex(ValueError, f"外置 {rejected_kind} 没有当前代归属证据"):
+                    self.run_join(escape=None)
+                self.assertFalse(self.final.exists())  # 无已交付装配合同。
+                artifact = self.out/"project"
+                raw = (artifact/"b.epcb2").read_bytes()
+                observed, fp = self.exported["observations"], self.exported["fingerprint"]
+                self.assertEqual(fp, project.digest(project.snapshot(artifact)))
+                self.assertEqual(nets.decode(observed)[2]["fingerprint"], fp)
+                if rejected_kind == "PAD_NET":
+                    # 位姿有独立内置事实，仍不能让联合焊盘校验被绕过。
+                    pose = next(row for row in native_poses.read_poses(artifact, fingerprint=fp,
+                                                                      observations=observed)
+                                if row["object_id"] == uid)
+                    self.assertEqual((pose["ref"], pose["layer"], pose["angle"]), ("Z2", 2, 270))
+                # 封装交付独立解析实际文件，已有原始 COMPONENT 重复守卫。
+                plan = build_binding.FootprintPlan({
+                    u: build_binding.Footprint(name, name, name) for u,name in zip(UIDS, PACKAGES, strict=True)
+                }, None, {})
+                with self.assertRaisesRegex(ValueError, "原生器件实例重复"):
+                    build_binding.verify_delivery(artifact, self.plan.index(self.circuit), plan)
+                self.assertEqual((artifact/"b.epcb2").read_bytes(), raw)
 
     def test_footprint_local_net_metadata_allows_poses_but_blocks_copper(self):
         meta = dict(netType=None, specialColor=None, retLine=True, differentialName=None,

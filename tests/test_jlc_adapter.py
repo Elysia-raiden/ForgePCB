@@ -428,6 +428,41 @@ class JLCAdapterTests(unittest.TestCase):
             self.assertEqual(len({g.locator for g in result.gaps if g.reason == "conflicting_ticket"}), 2)
             self.assertEqual(result.related, items[1:])
 
+    def test_native_component_deletion_cannot_leave_old_external_identity_or_pins_live(self):
+        items = files()
+        latest = row("COMPONENT", PCB_ID, dict(x=12.5, y=-10, angle=15.625, layerId=2,
+                                               attrs={"Unique ID": UID, "Channel ID": "$1I9"}), 90).encode()
+        tomb = row("COMPONENT", PCB_ID, None, 80).encode()
+        entry, pcb_source, page_source = items
+        continued = (entry, replace(pcb_source, raw=pcb_source.raw+latest), page_source)
+        for scope in (LOGICAL, GEOMETRY):
+            self.assertEqual(observe(continued, scope).status, "READ")
+            for extra in (tomb+latest, latest+tomb):
+                raw = pcb_source.raw+extra
+                changed = (entry, replace(pcb_source, raw=raw), page_source)
+                with self.subTest(scope=scope, extra=extra):
+                    result = observe(changed, scope)
+                    self.assertEqual(result.status, "UNKNOWN")
+                    self.assertIsNone(result.logical)
+                    self.assertTrue(any(g.reason == "unproven_component_generation" for g in result.gaps))
+                    self.assertEqual(result.related[0].raw, raw)
+
+        for history in (tomb+tomb+latest, latest+latest):
+            changed = (entry, replace(pcb_source, raw=pcb_source.raw+history), page_source)
+            result = observe(changed, GEOMETRY)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertTrue(any(g.reason == "conflicting_ticket" for g in result.gaps))
+
+        # 原生几何只消费当前内置定位：删去旧外置属性可独立返回几何，
+        # 却不能让同一旧 PAD_NET 充当新器件连接。
+        raw = pcb_source.raw.replace(attr(PCB_ID, "Footprint", "PKG-8", 10).encode(), b"").replace(
+            attr(PCB_ID, "Designator", "β-417", 11).encode(), b"") + tomb + latest
+        changed = (entry, replace(pcb_source, raw=raw), page_source)
+        self.assertEqual(observe(changed, GEOMETRY).status, "READ")
+        result = observe(changed, LOGICAL)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertTrue(any(g.reason == "unproven_component_generation" for g in result.gaps))
+
     def test_dangling_attrs_unresolved_nets_and_missing_identity_are_not_guessed(self):
         items = files()
         for before, after in (('"padNet": "$3"', '"padNet": "??"'), ('"Unique ID"', '"Unknown"'),
