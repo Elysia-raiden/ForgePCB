@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from forgepcb import build_routing, mechanical, native_poses, nets, project
+from forgepcb import mechanical, native_poses, nets, project
 
 
 TOP = dict(ref="X9", object_id="uid-01", x=125, y=-40.5, angle=270, layer=1, locked=False)
@@ -288,7 +288,7 @@ class NativePoseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "未核验图元或指令"):
             self.read()
 
-    def test_footprint_net_metadata_stays_local_and_copper_guard_still_rejects(self):
+    def test_footprint_net_metadata_stays_local_to_its_document(self):
         symbol, footprint, device = libraries()
         meta = dict(netType=None, specialColor=None, retLine=True, differentialName=None,
                     isPositiveNet=False, equalLengthGroupName=None)
@@ -304,10 +304,6 @@ class NativePoseTests(unittest.TestCase):
             self.assertTrue(all(r.document == "footprint" and r.line > 0 for r in saved.footprint_nets))
             self.assertEqual(len(saved.project(poses=False)["NET"]), 1)
             self.assertEqual(self.read(), [BOTTOM, TOP])
-            independent = build_routing._footprints(raw)
-            self.assertEqual(sum(kind == "NET" for kind, _ in independent["footprint"].values()), 2)
-            with self.assertRaisesRegex(ValueError, "封装含未核验图元"):
-                build_routing._check_footprint_records(independent["footprint"], "footprint")
 
     def test_footprint_net_cannot_supply_binding_or_unknown_directives(self):
         symbol, footprint, device = libraries()

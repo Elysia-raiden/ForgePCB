@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from forgepcb import __main__ as cli
-from forgepcb import assembly_plan, builder, clearance, emit, fabrication, grid, native_poses, nets, project
+from forgepcb import assembly_plan, build_routing, builder, clearance, emit, fabrication, grid, native_poses, nets, project
 
 
 FRAME = dict(frame="native_top", length_unit="mil", angle_unit="deg")
@@ -682,6 +682,42 @@ class BuildJoinTests(unittest.TestCase):
             self.assertEqual(json.loads(self.exported["observations"])["value"], baseline)
             self.assertNotEqual(evidence["fingerprint"], fp)
             self.assertEqual(evidence["fingerprint"], project.digest(project.snapshot(self.out/"project")))
+
+    def test_footprint_local_net_metadata_allows_poses_but_blocks_copper(self):
+        meta = dict(netType=None, specialColor=None, retLine=True, differentialName=None,
+                    isPositiveNet=False, equalLengthGroupName=None)
+        local = [("NET", ["NET", ""], meta), ("NET", ["NET", "one"], meta | {"retLine": False})]
+        board_net = ("NET", ["NET", "one"], meta | {"specialColor": "#0000aa"})
+        for library_first in (True, False):
+            with self.subTest(library_first=library_first):
+                self.set_case(library_first=library_first)
+                self.pcb_rows = [board_net]
+                report = self.run_join(escape=None)
+                self.assertEqual(report["poses"], dict(status="PASS", parts=4, locked=1))
+                self.assertEqual(report["saved_pads"], 8)
+                baseline = self.exported["observations"]
+                baseline_poses = native_poses.read_poses(
+                    self.out/"project", fingerprint=report["fingerprint"], observations=baseline)
+
+                self.set_case(library_first=library_first)
+                self.pcb_rows = [board_net]
+                self.footprint_rows["uid-b"] = local
+                package = PACKAGES[UIDS.index("uid-b")]
+                with self.assertRaisesRegex(ValueError, f"{package} 保存的封装含未核验图元：NET"):
+                    self.run_join(escape=None)
+                self.assertFalse(self.final.exists())
+                delivered = self.out/"project"
+                raw = (delivered/"b.epcb2").read_bytes()
+                independent = build_routing._footprints(raw)
+                self.assertEqual(sum(kind == "NET" for kind, _ in independent[package].values()), 2)
+                observations = self.exported["observations"]
+                self.assertEqual(observations, (self.out/"nets.json").read_bytes())
+                self.assertEqual(json.loads(observations)["value"], json.loads(baseline)["value"])
+                fingerprint = project.digest(project.snapshot(delivered))
+                self.assertEqual(fingerprint, self.exported["fingerprint"])
+                self.assertNotEqual(fingerprint, report["fingerprint"])
+                self.assertEqual(native_poses.read_poses(delivered, fingerprint=fingerprint,
+                                                         observations=observations), baseline_poses)
 
     def test_fresh_seal_cannot_hide_native_pcb_copper_or_directives(self):
         self.set_case()
