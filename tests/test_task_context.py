@@ -14,8 +14,9 @@ from forgepcb.project import canonical
 from forgepcb.rules import Interval
 from forgepcb.source_checks import Source
 from forgepcb.stackup import Layer, Mask
-from forgepcb.task_context import Capture, Origin, RelationFact, RouteContext, Task, Window, pin_key, select
-from forgepcb.task_context_access import Access
+from forgepcb.task_context import (Capture, Origin, RelationFact, RouteContext, Task, Window,
+                                   pin_key, select, selection_input)
+from forgepcb.task_context_access import Access, SelectionApproval
 from forgepcb.task_context_original import Location, OriginalRequest
 
 
@@ -82,10 +83,22 @@ def prepared(cap, *, goal="route", objects=("copper/local",), window=None, event
     return task, version, stamp
 
 
+def approved_access(task, capture, current, expected_capture, scope, *, issuance="fixture-review"):
+    """本测试的可信审核方；普通读取及分页不允许调用它来更新签发。"""
+    selected = selection_input(task, capture=capture, current=current, expected_capture=expected_capture,
+                               access=scope, now=2)
+    approval = SelectionApproval("fixture-authority", issuance, scope.grant_fingerprint,
+                                 selected, scope.starts, scope.expires, False)
+    return replace(scope, approval=approval, authorization_sha256=approval.fingerprint)
+
+
 def report_all(task, capture, current, expected_capture, auth, *, limit=5):
+    issued = auth if auth.approval is not None else approved_access(task, capture, current,
+                                                                  expected_capture, auth)
+
     def query(cursor=None):
         return select(task, capture=capture, current=current, expected_capture=expected_capture,
-                      access=auth, now=2, limit=limit, cursor=cursor)
+                      access=issued, now=2, limit=limit, cursor=cursor)
     start = query()
     result, cursor = list(start["entries"]), start.get("next_cursor")
     while cursor is not None:
@@ -147,7 +160,8 @@ class TaskContextTests(unittest.TestCase):
             replace(row, depends_on=(elsewhere,)) if row.key == reserve else row for row in both.relations))
         window = Window("board-top", ("top",), Rect(-1, 1, 11, 10))
         task, v, stamp = prepared(reverse_only, window=window)
-        auth = access(v, task.selector, keys_for(cap, a, b, g) | {reserve, elsewhere})
+        auth = approved_access(task, reverse_only, v, stamp,
+                               access(v, task.selector, keys_for(cap, a, b, g) | {reserve, elsewhere}))
         page, entries = report_all(task, reverse_only, v, stamp, auth, limit=2)
         self.assertEqual(page["status"], "CONTEXT")
         by_key = {row["object_id"]: row for row in entries}
@@ -170,7 +184,8 @@ class TaskContextTests(unittest.TestCase):
                                        access=auth, now=2, limit=2, cursor=page["next_cursor"])["status"],
                                 "DENIED")
         _, _, forward_stamp = prepared(forward_only, window=window)
-        forward, forward_rows = report_all(task, forward_only, v, forward_stamp, auth, limit=5)
+        renewed = approved_access(task, forward_only, v, forward_stamp, auth, issuance="forward")
+        forward, forward_rows = report_all(task, forward_only, v, forward_stamp, renewed, limit=5)
         self.assertEqual(forward["status"], "CONTEXT")
         self.assertEqual({row["object_id"] for row in forward_rows}, set(by_key))
         forward_link = next(item for row in forward_rows if row["object_id"] == corridor.key
@@ -191,21 +206,24 @@ class TaskContextTests(unittest.TestCase):
         window = Window("board-top", ("top",), Rect(-1, 1, 11, 10))
         task, v, stamp = prepared(cap, window=window)
         permitted = keys_for(cap, a, b, g) | {occupy, other}
-        auth = access(v, task.selector, permitted)
+        auth = approved_access(task, cap, v, stamp, access(v, task.selector, permitted))
         common = dict(current=v, now=2, limit=1)
         page, rows = report_all(task, cap, v, stamp, auth, limit=1)
         self.assertEqual(page["status"], "CONTEXT")
         self.assertTrue(any(row["object_id"] == occupy for row in rows))
         reduced = replace(auth, grant=replace(auth.grant,
                                              facts=tuple(x for x in auth.grant.facts if x != occupy)))
-        blocked, partial = report_all(task, cap, v, stamp, reduced, limit=1)
+        denied = select(task, capture=cap, expected_capture=stamp, access=reduced, **common)
+        self.assertEqual((denied["reason"], denied["entries"]), ("selection_authorization_scope", []))
+        restricted = approved_access(task, cap, v, stamp, reduced, issuance="reduced")
+        blocked, partial = report_all(task, cap, v, stamp, restricted, limit=1)
         self.assertEqual((blocked["status"], blocked["counts"]["reasons"]),
                          ("UNKNOWN", {"read_scope_gap": 1}))
         self.assertEqual([row for row in partial if row["kind"] == "gap"], [
             dict(kind="gap", reason="read_scope_gap", object_id=corridor.key, ref=None, count=1)])
         self.assertNotIn("OCCUPANCY_HIDDEN", canonical(partial))
         self.assertNotIn("OCCUPANCY_HIDDEN", canonical(blocked))
-        self.assertEqual(select(task, capture=cap, expected_capture=stamp, access=reduced,
+        self.assertEqual(select(task, capture=cap, expected_capture=stamp, access=restricted,
                                 cursor=page["next_cursor"], **common)["reason"], "cursor_binding")
         # The occupation alone does not authorize discovery of the other endpoint.
         without_corridor = access(v, task.selector, permitted - {corridor.key})
@@ -224,11 +242,14 @@ class TaskContextTests(unittest.TestCase):
                                              else row for row in cap.relations))
         _, same, moved_stamp = prepared(moved, window=window)
         self.assertEqual(same, v)
-        current, rows = report_all(task, moved, v, moved_stamp, auth, limit=1)
+        self.assertEqual(select(task, capture=moved, expected_capture=moved_stamp, access=auth,
+                                **common)["reason"], "selection_authorization_stale")
+        fresh = approved_access(task, moved, v, moved_stamp, auth, issuance="moved")
+        current, rows = report_all(task, moved, v, moved_stamp, fresh, limit=1)
         self.assertEqual(current["status"], "CONTEXT")
         self.assertNotIn(occupy, {row["object_id"] for row in rows})
         self.assertNotEqual(current["dependency_digest"], page["dependency_digest"])
-        self.assertEqual(select(task, capture=moved, expected_capture=moved_stamp, access=auth,
+        self.assertEqual(select(task, capture=moved, expected_capture=moved_stamp, access=fresh,
                                 cursor=page["next_cursor"], **common)["reason"], "cursor_binding")
         self.assertEqual(select(task, capture=moved, expected_capture=stamp,
                                 access=auth, **common)["reason"], "capture_binding")
@@ -236,7 +257,8 @@ class TaskContextTests(unittest.TestCase):
         unknown = replace(cap, relations=tuple(replace(row, depends_on=None) if row.key == corridor.key
                                                else row for row in cap.relations))
         _, _, unknown_stamp = prepared(unknown, window=window)
-        missing, rows = report_all(task, unknown, v, unknown_stamp, auth)
+        missing, rows = report_all(task, unknown, v, unknown_stamp,
+                                   approved_access(task, unknown, v, unknown_stamp, auth, issuance="gap"))
         self.assertEqual((missing["status"], missing["counts"]["reasons"]),
                          ("UNKNOWN", {"dependencies_unknown": 1}))
         self.assertIn(occupy, {row["object_id"] for row in rows})
@@ -435,7 +457,7 @@ class TaskContextTests(unittest.TestCase):
         scope = Window("board-top", ("top",), Rect(-1, 1, 11, 10))
         task, v, stamp = prepared(cap, window=scope)
         permitted = keys_for(cap, a, b, g) | {"constraint/widened"}
-        acl = access(v, task.selector, permitted)
+        acl = approved_access(task, cap, v, stamp, access(v, task.selector, permitted))
         common = dict(current=v, access=acl, now=2)
         all_rows = select(task, capture=cap, expected_capture=stamp, limit=50, **common)
         first = select(task, capture=cap, expected_capture=stamp, limit=1, **common)
@@ -449,11 +471,15 @@ class TaskContextTests(unittest.TestCase):
                                             replace(cap.relations[2], key="constraint/widened")))
         _, same_native, changed_stamp = prepared(different, window=scope)
         self.assertEqual(same_native, v)
-        got = select(task, capture=different, expected_capture=changed_stamp, limit=1, **common)
+        deny = select(task, capture=different, expected_capture=changed_stamp, limit=1, **common)
+        self.assertEqual((deny["reason"], deny["entries"]), ("selection_authorization_stale", []))
+        fresh = approved_access(task, different, v, changed_stamp, acl, issuance="new-throat")
+        changed = common | {"access": fresh}
+        got = select(task, capture=different, expected_capture=changed_stamp, limit=1, **changed)
         self.assertEqual(got["entries"], first["entries"])
         self.assertNotEqual(got["dependency_digest"], first["dependency_digest"])
         self.assertEqual(select(task, capture=different, expected_capture=changed_stamp, limit=1,
-                                cursor=first["next_cursor"], **common)["reason"], "cursor_binding")
+                                cursor=first["next_cursor"], **changed)["reason"], "cursor_binding")
 
         irrelevant = replace(cap, routes=(*cap.routes[:2], replace(cap.routes[2], downstream=())))
         _, same_native, irrelevant_stamp = prepared(irrelevant, window=scope)
@@ -497,7 +523,7 @@ class TaskContextTests(unittest.TestCase):
         origin = OriginalRequest(v, "fileA", "board", source("raw").sha256, Location("key", "sheet", 1, 9))
         cap = replace(cap, origins=(Origin("copper/local", origin),))
         task, v, stamp = prepared(cap)
-        auth = access(v, task.selector, keys_for(cap, a, b, g))
+        auth = approved_access(task, cap, v, stamp, access(v, task.selector, keys_for(cap, a, b, g)))
         common = dict(capture=cap, current=v, expected_capture=stamp, access=auth, now=2, limit=1)
         start = select(task, **common)
         self.assertEqual(start["entries"][0]["original"], asdict(origin))
@@ -505,7 +531,9 @@ class TaskContextTests(unittest.TestCase):
         self.assertEqual(select(task, cursor=start["next_cursor"], **(common | {"limit": 2}))["reason"],
                          "cursor_binding")
         tighter = replace(auth, grant=replace(auth.grant, max_bytes=8))
-        self.assertEqual(select(task, **(common | {"access": tighter}))["reason"], "read_budget")
+        self.assertEqual(select(task, **(common | {"access": tighter}))["reason"], "selection_authorization_scope")
+        tight = approved_access(task, cap, v, stamp, tighter, issuance="tight")
+        self.assertEqual(select(task, **(common | {"access": tight}))["reason"], "read_budget")
         self.assertEqual(select(task, **(common | {"expected_capture": "a"*64}))["reason"],
                          "capture_binding")
         self.assertEqual(select(task, **(common | {"access": replace(auth, withdrawn=True)}))["reason"],

@@ -1,7 +1,7 @@
 """P02 按任务选取本地只读工程事实。不选路、不执行动作、不签发写许可。
 
 用法：可信采集者构建 Capture，以独立保存的版本及快照外层摘要调用 select。
-Task 是待核请求，Access 由读权限服务提供；两者不能来自同一条自报指令。
+Task 是待核请求，Access 由可信权限服务提供；捕获与任务不能兼作签发证据。
 未知依赖返回缺口；窗口外只沿显式端点、后续通道、回流与验证过的关系展开。
 这里的几何筛选为保守包络，不证明铜、净距或实际可布；原件回读见同目录
 task_context_original，表达/CLI 属于 P03。
@@ -10,6 +10,7 @@ from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from hashlib import sha256
+from hmac import compare_digest
 from urllib.parse import quote
 
 from . import context_budget as projection, events
@@ -19,7 +20,7 @@ from .interface_locks import LockSet
 from .placement_review import Rect
 from .project import canonical, digest
 from .source_checks import Source
-from .task_context_access import Version, assess, bounded, guard, integer, keys, labels
+from .task_context_access import Version, assess, bounded, guard, integer, keys, labels, selection_guard
 from .task_context_original import OriginalRequest
 
 
@@ -254,10 +255,7 @@ def _occupancies(relations, other_modes):
     registered = {occupant for entries in indexed.values() for occupant in entries}
     unresolved = [row for row in relations.values() if row.key.startswith("constraint/")
                   and row.depends_on is None and row.key not in registered]
-    # None 是未限定层的未知关系；空集合表示没有此类未知记录。
-    unknown_layers = (None if any(not row.layers for row in unresolved)
-                      else {layer for row in unresolved for layer in row.layers})
-    return indexed, unknown_layers
+    return indexed, unresolved
 
 
 def _relation_document(row, other_modes, route):
@@ -330,8 +328,21 @@ def _facts(capture, snapshot, relations, other_modes, *, route):
     return table, traces, terminals, by_pin, by_part
 
 
+def selection_input(task, *, capture, current, expected_capture, access, now):
+    """仅供可信审核方核对当前完整选择的输入摘要。不签发、不返回事实/缺口/游标。
+
+    审核方独立确认这份选择及来源后，才可签发 SelectionApproval 并保存可信锚。
+    禁止将此入口暴露给普通查询方，或在处理读请求时以计算结果自动重新授权。
+    """
+    return _select(task, capture, current, expected_capture, access, now, 1, None, review=True).get("review")
+
+
 def select(task, *, capture, current, expected_capture, access, now, limit=5, cursor=None):
-    """按当前可信版本与明确权限投影。返回某页事实、摘要、缺口和只读展开入口。"""
+    """要求可信的当前捕获、范围及独立有效签发。任何 PASS 均不授予写权。"""
+    return _select(task, capture, current, expected_capture, access, now, limit, cursor)
+
+
+def _select(task, capture, current, expected_capture, access, now, limit, cursor, *, review=False):
     def deny(reason, status="DENIED"):
         return dict(status=status, reason=reason, entries=[], writes=0, write_authorized=False)
 
@@ -367,17 +378,21 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
         return deny("window_layers")
 
     routes = {r.copper: r for r in capture.routes if r.mode == current.mode}
-    occupancies, unknown_occupancy_layers = (_occupancies(relations, other_modes)
-                                          if task.goal == "route" else ({}, set()))
+    occupancies, unresolved_occupants = (_occupancies(relations, other_modes)
+                                         if task.goal == "route" else ({}, ()))
     origins = {r.key: r.request for r in capture.origins}
     gaps, selected, edges = defaultdict(set), defaultdict(set), defaultdict(set)
     pending = deque()
+    route_sources, blocked_dependencies = {}, set()
 
     def gap(reason, subject=None, ref=None):
         visible = (reason, subject if subject in allowed else None, ref if ref in allowed else None)
         gaps[visible].add((subject, ref))
 
     def follow(key, why, parent=None):
+        if ((why in ("corridor_occupancy", "declared_terminal") or key in relations)
+                and (key not in allowed or key not in table)):
+            blocked_dependencies.add((parent, key, why))
         if key not in allowed:
             gap("read_scope_gap", parent, key)
         elif key not in table:
@@ -500,6 +515,7 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
             if use is None:
                 gap("route_relations_unknown", key)
                 continue
+            route_sources[key] = asdict(use.source)
             for links, why in ((use.downstream, "downstream"), (use.corridors, "shared_corridor"),
                                (use.returns, "return_reference"), (use.terminals, "remote_terminal")):
                 if links is None:
@@ -520,11 +536,12 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
                     follow(k, why, key)
 
     walk()
-    if (unknown_occupancy_layers is None or unknown_occupancy_layers) and any(
-            key.startswith("corridor/") and (unknown_occupancy_layers is None
-                                             or not relations[key].layers
-                                             or unknown_occupancy_layers.intersection(relations[key].layers))
-            for key in selected):
+    corridor_layers = [relations[key].layers for key in selected if key.startswith("corridor/")]
+    any_layer = any(not layers for layers in corridor_layers)
+    selected_layers = {name for layers in corridor_layers for name in layers}
+    unknown_registry = [row for row in unresolved_occupants if corridor_layers and (
+        not row.layers or any_layer or selected_layers.intersection(row.layers))]
+    if unknown_registry:
         # 本工况存在既无可信前向绑定又未知依赖的限制，已声明层也无法排除。
         # 不能证明清单完整，也不能用位置猜关联或披露未授权限制。
         gap("corridor_registry_incomplete")
@@ -601,7 +618,27 @@ def select(task, *, capture, current, expected_capture, access, now, limit=5, cu
         checksum.update(b"\n")
         checksum.update(canonical(entry(kind, key)).encode("utf-8"))
     dependency_digest = checksum.hexdigest()
-    stamp = digest(["P02.page/2", dependency_digest, asdict(access), limit])
+    # 签发还绑定不适合发给请求者的差异证据。不要把不可见对象、缺口细节或此
+    # 摘要混入公共结果；两个同样显示为单条匿名缺口的变化仍可能要求重新审核。
+    review_digest = digest(["P02.selection-input/1", dependency_digest, capture.classification,
+                            route_sources,
+                            [sorted(gaps[key], key=lambda pair: tuple(x or "" for x in pair))
+                             for key in issues],
+                            [row.document() for row in sorted(unknown_registry, key=lambda row: row.key)],
+                            [(parent, key, why,
+                              asdict(occupancies[parent][key]) if why == "corridor_occupancy" else
+                              asdict(routes[key].source) if why == "declared_terminal" else None,
+                              _relation_document(relations[key], other_modes, task.goal == "route")
+                              if key in relations else None)
+                             for parent, key, why in sorted(
+                                 blocked_dependencies, key=lambda item: (item[0] or "", *item[1:]))]])
+    if review:
+        return {"review": review_digest}
+    if reason := selection_guard(access, now):
+        return deny(reason)
+    if not compare_digest(review_digest, access.approval.selection_sha256):
+        return deny("selection_authorization_stale")
+    stamp = digest(["P02.page/3", dependency_digest, access.authorization_sha256, limit])
     offset = 0
     if cursor is not None:
         if (type(cursor) is not tuple or len(cursor) != 2 or cursor[0] != stamp

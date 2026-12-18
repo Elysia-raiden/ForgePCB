@@ -1,5 +1,6 @@
 """P02 内部读边界：外部调用、原生写入及调用方自报权限均不在本契约内。"""
 from dataclasses import asdict, dataclass
+from hmac import compare_digest
 import re
 
 from . import context_budget as projection
@@ -57,17 +58,45 @@ class Version:
 
 
 @dataclass(frozen=True)
-class Access:
-    """独立权限服务的当前读授权；与任务输入和资料内容分开。
+class SelectionApproval:
+    """独立签发记录。记录摘要不是签名；必须与受信权限服务的当前签发锚核对。"""
 
-    本层不验证签名。受信调用方必须提供可信当前时钟、撤回状态和读权限；
-    本地权限不因主体、用法、模式、父版或选择器变化而自动继承。
+    issuer: str
+    issuance: str
+    grant_sha256: str
+    selection_sha256: str
+    starts: int
+    expires: int
+    withdrawn: bool
+
+    @property
+    def fingerprint(self):
+        return digest(["P02.selection-approval/1", asdict(self)])
+
+
+@dataclass(frozen=True, repr=False)
+class Access:
+    """来自可信权限服务的长期范围，以及独立审核当前选择后签发的读权。
+
+    输入采集摘要、长期范围、签发记录分别证明不同事实。authorization_sha256
+    必须来自可信签发者的当前记录，不能从待验证的 approval 现算或从捕获/查询
+    获取。受信调用方负责当前时钟与撤回状态；这里不信任同进程任意代码。
+    原件访问沿用其独立的授权与清单边界，不使用此选择签发记录。
     """
 
     grant: projection.Grant
     starts: int
     expires: int
     withdrawn: bool
+    approval: SelectionApproval | None = None
+    authorization_sha256: str | None = None
+
+    @property
+    def grant_fingerprint(self):
+        row = asdict(self.grant)
+        for name in ("objects", "facts", "classifications"):
+            row[name] = keys(row[name], empty=False)
+        return digest(["P02.long-term-grant/1", row, self.starts, self.expires, self.withdrawn])
 
 
 def guard(access, scope, now):
@@ -89,6 +118,28 @@ def guard(access, scope, now):
             return "read_scope"
     except ValueError:
         return "read_scope"
+    return None
+
+
+def selection_guard(access, now):
+    """在任何选择内容返回之前核对独立签发、有效期及完整长期范围。"""
+    if type(access) is not Access or type(access.approval) is not SelectionApproval:
+        return "selection_authorization_required"
+    record = access.approval
+    try:
+        sha(access.authorization_sha256)
+        sha(record.grant_sha256)
+        sha(record.selection_sha256)
+        labels(record.issuer, record.issuance)
+        if (not integer(now) or not integer(record.starts) or not integer(record.expires, 1)
+                or record.withdrawn is not False or not record.starts <= now < record.expires):
+            return "selection_authorization_inactive"
+        if not compare_digest(record.fingerprint, access.authorization_sha256):
+            return "selection_authorization_binding"
+        if not compare_digest(record.grant_sha256, access.grant_fingerprint):
+            return "selection_authorization_scope"
+    except (TypeError, ValueError):
+        return "selection_authorization_binding"
     return None
 
 
