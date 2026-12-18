@@ -190,7 +190,18 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
       "01":{number:"01",net:fixture.endpointNet ?? "N1"}}
   }}};
   if (fixture.endpointNet !== undefined) side.components.one.pinInfoMap["1"] = {number:"1",net:"GND"};
-  const net = observed => ({getNetlistFile:async () => ({text:async () => JSON.stringify(observed)})});
+  const trace = event => {
+    if (fixture.rawNetlists) fs.appendFileSync(path.join(__dirname,"netlist-calls.log"),event+"\n");
+  };
+  const net = (observed, side) => ({getNetlistFile:async () => {
+    trace(side+" file");
+    return {text:async () => {
+      trace(side+" text");
+      if (fixture.textError === side) throw Error("private synthetic read path");
+      return fixture.rawNetlists && Object.prototype.hasOwnProperty.call(fixture.rawNetlists, side)
+        ? fixture.rawNetlists[side] : JSON.stringify(observed);
+    }};
+  }});
   const other = JSON.parse(JSON.stringify(side));
   if (fixture.connectionFail) other.components.one.pinInfoMap["01"].net = "N2";
   if (fixture.pcbPinNumber) other.components.one.pinInfoMap["01"].number = fixture.pcbPinNumber;
@@ -289,7 +300,7 @@ const send = value => process.stdout.write(JSON.stringify({ok:true,value}));
     dmt_EditorControl:{openDocument:async id => id, activateDocument:async () => true,
                        waitForDocumentReady:async () => true},
     sch_Document:{waitForAllDocsConsistent:async () => ({ok:true})},
-    sch_ManufactureData:net(side), pcb_ManufactureData:net(other),
+    sch_ManufactureData:net(side, "sch"), pcb_ManufactureData:net(other, "pcb"),
     sch_Drc:drc(false), pcb_Drc:drc(fixture.drcFail),
     pcb_Document:{getCalculatingRatlineStatus:async () => "active",
                   getRatlines:async () => ({items:[],hasMore:false,total:0})},

@@ -60,7 +60,14 @@ const eda = {
         "01":{number:"01",net:"RTN_a"}
       }}
     }};
-    return {text:async () => JSON.stringify(netlist)};
+    return {text:async () => {
+      if (Object.prototype.hasOwnProperty.call(scenario, "rawNetlist")) {
+        trace("text", []);
+        if (scenario.textError) throw Error("private synthetic read path");
+        return scenario.rawNetlist;
+      }
+      return JSON.stringify(netlist);
+    }};
   }},
   pcb_PrimitiveComponent: {getAll: async () => {
     trace("components", []);
