@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 from contextlib import closing
+from math import isfinite
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -35,12 +36,24 @@ def export(args):
     frozen = export_guard.capture(root, "原始快照")
     if sum(key.lower().endswith(".eprj3") for key in frozen) != 1:
         raise ValueError("原始快照必须包含唯一 .eprj3 入口")
+
+    # 解码同时拒绝非标准常量及指数溢出，不能等封存后再判断。
+    def finite_number(token):
+        number = float(token)
+        if not isfinite(number):
+            raise ValueError("无效就绪回包数值")
+        return number
+
     try:
-        doctor = json.loads(run([*adapter, "doctor"]))
-        if not doctor["ok"] or not doctor["value"]["ok"]:
+        doctor = json.loads(run([*adapter, "doctor"]), object_pairs_hook=nets.unique_object,
+                            parse_float=finite_number, parse_constant=finite_number)
+        value = doctor.get("value") if type(doctor) is dict else None
+        if type(value) is not dict or doctor.get("ok") is not True or value.get("ok") is not True:
             raise ValueError("客户端未就绪")
-        editor = nets.required(doctor["value"], "version")
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        editor = value.get("version")
+        if type(editor) is not str or not editor or editor.strip() != editor or not editor.isprintable():
+            raise ValueError("无效客户端版本")
+    except (OSError, TypeError, ValueError, OverflowError, RuntimeError, subprocess.SubprocessError):
         raise RuntimeError("导出工具检查失败：客户端未就绪") from None
     js = Path(__file__).with_name("export-nets.js").resolve()
     with tempfile.TemporaryDirectory() as scratch:
