@@ -459,28 +459,34 @@ def _rebuild(a, b, docs):
     return a.tombstone == b.tombstone  # previously observed absence of this generation
 
 
-def _business(key, links, docs, logical):
+def _business(key, links, docs, logical) -> tuple[ObjectDelta, str | None]:
+    """Return the object result and an independent business coverage gap."""
     a, b = links
     kind = (a or b).kind
     n, x, opaque_a, gap_a = _state(a, docs[0], logical[0])
     m, y, opaque_b, gap_b = _state(b, docs[1], logical[1])
     if a is None or b is None or (gap_a == "object_or_generation_unverified"
                                 or gap_b == "object_or_generation_unverified") or a.kind != b.kind:
-        return ObjectDelta(key, kind, "UNKNOWN", n, m, reason="object_or_generation_unverified")
+        gap = "object_or_generation_unverified"
+        return ObjectDelta(key, kind, "UNKNOWN", n, m, reason=gap), gap
+    projection_gap = ("business_projection_unverified" if gap_a or gap_b else
+                      "outside_supported_business_fields" if opaque_a or opaque_b else None)
     if b.present and ((a.present and (a.generation, a.tombstone) != (b.generation, b.tombstone))
                       or (not a.present and a.tombstone is not None)):
         if _rebuild(a, b, docs):
-            return ObjectDelta(key, kind, "REBUILT", n, m, reason="different_reviewed_generation")
-        return ObjectDelta(key, kind, "UNKNOWN", n, m, reason="generation_continuity_unverified")
+            # This reason is positive evidence for identity, not a coverage
+            # gap. Independently missing business fields still limit the review.
+            return ObjectDelta(key, kind, "REBUILT", n, m, reason="different_reviewed_generation"), projection_gap
+        gap = "generation_continuity_unverified"
+        return ObjectDelta(key, kind, "UNKNOWN", n, m, reason=gap), gap
     if gap_a or gap_b:
-        return ObjectDelta(key, kind, "UNKNOWN", n, m, reason="business_projection_unverified")
+        return ObjectDelta(key, kind, "UNKNOWN", n, m, reason=projection_gap), projection_gap
     if a.present != b.present:
         status, fields = ("ADDED" if b.present else "REMOVED"), tuple(sorted(x.keys() | y.keys()))
     else:
         fields = tuple(sorted(field for field in x.keys() & y.keys() if x[field] != y[field]))
-        status = "CHANGED" if fields else "UNKNOWN" if opaque_a or opaque_b else "UNCHANGED"
-    return ObjectDelta(key, kind, status, n, m, fields,
-                       "outside_supported_business_fields" if opaque_a or opaque_b else None)
+        status = "CHANGED" if fields else "UNKNOWN" if projection_gap else "UNCHANGED"
+    return ObjectDelta(key, kind, status, n, m, fields, projection_gap), projection_gap
 
 
 def _admitted_documents(sources):
@@ -501,13 +507,17 @@ def _one(document, first, last, old, new, links, logical):
     bytes_state = "UNCHANGED" if first.raw == last.raw else "CHANGED"
     order, raw = _raw_delta(old.ordered, new.ordered)
     ids = {key[1] for mapping in links for key in mapping if key[0] == document}
-    objects = tuple(_business(key, tuple(mapping.get((document, key)) for mapping in links),
-                              (old, new), logical) for key in sorted(ids))
+    assessed = tuple(_business(key, tuple(mapping.get((document, key)) for mapping in links),
+                               (old, new), logical) for key in sorted(ids))
+    objects = tuple(obj for obj, _ in assessed)
     covered = [{row.native_key for row in mapping.values() if row.document == document} for mapping in links]
     unmapped = any(view.active.keys() - known or view.unresolved for view, known in zip((old, new), covered, strict=True))
     gaps = (("unmapped_or_ambiguous_rows",) if unmapped else ()) + (
         ("uninterpreted_document_header",) if old.header_unknown or new.header_unknown else ())
-    business = ("UNKNOWN" if gaps or any(o.status == "UNKNOWN" or o.reason is not None for o in objects) else
+    # Other object gaps are already exposed as the corresponding reasons.
+    # A rebuilt object's reason explains the generation change instead.
+    gaps += tuple(sorted({gap for obj, gap in assessed if obj.status == "REBUILT" and gap is not None}))
+    business = ("UNKNOWN" if gaps or any(gap is not None for _, gap in assessed) else
                 "CHANGED" if any(o.status != "UNCHANGED" for o in objects) else "UNCHANGED")
     return DocumentDelta(document, bytes_state, order, raw, objects, business, gaps)
 

@@ -50,7 +50,7 @@ class SerializationDeltaTests(unittest.TestCase):
         entries = {part.location: source_locator.Entry(part.location, original_index.OriginalBinding(
             native.PROJECT, version, "independent-artifact:" + str(index), part.sha256))
             for index, part in enumerate(originals)}
-        index = native.expected_pins(version) if inventory else None
+        index = native.expected_pins(version) if inventory is True else inventory or None
         binding = native.bind(tuple(originals), version, pins=index)
         each = tuple(entries.values())
         manifest = source_locator.Manifest(native.PROJECT, version, each)
@@ -129,6 +129,100 @@ class SerializationDeltaTests(unittest.TestCase):
         for wrong in (stale_pin, falsely_same):
             out, = self.check(previous, (after[0], wrong)).documents
             self.assertEqual((out.objects[0].status, out.raw_bytes), ("UNKNOWN", "CHANGED"))
+
+    def reviewed_rebuild(self, *, was_present=True, reversed_rows=False, opaque=False):
+        key = "save-witness"
+        deleted = native.row("TEXT", key, None, 10 if was_present else 12)
+        old_row = text(key, "same display", ticket=7) if was_present else deleted
+        new_row = text(key, "same display", ticket=14 if was_present else 18,
+                       **({"unknown_extension": True} if opaque else {}))
+        adjacent = self.page(Q, text(key, "unrelated on another page", ticket=30))
+        earlier = self.anchors(
+            "before", scope=BOTH, pages={P: self.page(P, old_row), Q: adjacent},
+            objects=(note(P, key, present=was_present, tombstone=None if was_present else (12, "a")),
+                     note(Q, key)))
+        records = (new_row, deleted) if reversed_rows else (deleted, new_row)
+        later = self.anchors(
+            "after", scope=BOTH, pages={P: self.page(P, *records), Q: adjacent},
+            objects=(note(P, key, generation="reviewed-new", tombstone=(10 if was_present else 12, "a")),
+                     note(Q, key)))
+        return earlier, later
+
+    def test_reviewed_rebuild_is_a_business_change_not_a_coverage_gap(self):
+        for was_present in (True, False):
+            for reversed_rows in (False, True):
+                with self.subTest(was_present=was_present, reversed_rows=reversed_rows):
+                    old, new = self.reviewed_rebuild(was_present=was_present, reversed_rows=reversed_rows)
+                    report = self.check(old, new, scope=BOTH)
+                    p, q = report.documents
+                    rebuilt, = p.objects
+                    self.assertEqual((rebuilt.status, rebuilt.reason, rebuilt.before_line, rebuilt.after_line),
+                                     ("REBUILT", "different_reviewed_generation", 2 if was_present else None,
+                                      2 if reversed_rows else 3))
+                    self.assertEqual((q.document, q.business, q.raw_bytes, q.rows, q.gaps),
+                                     (Q, "UNCHANGED", "UNCHANGED", (), ()))
+                    self.assertEqual((report.status, p.business, p.gaps, p.raw_bytes),
+                                     ("CHANGED", "CHANGED", (), "CHANGED"))
+
+    def test_reviewed_rebuild_does_not_cover_opaque_fields_or_unknown_generation(self):
+        old, new = self.reviewed_rebuild(opaque=True)
+        report = self.check(old, new, scope=BOTH)
+        p, q = report.documents
+        self.assertEqual((report.status, p.business, p.gaps, q.business),
+                         ("UNKNOWN", "UNKNOWN", ("outside_supported_business_fields",), "UNCHANGED"))
+        self.assertEqual((p.objects[0].status, p.objects[0].reason),
+                         ("REBUILT", "different_reviewed_generation"))
+
+        old, new = self.reviewed_rebuild()
+        current = replace(new[1], objects=(replace(new[1].objects[0], generation="one"), new[1].objects[1]))
+        report = self.check(old, (new[0], current), scope=BOTH)
+        p, q = report.documents
+        self.assertEqual((report.status, p.business, p.objects[0].status, p.objects[0].reason, q.business),
+                         ("UNKNOWN", "UNKNOWN", "UNKNOWN", "generation_continuity_unverified", "UNCHANGED"))
+
+    def test_reviewed_component_rebuild_does_not_replace_a_missing_actual_endpoint(self):
+        fixture = native.JLCAdapterTests
+        entry, pcb, page = fixture._life_case()
+        inventory = fixture._attested_generation(revision="last")
+        first = self.anchors("first", scope=FULL, files=native.files(ref="J8"),
+                             objects=(component(),), inventory=True)
+        current_object = replace(component(), generation="new-generation", tombstone=(90, "a"),
+                                 logical_uid="new-owner")
+        pad_row = native.row("PAD_NET", ["PAD_NET", native.PCB_ID, "01", "e7"], {"padNet": "$3"}, 13).encode()
+        self.assertEqual(pcb.raw.count(pad_row), 1)
+        missing = replace(pcb, raw=pcb.raw.replace(pad_row, b"", 1))
+        for source, coverage in ((pcb, "outside_supported_business_fields"),
+                                 (missing, "business_projection_unverified")):
+            with self.subTest(coverage=coverage):
+                files = (entry, source, page)
+                actual = native.observe(files, jlc_adapter.LOGICAL, revision="last", pins=inventory)
+                if source is missing:
+                    self.assertEqual(actual.status, "UNKNOWN")
+                    self.assertIn("schematic_generation_binding_mismatch", {gap.reason for gap in actual.gaps})
+                else:
+                    self.assertEqual(actual.status, "READ")
+                current = self.anchors("last", scope=FULL, files=files, objects=(current_object,), inventory=inventory)
+                result = self.check(first, current, scope=FULL)
+                _, sheet = result.documents
+                rebuilt, = sheet.objects
+                self.assertEqual((rebuilt.status, rebuilt.reason), ("REBUILT", "different_reviewed_generation"))
+                self.assertEqual((result.status, sheet.business), ("UNKNOWN", "UNKNOWN"))
+                self.assertIn(coverage, sheet.gaps)
+                if source is missing:
+                    self.assertNotIn("outside_supported_business_fields", sheet.gaps)
+
+    def test_rebuild_result_cannot_survive_withdrawal_or_narrowing_on_release(self):
+        old, new = self.reviewed_rebuild()
+        issued = audit.Grant(BOTH, old[1], new[1])
+        after = new[1]
+        target = next(pin for pin in after.documents if pin.document == P).source.binding.artifact_id
+        narrowed = dict(after.originals.grants)
+        narrowed[target] = replace(narrowed[target], last_line=1, max_lines=1)
+        restricted = replace(issued, after=replace(after, originals=replace(after.originals, grants=narrowed)))
+        for latest in (None, restricted):
+            recheck = iter((issued, latest))
+            result = self.check(old, new, scope=BOTH, transition=lambda _: next(recheck))
+            self.assertEqual(result, audit.Report(reasons=("authorization_unavailable",)))
 
     def test_older_tombstone_and_resurrection_cannot_prove_generation_continuity(self):
         row = text("same", "PRIVATE-TEXT", ticket=21)
