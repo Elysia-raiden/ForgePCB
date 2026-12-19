@@ -613,6 +613,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     if verify_pcb_preflight:
         outline = design["board"]
         preflight_outline = deepcopy({name: outline[name] for name in dimensions if name in outline})
+    expected_pads = build_routing.expected_geometry(design) if two_sided_smd else None
+    if two_sided_smd:
+        ground_role.check_design(design, ground_target)
     stage, dest = tmp / "raw", tmp / "project"
     build = [args.node, str(args.scripts/"build.js"), "--dir", str(stage), "--design"]
     save(tmp/"shape.json", design)
@@ -627,10 +630,9 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
         # before exposing them to callbacks. The callback only sees a copy;
         # check_inputs still protects the independent design after it returns.
         try:
-            routed_pads = build_routing.check_geometry(design, geometry, route_options.get("escape"))
-        except ValueError:
-            raise ValueError("生成器 geometry 证据 UNKNOWN：footprints 稳定身份、镜像、"
-                             "焊盘脚号、实际层或位置与独立声明不符") from None
+            routed_pads = build_routing.check_geometry(expected_pads, geometry, route_options.get("escape"))
+        except ValueError as exc:
+            raise ValueError(f"生成器 geometry 证据 UNKNOWN：footprints：{exc}") from None
         capability["two_sided_smd"] = True
     isolated_geometry = two_sided_smd or _symbol_plan is not None or bool(_wire_pages)
     design["sch"] = wire(design, deepcopy(geometry) if isolated_geometry else geometry)
@@ -724,7 +726,7 @@ class PendingGroundBuild:
 
 def _checked_ground(target, source, raw, report, design, widths, rules, netlists, footprint_plan,
                     proof, metrology, ground_target):
-    report["saved_pads"], report["ground_audit"] = build_routing.verify_saved(
+    report["saved_pads"], report["saved_geometry"], report["ground_audit"] = build_routing.verify_saved(
         target, source, design, report.pop("_routed_pads"), netlists, footprint_plan,
         observations=raw, rules=rules, ground_evidence=proof, ground_metrology=metrology,
         ground_target=ground_target)
@@ -911,8 +913,6 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     constraints, footprint_plan, declared_sides = build_binding.prepare(
         design, circuit, indexed, intent, deepcopy(footprint_map), footprint_review,
         two_sided_smd=two_sided_smd, locks=locks)
-    if two_sided_smd:
-        ground_role.check_design(design, ground_target)
     with tempfile.TemporaryDirectory(dir=out) as work:
         tmp = Path(work)
         captured_pages = []

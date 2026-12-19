@@ -410,6 +410,9 @@ class BuildJoinTests(unittest.TestCase):
             fingerprint = project.digest(project.snapshot(self.out/"project"))
             self.assertEqual(report["poses"], dict(status="PASS", parts=4, locked=1))
             self.assertEqual(report["saved_pads"], 8)
+            self.assertEqual(report["saved_geometry"], dict(
+                report["geometry"], scope="saved_rectangular_pads_lines_through_vias",
+                lines=len(routed[0]), vias=len(routed[1])))
             self.assertEqual(report["ground_geometry"]["touching_ground_pads"], 1)
             self.assertEqual(report["ground_geometry"]["scope"], "single_solid_rectangular_ground")
             self.assertEqual(report["ground_audit"]["raw"]["status"], "MISMATCH")
@@ -1191,7 +1194,7 @@ class BuildJoinTests(unittest.TestCase):
             self.assertEqual(observed["forgepcb"]["fingerprint"], project.digest(project.snapshot(self.out/"project")))
             nets.decode(self.exported["observations"])
 
-    def test_fresh_seal_does_not_make_query_pad_geometry_authoritative(self):
+    def test_query_and_native_pad_geometry_must_independently_match(self):
         for mode in ("translate-query", "swap-query", "size-query", "native-layer", "native-shape",
                      "native-origin-shift", "native-size"):
             self.set_case()
@@ -1211,10 +1214,59 @@ class BuildJoinTests(unittest.TestCase):
                     "native-origin-shift": dict(centerY=120),
                     "native-size": dict(defaultPad=dict(padType="RECT", width=31, height=30, radius=0)),
                 }[mode]
-            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "保存的焊盘|封装|焊盘"):
+            query = mode.endswith("-query")
+            with self.subTest(mode=mode), patch.object(grid, "route", wraps=grid.route) as route:
+                with self.assertRaisesRegex(ValueError, r"geometry 证据.*uid-b\.2" if query else "封装|焊盘"):
+                    self.run_join(escape=None)
+                self.assertEqual(route.call_count, 0 if query else 1)
+                self.assertEqual("observations" in self.exported, not query)
+                self.assertFalse(self.final.exists())
+
+    def test_missing_independent_geometry_never_invokes_generator_or_router(self):
+        for omission in ("frame", "cut_corner", "pads"):
+            self.set_case()
+            if omission == "frame":
+                del self.design["board"]["height"]
+            elif omission == "cut_corner":
+                self.design["board"]["outline_counterclockwise"] = [[0, 0], [600, 0], [580, 450], [0, 450]]
+            else:
+                self.design["parts"][2]["footprint"].pop("pads")
+            with (self.subTest(omission=omission), patch.object(self, "generator") as generator,
+                  patch.object(grid, "route") as route):
+                with self.assertRaisesRegex(ValueError, "独立.*板框|板框轮廓|缺少独立.*焊盘"):
+                    self.run_join()
+                generator.assert_not_called()
+                route.assert_not_called()
+                self.assertFalse((self.out/"project").exists())
+                self.assertFalse(self.final.exists())
+
+    def test_saved_candidate_with_via_removed_after_generation_cannot_publish(self):
+        self.set_case()
+        checked = builder.verify_board
+        vanished = []
+
+        def lose_via_after_first_verify(path, design, widths):
+            result = checked(path, design, widths)
+            if not vanished:
+                docs = emit.sections(path, "PCB", saved=True)
+                with path.open("w", encoding="utf-8", newline="\n") as f:
+                    for doc in docs:
+                        for head, body in doc:
+                            if head["type"] == "VIA":
+                                vanished.append(body["netName"])
+                            else:
+                                f.write(f"{emit.encode(head)}||{emit.encode(body)}|\n")
+            return result
+
+        with patch.object(builder, "verify_board", side_effect=lose_via_after_first_verify) as check:
+            with self.assertRaisesRegex(ValueError, "存在断路或孤立铜段"):
                 self.run_join(escape=None)
-            self.assertFalse(self.final.exists())
-            self.assertTrue(self.exported["observations"])
+            self.assertEqual(check.call_count, 1)
+        self.assertTrue(vanished)
+        sch, pcb, seal = nets.decode(self.exported["observations"])
+        self.assertEqual(sch, pcb)
+        self.assertEqual(seal["fingerprint"], project.digest(project.snapshot(self.out/"project")))
+        self.assertFalse(self.final.exists())
 
     def test_coordinated_pin_omission_cannot_hide_existing_physical_pad(self):
         for remove_native_map, remove_declared_pad in ((False, False), (True, False), (True, True)):
@@ -1237,7 +1289,7 @@ class BuildJoinTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "焊盘与引脚未齐套|保存的封装物理焊盘")):
                 self.run_join(escape=None)
             self.assertFalse(self.final.exists())
-            self.assertTrue(self.exported["observations"])
+            self.assertEqual("observations" in self.exported, remove_declared_pad)
 
     def test_fresh_seal_cannot_hide_native_footprint_short_or_unknown_record(self):
         self.set_case()

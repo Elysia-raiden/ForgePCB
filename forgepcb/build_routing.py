@@ -1,7 +1,7 @@
 """双面构建入口的独立身份、面别和逐脚几何联结。"""
 from decimal import Decimal, Inexact, localcontext
 
-from . import board, grid, native_poses, project
+from . import board, clearance, grid, native_poses, project
 
 
 # 原生层编号和角色必须共证；不能根据文字、netName 为空或显示用途猜测非导体。
@@ -37,14 +37,42 @@ def declare(design, intent, indexed, locks):
     return sides
 
 
-def check_geometry(design, geometry, escape):
-    """实际几何必须以稳定原生 ID 齐套，且逐脚实报字符串引脚、网络和实际铜层。"""
+def expected_geometry(design):
+    """在调用外部生成器前固定已声明的矩形板框及逐脚世界几何。"""
+    frame = design.get("board")
+    if (type(frame) is not dict or type(frame.get("layers")) is not int or frame["layers"] != 2
+            or not all(clearance.finite(frame.get(k)) and 0 < frame[k] <= 10**12
+                       for k in ("width", "height"))):
+        raise ValueError("双面构建缺少独立双层矩形板框")
+    if "outline_counterclockwise" in frame:
+        w, h = frame["width"], frame["height"]
+        ring = frame["outline_counterclockwise"]
+        if (type(ring) is not list or len(ring) != 4
+                or any(type(p) is not list or len(p) != 2 or not all(map(clearance.finite, p)) for p in ring)
+                or ring != [[0, 0], [w, 0], [w, h], [0, h]]):
+            raise ValueError("双面构建不支持所声明的板框轮廓")
+    expected = {}
+    with localcontext() as context:
+        context.prec = 48
+        context.traps[Inexact] = True
+        for part in design["parts"]:
+            ref = part["id"]
+            side = design["pcb"]["sides"][ref]
+            x, y, angle = design["pcb"]["place"][ref]
+            pose = dict(x=x, y=y, angle=angle)
+            expected[side["object_id"]] = (ref, {
+                pin: (part["pins"][pin], side["layer"], *_placed(pose, local))
+                for pin, local in _local_pads(part).items()
+            })
+    return expected
+
+
+def check_geometry(expected, geometry, escape):
+    """按稳定 UID 与精确脚号核对独立设计及实际生成的世界铜几何。"""
     if escape is not None and (not isinstance(escape, (list, tuple)) or
                               not escape or not all(isinstance(e, grid.EscapePlan) for e in escape)):
         raise ValueError("双面构建只支持按稳定身份声明的逐脚 EscapePlan")
-    spec = design["pcb"]["sides"]
-    pins_by_ref = {part["id"]: part["pins"] for part in design["parts"]}
-    by_uid = {row["object_id"]: (ref, row["layer"], pins_by_ref[ref]) for ref, row in spec.items()}
+    by_uid = dict(expected)
     footprints = geometry.get("footprints") if isinstance(geometry, dict) else None
     if not isinstance(footprints, list):
         raise ValueError("双面构建缺少原生封装几何")
@@ -53,28 +81,37 @@ def check_geometry(design, geometry, escape):
         if not isinstance(part, dict) or type(part.get("native_id")) is not str:
             raise ValueError("几何缺少实际稳定身份")
         uid = part["native_id"]
-        expected = by_uid.pop(uid, None)
-        if expected is None:
-            raise ValueError(f"{uid} 几何稳定身份缺失或重复")
-        ref, layer, pins = expected
+        wanted = by_uid.pop(uid, None)
+        if wanted is None:
+            raise ValueError("几何稳定身份未知或重复")
+        ref, pins = wanted
         if (("ref" in part and part["ref"] != ref)
                 or any(part.get(k, False) is not False for k in ("mirror", "isMirror"))):
             raise ValueError(f"{uid} 几何位号或镜像状态不符")
-        observed = {}
+        observed = set()
         if not isinstance(part.get("pads"), list) or not part["pads"]:
             raise ValueError(f"{uid} 缺少逐脚焊盘")
         for pad in part["pads"]:
             if (not isinstance(pad, dict) or type(pad.get("num")) is not str
                     or type(pad.get("net")) is not str or pad["num"] in observed
-                    or type(pad.get("layer")) is not int or pad["layer"] != layer
+                    or type(pad.get("layer")) is not int
                     or not isinstance(pad.get("boardAt"), list) or len(pad["boardAt"]) != 2
                     or "width" not in pad or "height" not in pad):
                 raise ValueError(f"{uid} 焊盘脚号、网络或实际铜层不符")
-            observed[pad["num"]] = pad["net"]
-            routed[uid, pad["num"]] = (pad["net"], layer, *map(_number, pad["boardAt"]),
-                                       _number(pad["width"]), _number(pad["height"]))
-        if observed != pins:
-            raise ValueError(f"{uid} 几何物理脚号或网络与独立设计不符")
+            pin = pad["num"]
+            if pin not in pins:
+                raise ValueError(f"{uid} 几何报告含独立声明之外的焊盘脚号")
+            actual = (pad["net"], pad["layer"], *map(_number, pad["boardAt"]),
+                      _number(pad["width"]), _number(pad["height"]))
+            wanted_pad = pins[pin]
+            if wanted_pad != actual:
+                field = next(name for name, a, b in zip(
+                    ("网络", "实际层", "中心 X", "中心 Y", "宽度", "高度"), wanted_pad, actual) if a != b)
+                raise ValueError(f"{uid}.{pin} 生成焊盘的{field}与独立封装和位姿不符")
+            observed.add(pin)
+            routed[uid, pin] = actual
+        if observed != pins.keys():
+            raise ValueError(f"{uid} 生成铜没有覆盖独立设计的全部物理脚")
     if by_uid:
         raise ValueError("双面焊盘几何未齐套")
     return routed
@@ -106,7 +143,10 @@ def _local_pads(part):
         if not isinstance(row, list) or len(row) != 5 or type(row[0]) is not str or row[0] in found:
             raise ValueError(f"{part['id']} 封装设计焊盘字段或字符串脚号不符")
         pin, *xywh = row
-        found[pin] = tuple(map(_number, xywh))
+        local = tuple(map(_number, xywh))
+        if min(local[2:]) <= 0:
+            raise ValueError(f"{part['id']}.{pin} 独立设计焊盘尺寸不是正数")
+        found[pin] = local
     if not found or found.keys() != part["pins"].keys():
         raise ValueError(f"{part['id']} 独立设计封装焊盘与引脚未齐套")
     return found
@@ -208,7 +248,7 @@ def _check_pcb_records(records, *, checked_pour=False):
                             layer is None and not body.keys() & {"x", "y", "startX", "startY", "path", "text"}))):
                     continue
             elif checked_pour and kind in ("POUR", "POURED"):
-                continue  # 仅限当前版本已验证过的唯一一对；其他图元不继承权限。
+                continue  # 仅准交由独立覆铜审计验证；这一轮不把它当作走线或连通证据。
             elif kind in _PCB_KINDS:
                 continue
             elif kind == "LINE" and type(layer) is int and layer in _COPPER:
@@ -268,6 +308,36 @@ def _placed(body, local):
     return _number(body["x"]) + dx, _number(body["y"]) + dy, w, h
 
 
+def _saved_clearance(records, outline, pads, rules):
+    """Re-run continuous clearance/connectivity on the candidate's own saved copper."""
+    from . import native_pour
+
+    def mil(value):
+        exact = _number(value)
+        result = float(exact)
+        if _number(result) != exact:
+            raise ValueError("保存铜几何不能无损进入连续净距模型")
+        return result
+
+    native_poses._layers(records)
+    # The exact saved edge must match before the rectangle dimensions can be
+    # used by the numerical checker. CANVAS view settings are not board edges.
+    native_pour._board_rect(records, outline)
+    footprints = [dict(ref=uid, pads=[dict(num=pin, net=net, layer=layer, hole=None,
+                                          boardAt=[mil(x), mil(y)], width=mil(w), height=mil(h))])
+                  for (uid, pin), (net, layer, x, y, w, h) in pads.items()]
+    tracks = [dict(net=row["netName"], layer=row["layerId"], width=mil(row["width"]),
+                   points=[[mil(row["startX"]), mil(row["startY"])], [mil(row["endX"]), mil(row["endY"])]])
+              for row in records["LINE"].values() if row["layerId"] in _COPPER]
+    vias = [dict(net=row["netName"], at=[mil(row["centerX"]), mil(row["centerY"])],
+                 diameter=mil(row["viaDiameter"]), drill=mil(row["holeDiameter"]))
+            for row in records["VIA"].values()]
+    result = clearance.verify(outline, dict(units=dict(pcb="mil"), footprints=footprints),
+                              tracks, vias, rules, two_sided_smd=True)
+    return dict(result, scope="saved_rectangular_pads_lines_through_vias",
+                lines=len(tracks), vias=len(vias))
+
+
 def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
                  observations=None, rules=None, ground_evidence=None, ground_metrology=None, ground_target=None):
     """封存版本的 PCB PAD_NET → COMPONENT UID → 嵌入 FOOTPRINT PAD 实读联结。
@@ -276,7 +346,7 @@ def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
     https://prodocs.lceda.cn/en/format/primitives/pcb/pad/ 。
     保存与实例同面的零原点封装；底面局部几何已声明为 native_top。
     有观测时必须由独立封存凭证在严格入口取得物理 PASS；不走历史矩形回退。
-    有观测时返回 (逐脚计数, 完整地铜审计)，无观测时保持原逐脚计数接口。
+    有观测时返回 (逐脚计数, 保存铜终检, 完整地铜审计)，无观测时保持逐脚计数接口。
     """
     files = project.snapshot(root)
     if project.digest(files) != fingerprint:
@@ -349,9 +419,11 @@ def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
             if actual.keys() != routed.keys():
                 raise ValueError("原生 PAD_NET 未精确覆盖全部物理端点")
         ground = None
+        _check_pcb_records(records, checked_pour=observations is not None)
         if observations is not None:
             if rules is None:
                 raise ValueError("覆铜证据缺少同版构建规则")
+            geometric = _saved_clearance(records, design["board"], actual, rules)
             # Local import: the audit independently reads the native pad coverage,
             # using the same supported footprint/copper primitives as this module.
             from . import pour_evidence
@@ -364,9 +436,8 @@ def verify_saved(root, fingerprint, design, routed, netlists, footprint_plan, *,
                 checkpoint=proof.checkpoint, outline=design["board"], rules=rules, ground_target=ground_target)
             if ground["physical"]["status"] != "PASS":
                 raise pour_evidence.UnprovenGround(ground)
-        _check_pcb_records(records, checked_pour=ground is not None)
     except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
         raise ValueError(f"缺少可核验的原生 PAD_NET 或封装焊盘证据：{exc}") from exc
     if project.snapshot(root) != files:
         raise ValueError("读取保存焊盘期间工程发生变化")
-    return len(actual) if ground is None else (len(actual), ground)
+    return len(actual) if ground is None else (len(actual), geometric, ground)
