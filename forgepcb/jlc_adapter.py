@@ -10,6 +10,7 @@ client 是票据来源，不是版本。不要用待验数据给自己签发来�
 
 限单 PCB、扁平页、每个具名网一个稳定 WIRE，按显式 Unique ID 对齐，脚来自
 PCB PAD_NET 并逐脚比对独立预期清单；并非独立重建原理图电气连接。
+LOGICAL 中有明确同页当代 WIRE 的 LINE 只保留原行，不以线段位置推网。
 默认 StaticJLC 不解释库文档、协同编辑和多板。显式 CompositeJLC（路径入口
 composite=True）另支持单 PCB 与内嵌 DEVICE 的窄只读几何；DEVICE 只保留有据
 META，不解析其引用或将库数据补作板上事实。逻辑及原来的单文档行为不变。
@@ -41,7 +42,7 @@ import json
 from pathlib import Path
 import re
 
-from . import adapters, board, identity
+from . import adapters, board, identity, sch_scope
 from .adapters import (Artifact, CanvasSource, Capability, Frame, Gap, NativeOutline, NativePlacement,
                        NativeView, Opaque, Profile, Quantity, RecordSource, Scope, Thickness)
 from .nets import required, unique_object
@@ -50,7 +51,7 @@ from .nets import required, unique_object
 LOGICAL = Scope("logical", "project", "static-folder")
 GEOMETRY = Scope("geometry", "board", "static-folder")
 _PROFILE = Profile("JLCEDA Pro", "4.1.128", "R05b-read-02", (
-    Capability("read", LOGICAL, "SCH_PAGE/ATTR/WIRE + PCB/NET/PAD_NET + trusted pin inventory"),
+    Capability("read", LOGICAL, "SCH_PAGE/ATTR/WIRE (bounded LINE) + PCB/NET/PAD_NET + trusted pin inventory"),
     Capability("read", GEOMETRY, "PCB/LAYER/LAYER_PHYS/POLY/COMPONENT; rectangle"),
 ))
 _COMPOSITE_PROFILE = Profile(_PROFILE.tool, _PROFILE.tool_version, "R05b-JLC-COMPOSITE", (
@@ -130,6 +131,17 @@ class _Row:
     source: RecordSource
     body: dict | None
     raw: str
+    header: dict
+
+
+@dataclass(frozen=True)
+class _WirePage:
+    uuid: str
+    locations: tuple[str, ...]
+    devices = frozenset()
+
+    def where(self, phase, i):
+        return self.locations[i]
 
 
 class _Evidence:
@@ -189,6 +201,57 @@ def _plain_device_meta(body):
                     for field in ("tags", "images") if field in body))
 
 
+def _check_logical_lines(uuid, dochead, selected, versions, duplicates, evidence):
+    # Use the existing page checker on exact current source rows only. This
+    # is a read-only ownership proof, not a plan or whole-page write admission.
+    # Missing LINE has historically been legal in the logical projection.
+    line_keys = {uid for uid, rows in versions.items()
+                 if any(row.source.kind == "LINE" for row in rows.values())}
+    if not line_keys:
+        return
+    header, header_body, header_locator = dochead
+    wires = {row.header["id"]: row for row in selected["WIRE"]}
+    invalid = set()
+    for uid in sorted(line_keys | {wire.source.native_id for wire in wires.values()}):
+        history = versions[uid]
+        rows = history.values()
+        latest = history[max(history)]
+        if (uid in duplicates or len({r.source.ticket for r in rows}) != len(rows)
+                or len({r.header["id"] for r in rows}) != 1
+                or len({r.source.kind for r in rows}) != 1):
+            evidence.block(latest, "ambiguous_schematic_line_or_wire")
+            invalid.add(uid)
+        elif latest.body is not None and any(row.body is None for row in rows):
+            # The WIRE v2 generation proof binds NET/PCB endpoints, not LINE
+            # ownership. Cross-key tickets/order cannot prove a new association.
+            evidence.block(latest, "unproven_schematic_line_or_wire_generation")
+            invalid.add(uid)
+    used = set()
+    for line in selected["LINE"]:
+        owner = line.body.get("lineGroup")
+        wire = wires.get(owner) if type(owner) is str else None
+        if line.source.native_id in invalid:
+            continue
+        if wire is None or wire.source.native_id in invalid:
+            evidence.block(line, "unproven_schematic_line_owner")
+            continue
+        try:
+            # Re-read this same raw native row in the page checker's numeric
+            # representation. The original exact Decimal/row remain untouched.
+            projection = [(header, json.loads(header_body, parse_constant=_reject))]
+            projection.extend((row.header, json.loads(row.raw.removesuffix("|"), parse_constant=_reject))
+                              for row in (wire, line))
+            page = _WirePage(uuid, (header_locator, wire.source.locator, line.source.locator))
+            sch_scope._check_page(projection, page, "逻辑读取")
+        except _INVALID:
+            evidence.block(line, "invalid_schematic_line_scope")
+        else:
+            used.add(owner)
+    for key in sorted(wires.keys() - used):
+        if wires[key].source.native_id not in invalid:
+            evidence.block(wires[key], "unproven_schematic_wire_members")
+
+
 def _records(file, evidence, *, read_pad_nets, composite=False):
     """同一 DOCHEAD 身份内，所有种类、墓碑共用键。先查所有等票冲突再取最新。"""
     try:
@@ -197,11 +260,12 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
         evidence.gap("invalid_encoding", f"{file.location}:byte:{getattr(error, 'start', 0)}")
         return None
     doc = client = primary_where = None
+    logical_header = None
     section = None
     headers = {}
     devices = {}
     versions = defaultdict(dict)
-    conflicts = set()
+    conflicts, duplicates = set(), set()
     lines = text.split("\n")
     for line, raw in enumerate(lines, 1):
         if not raw.strip():
@@ -254,6 +318,8 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
                     evidence.gap("unsupported_document", where, key[1])
                     return None
                 doc, client = key, required(data, "client")
+                if read_pad_nets and doc[0] == "SCH_PAGE" and logical_header is None:
+                    logical_header = head, payload, where
                 continue
             if composite and section is None:
                 uid = required(head, "id")
@@ -271,7 +337,7 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
             else:
                 evidence.gap("invalid_record", where)
             return None
-        row = _Row(RecordSource(kind, uid, where, ticket, client), data, value)
+        row = _Row(RecordSource(kind, uid, where, ticket, client), data, value, head)
         if composite and section[1] is None:
             _unsupported(evidence, section[0] + "/" + kind, where, uid,
                          "unscoped_native_record")
@@ -281,6 +347,8 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
             continue
         version = ticket, client
         old = versions[uid].get(version)
+        if old and logical_header is not None:
+            duplicates.add(uid)
         identity_scope = doc[0] == "PCB" or read_pad_nets
         if old and ((old.source.kind, old.raw) != (kind, value)
                     or (doc[0] == "PCB" and kind in {"COMPONENT", "ATTR", "PAD_NET"})):
@@ -335,13 +403,16 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
         row = rows[max(rows)]
         evidence.records.append(row.source)
         if row.body is not None:
-            if row.source.kind not in _KINDS[doc[0]]:
+            if row.source.kind not in _KINDS[doc[0]] and not (
+                    logical_header is not None and row.source.kind == "LINE"):
                 evidence.block(row, "unsupported_primitive")
             elif doc[0] == "PCB" and deletions and _belongs_to_deleted_identity(
                     row, deletions, read_pad_nets):
                 evidence.block(row, "unproven_component_generation")
             else:
                 selected[row.source.kind].append(row)
+    if logical_header is not None:
+        _check_logical_lines(doc[1], logical_header, selected, versions, duplicates, evidence)
     return doc, selected, deletions, headers
 
 
