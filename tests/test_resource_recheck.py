@@ -255,3 +255,80 @@ class ResourceRecheckTests(TestCase):
         read.assert_not_called()
         self.assertEqual(result["before"]["reason"], "lock_scope_unverified")
         self.assertEqual(result["budget"]["completed_attempts"], 0)
+
+    def test_unaccepted_library_identity_never_changes_either_projected_report(self):
+        authority = auth(self.spec, self.locks, self.choices, self.before, self.after)
+        both = self.compare(authority=authority)
+        for denied, verified in (("before", "after"), ("after", "before")):
+            original = getattr(self, denied)
+            kept = getattr(self, verified)
+            # If the other side is rejected, the only accepted side receives
+            # the full allowance, even when it was originally evaluated second.
+            expected = resource_conflicts.analyze(self.spec, kept.library, locks=self.locks,
+                                                  allowed=self.choices, budget=24)
+            outputs = []
+            for label, hide in (("hidden-name-one", False), ("hidden-name-two", True)):
+                with self.subTest(denied=denied, label=label):
+                    changed = deepcopy(original.library)
+                    changed["source"]["revision"] = label
+                    if hide:
+                        changed["functions"]["I2C1"]["SDA"][0] = "unknown-native-pad"
+                    untrusted = replace(original, revision=label + "-revision", scope=label + "-scope",
+                                        library=changed)
+                    with (patch.object(pin_review_delta, "explain", wraps=pin_review_delta.explain) as confirm,
+                          patch.object(resource_conflicts, "analyze", wraps=resource_conflicts.analyze) as solve):
+                        report = self.compare(authority=authority, **{denied: untrusted})
+                    confirm.assert_called_once_with(kept, kept)
+                    solve.assert_called_once()
+                    self.assertEqual(solve.call_args.args[1], kept.library)
+                    self.assertEqual(solve.call_args.kwargs["locks"], self.locks)
+                    self.assertIsNone(report["library_delta"])
+                    self.assertEqual(report[denied], dict(
+                        status="UNKNOWN", reason="library_scope_unverified", solver_observation=None,
+                        conflicts=(), alternatives=(), alternatives_status="UNKNOWN", evidence=None))
+                    self.assertEqual(report[verified]["revision"], kept.revision)
+                    self.assertEqual(report[verified]["scope"], kept.scope)
+                    self.assertEqual(report[verified]["conflicts"], both[verified]["conflicts"])
+                    self.assertEqual(report[verified]["alternatives"], expected["alternatives"])
+                    self.assertEqual(report["budget"], expected["budget"])
+                    self.assertNotIn(label, json.dumps(report))
+                    outputs.append(report)
+            self.assertEqual(len(outputs), 2)
+            self.assertEqual(outputs[0], outputs[1])
+
+    def test_neither_scope_accepted_spends_nothing_or_echoes_any_identity(self):
+        authority = auth(self.spec, self.locks, self.choices, self.before, self.after)
+        reports = []
+        for change in ("hidden-a", "hidden-b"):
+            before = replace(self.before, revision=change + "-prev", scope=change + "-old")
+            after = replace(self.after, revision=change + "-new", scope=change + "-other")
+            with (patch.object(pin_review_delta, "explain", wraps=pin_review_delta.explain) as confirm,
+                  patch.object(resources, "solve", wraps=resources.solve) as solve):
+                report = self.compare(before=before, after=after, budget=0, authority=authority)
+            confirm.assert_not_called()
+            solve.assert_not_called()
+            self.assertEqual(report["before"], report["after"])
+            self.assertEqual(report["before"]["reason"], "library_scope_unverified")
+            self.assertNotIn("revision", report["before"])
+            self.assertNotIn("scope", report["before"])
+            self.assertNotIn(change, json.dumps(report))
+            self.assertIsNone(report["library_delta"])
+            self.assertEqual(report["budget"], dict(limit=0, completed_attempts=0, accounted_attempt_budget=0,
+                                                     exhausted=False))
+            reports.append(report)
+        self.assertEqual(reports[0], reports[1])
+
+    def test_budget_exhaustion_is_not_scope_rejection_and_retains_accepted_identity(self):
+        authority = auth(self.spec, self.locks, self.choices, self.before, self.after)
+        for denied, verified in (("before", "after"), ("after", "before")):
+            kept = getattr(self, verified)
+            untrusted = replace(getattr(self, denied), scope="untrusted-budget-neighbor")
+            with patch.object(resources, "solve", wraps=resources.solve) as solve:
+                report = self.compare(budget=0, authority=authority, **{denied: untrusted})
+            solve.assert_not_called()
+            self.assertEqual((report[verified]["reason"], report[verified]["revision"], report[verified]["scope"]),
+                             ("not_evaluated_budget", kept.revision, kept.scope))
+            self.assertEqual(report[denied]["reason"], "library_scope_unverified")
+            self.assertNotIn("scope", report[denied])
+            self.assertEqual(report["budget"], dict(limit=0, completed_attempts=0, accounted_attempt_budget=0,
+                                                     exhausted=True))

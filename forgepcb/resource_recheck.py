@@ -185,12 +185,16 @@ def recheck(spec, before: pin_review_delta.LibraryVersion, after: pin_review_del
             continue
     pair = pin_review_delta.explain(accepted["before"], accepted["after"]) if len(accepted) == 2 else None
     results = {}
-    for side, bundle in versions.items():
+    for side in versions:
         if side not in accepted:
-            side_result = _unknown("library_scope_unverified", allowed)
-        else:
-            local = pair if pair is not None else pin_review_delta.explain(bundle, bundle)
-            evidence = _evidence(local, side, bundle)
-            side_result = _evaluate(spec, bundle, locks, allowed, evidence, accounting)
+            # An unaccepted input supplies neither comparison evidence nor
+            # report identity. The same neutral refusal applies to every
+            # offered revision and scope that lacks the independent anchor.
+            results[side] = _unknown("library_scope_unverified", allowed)
+            continue
+        bundle = accepted[side]
+        local = pair if pair is not None else pin_review_delta.explain(bundle, bundle)
+        evidence = _evidence(local, side, bundle)
+        side_result = _evaluate(spec, bundle, locks, allowed, evidence, accounting)
         results[side] = dict(revision=bundle.revision, scope=bundle.scope) | side_result
     return results | dict(library_delta=pair, budget=accounting)
