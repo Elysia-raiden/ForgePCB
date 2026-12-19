@@ -95,16 +95,14 @@ def _review_field(record, key, kind, where):
     return value
 
 
-def review(drc):
-    """Review raw DRC and ratline evidence; malformed data is not a rule failure."""
-    if type(drc) is not dict:
-        raise ValueError("原生 DRC/飞线证据 UNKNOWN：drc 必须是对象")
-    result = {}
-    for side in ("schematic", "layout"):
-        check = _review_field(drc, side, dict, "drc")
-        passed = _review_field(check, "pass", bool, f"drc.{side}")
-        issues = _review_field(check, "issues", list, f"drc.{side}")
-        result[side] = passed and not issues
+def _review_drc(drc, side):
+    check = _review_field(drc, side, dict, "drc")
+    passed = _review_field(check, "pass", bool, f"drc.{side}")
+    issues = _review_field(check, "issues", list, f"drc.{side}")
+    return passed and not issues
+
+
+def _review_ratlines(drc):
     lines = _review_field(drc, "ratlines", dict, "drc")
     items = _review_field(lines, "items", list, "drc.ratlines")
     more = _review_field(lines, "hasMore", bool, "drc.ratlines")
@@ -124,8 +122,35 @@ def review(drc):
                       else f"{total} 小于分页证据下限 {minimum}")
             raise ValueError(f"原生 DRC/飞线证据 UNKNOWN：drc.ratlines.total {reason}")
         empty_total = total == 0
-    result["zero_ratlines"] = not items and not more and empty_total
+    return not items and not more and empty_total
+
+
+def review(drc):
+    """Review raw DRC and ratline evidence; malformed data is not a rule failure."""
+    if type(drc) is not dict:
+        raise ValueError("原生 DRC/飞线证据 UNKNOWN：drc 必须是对象")
+    result = {side: _review_drc(drc, side) for side in ("schematic", "layout")}
+    result["zero_ratlines"] = _review_ratlines(drc)
     result["status"] = "PASS" if all(result.values()) else "FAIL"
+    return result
+
+
+def review_domains(drc):
+    """Read independent fields of the same observation; None means unverified.
+
+    This is diagnostic only: partial results cannot replace strict review
+    for sealing or admitting a candidate.
+    """
+    result = {}
+    for key, check in (("schematic", lambda: _review_drc(drc, "schematic")),
+                       ("layout", lambda: _review_drc(drc, "layout")),
+                       ("zero_ratlines", lambda: _review_ratlines(drc))):
+        try:
+            result[key] = check() if type(drc) is dict else None
+        except ValueError:
+            result[key] = None
+    values = result.values()
+    result["status"] = ("FAIL" if False in values else "UNKNOWN" if None in values else "PASS")
     return result
 
 

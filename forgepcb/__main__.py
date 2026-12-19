@@ -16,6 +16,16 @@ from .project import snapshot
 from .probe import run
 
 
+class ExportEvidenceError(ValueError):
+    """A refused export with diagnostic facts, never a sealed receipt."""
+
+    def __init__(self, reason, native, netlist):
+        failed = ", ".join(side for side in ("schematic", "layout") if native[side] is False)
+        super().__init__(f"{reason}；已证原生 DRC 失败：{failed}")
+        self.report = {"status": "FAIL", "native": native,
+                       **{key: netlist[key] for key in ("connectivity", "properties")}}
+
+
 def export(args):
     try:
         root = args.project.resolve(strict=True)
@@ -82,7 +92,15 @@ def export(args):
                                             target=options.get("ground_target"), sides=(sch, pcb))
         report = nets.check(sch, pcb, args.limit)
         if options["drc"]:
-            report["native"] = nets.review(raw["value"]["drc"])
+            drc = raw["value"]["drc"]
+            try:
+                report["native"] = nets.review(drc)
+            except ValueError as error:
+                native = nets.review_domains(drc)
+                if any(native[side] is False for side in ("schematic", "layout")):
+                    export_guard.check(frozen, root, copy, "诊断前")
+                    raise ExportEvidenceError(str(error), native, report) from None
+                raise
             if options["ground"]:
                 report["ground_fills"] = count
             report["status"] = ("PASS" if report["native"]["status"] == report["connectivity"] == "PASS"
