@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from forgepcb import fabrication, nets, project, timer
+from forgepcb import assembly_reconcile, fabrication, nets, project, timer
 from forgepcb.__main__ import execute
 
 
@@ -193,8 +193,13 @@ class AssemblyExportTests(unittest.TestCase):
                timer_candidate=False, saved_changes=None, include_poses=True, preserve_output=False,
                saved_pose_changes=None, observed_poses=None, prior_export=False, same_xy=False,
                reorder=False, cam_position_change=None, bottom_x=100, ground_count=1,
-               board_fields=None, board_encoding="utf-8", board_text=None):
+               board_fields=None, board_encoding="utf-8", board_text=None,
+               intent_values=None, saved_value_attrs=(), cam_value_change=None):
         circuit = timer.design(timer.Spec(5, 1, [40, 30], 15))["parts"] if timer_candidate else None
+        if intent_values is not None:
+            # Independent stated material values, never taken from the saved PCB.
+            circuit = {ref: part | {"value": intent_values.get(ref, part["value"])}
+                       for ref, part in circuit.items()}
         design, raw = fragment(rows, bottom=bottom, circuit=circuit)
         saved_changes = saved_changes or {}
         saved_pose_changes = saved_pose_changes or {}
@@ -266,6 +271,9 @@ class AssemblyExportTests(unittest.TestCase):
                 saved.append(record("COMPONENT", body | dict(attrs=current) | saved_pose_changes.get(ref, {}),
                                     key, 20))
             poses.append(native_pose | dict(ref=ref, object_id=uid, layer=layer))
+        for i, (parent, value) in enumerate(saved_value_attrs, 1):
+            saved.append(record("ATTR", dict(parentId=parent, key="Value", value=value),
+                                f"external-value-{i}", 100 + i))
         if reorder:
             saved[component_start:] = reversed(saved[component_start:])
         pcb_path = root/"saved.epcb2"
@@ -310,6 +318,11 @@ class AssemblyExportTests(unittest.TestCase):
             before_cam = raw["positions.tsv"].decode("utf-16")
             self.assertIn(old, before_cam)
             raw["positions.tsv"] = before_cam.replace(old, new).encode("utf-16")
+        if cam_value_change is not None:
+            old, new = cam_value_change
+            text = raw["bom.tsv"].decode("utf-16")
+            self.assertIn(old, text)
+            raw["bom.tsv"] = text.replace(old, new, 1).encode("utf-16")
         raw.update({"gerber.zip": b"paste-stub", "board.ipc": b"ipc-stub"})
         payload = {k: dict(size=len(raw[v]), data=b64encode(raw[v]).decode())
                    for k, v in fabrication.FILES.items()}
@@ -325,7 +338,7 @@ class AssemblyExportTests(unittest.TestCase):
                 try:
                     result = execute(Namespace(command="fabrication", source=source, out=out, node="", scripts=self.root))
                 except (ValueError, FileExistsError):
-                    if cam_position_change:
+                    if cam_position_change or cam_value_change:
                         exporter.assert_called_once()
                     else:
                         exporter.assert_not_called()
@@ -341,6 +354,7 @@ class AssemblyExportTests(unittest.TestCase):
         self.assertEqual(report["assembly"], result["assembly"])
         self.assertEqual(report["assembly_parts"], result["assembly_parts"])
         self.assertEqual(report["release"], "REVIEW")
+        self.assertEqual(report.get("saved_pcb_values"), result.get("saved_pcb_values"))
         self.assertEqual(result["release"], "REVIEW")
         return out, report
 
@@ -696,3 +710,121 @@ class AssemblyExportTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.export(case, MIXED, **kwargs)
             self.assertFalse((case/"out").exists())
+
+
+class SavedAssemblyValueTests(unittest.TestCase):
+    """Real fabrication/reconcile boundaries with only synthetic EDA/CAM bytes."""
+    export = AssemblyExportTests.export
+    # Intentionally independent of XML/JSON producers, declared intent and TSV builders.
+    VALUES = ("TLC555CD", "5V/OUT/GND", "62000R", "300000R",
+              "2200nF", "10nF", "100nF", "1000nF")
+    ROWS = [(ref, *{"J1": ("FIT", "hand"), "C2": ("DNP", None)}.get(ref, ("FIT", "machine")))
+            for ref in TIMER_REFS]
+
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.root = Path(sandbox.name)
+        self.saved = {ref: {"Designator": ref, "Unique ID": f"native:{i}", "Value": value}
+                      for i, (ref, value) in enumerate(zip(TIMER_REFS, self.VALUES, strict=True), 1)}
+
+    def run_case(self, label, changes=None, **kwargs):
+        return self.export(self.root/label, self.ROWS, timer_candidate=True, bottom=True,
+                           saved_changes=self.saved | (changes or {}), **kwargs)
+
+    def assert_no_output(self, label):
+        self.assertFalse((self.root/label/"out").exists())
+
+    def test_real_consumer_saved_value_intent_and_independent_bom(self):
+        out, report = self.run_case("good", same_xy=True)
+        self.assertEqual(report["saved_pcb_values"], {"status": "MATCH", "missing": []})
+        self.assertEqual(report["release"], "REVIEW")
+        case = self.root/"good"/"candidate"
+        design = json.loads((case/"design.json").read_bytes())
+        publication = (out/"verification.json").read_bytes()
+        tables = {name: (out/name).read_bytes() for name in
+                  ("bom.tsv", "positions.tsv", "assembly-bom.tsv", "assembly-positions.tsv")}
+        decision = assembly_reconcile.reconcile(design, tables, report=publication,
+                    expected_report_sha256=sha256(publication).hexdigest(),
+                    expected_fingerprint=design["revision"])
+        self.assertEqual(decision["status"], "MATCH")
+        self.assertFalse(decision["authorizes_manufacturing"])
+        self.assertEqual({(r["designator"], r["state"], r["installation"]) for r in decision["exclusions"]},
+                         {("C2", "DNP", None), ("J1", "FIT", "hand")})
+        self.assertIn("C2", refs(tables["bom.tsv"]))
+        self.assertNotIn("C2", refs(tables["assembly-bom.tsv"]))
+        self.assertNotIn("J1", refs(tables["assembly-bom.tsv"]))
+        # Correct saved PCB cannot excuse an independently wrong issued table.
+        with self.assertRaisesRegex(ValueError, "C2 的 bom 与设计不符"):
+            self.run_case("wrong-table", same_xy=True,
+                          cam_value_change=("C2\t1\t10nF\t", "C2\t1\t22nF\t"))
+        self.assertFalse((self.root/"wrong-table/out/verification.json").exists())
+        self.assertFalse((self.root/"wrong-table/out/assembly-bom.tsv").exists())
+
+    def test_only_saved_value_conflicts_before_output_even_when_dnp_or_hand(self):
+        self.run_case("baseline", same_xy=True)
+        for label, ref, value in (("cleared", "C2", ""), ("other_value", "C2", "22nF"),
+                                  ("spaces", "C2", " "), ("prefix_space", "C2", " 10nF"),
+                                  ("hand_conflict", "J1", "other")):
+            with self.subTest(label=label), self.assertRaisesRegex(
+                    ValueError, f"{ref} 保存 PCB 的 Value 与装配意向不符"):
+                self.run_case(label, {ref: self.saved[ref] | {"Value": value}}, same_xy=True)
+            self.assert_no_output(label)
+            base, changed = (self.root / k / "candidate" for k in ("baseline", label))
+            base_root, change_root = base/"project", changed/"project"
+            self.assertNotEqual(project.digest(project.snapshot(base_root)),
+                                project.digest(project.snapshot(change_root)))
+            a, b = ((folder/"saved.epcb2").read_bytes().splitlines()
+                    for folder in (base_root, change_root))
+            (old, new), = [(x, y) for x, y in zip(a, b, strict=True) if x != y]
+            h1, v1 = old.split(b"||")
+            h2, v2 = new.split(b"||")
+            self.assertEqual(h1, h2)
+            body = json.loads(v1[:-1])
+            self.assertEqual(json.loads(v2[:-1]), body | {"attrs": body["attrs"] | {"Value": value}})
+            self.assertEqual(json.loads((base/"nets.json").read_bytes())["value"],
+                             json.loads((changed/"nets.json").read_bytes())["value"])
+
+    def test_absence_is_unproved_even_if_intent_explicitly_empty(self):
+        absent = {k: v for k, v in self.saved["C2"].items() if k != "Value"}
+        for label, intent in (("legacy_nonempty", "10nF"), ("legacy_empty", "")):
+            with self.subTest(label=label):
+                _, report = self.run_case(label, {"C2": absent}, intent_values={"C2": intent})
+                self.assertEqual(report["saved_pcb_values"], {"status": "UNKNOWN",
+                                 "missing": [{"designator": "C2", "object_id": "native:6"}]})
+                self.assertEqual(report["release"], "REVIEW")
+        _, report = self.run_case("explicit_empty", {"C2": self.saved["C2"] | {"Value": ""}},
+                                  intent_values={"C2": ""})
+        self.assertEqual(report["saved_pcb_values"], {"status": "MATCH", "missing": []})
+        with self.assertRaisesRegex(ValueError, "C2 保存 PCB 的 Value 与装配意向不符"):
+            self.run_case("spaces_not_empty", {"C2": self.saved["C2"] | {"Value": " "}},
+                          intent_values={"C2": ""})
+        self.assert_no_output("spaces_not_empty")
+
+    def test_native_external_and_embedded_declarations_are_bound_to_same_active_owner(self):
+        absent = {k: v for k, v in self.saved["C2"].items() if k != "Value"}
+        for label, changes in (("external_same", None), ("external_only", {"C2": absent})):
+            with self.subTest(label=label):
+                _, report = self.run_case(label, changes, saved_value_attrs=(("local-6", "10nF"),),
+                                          reorder=True)
+                self.assertEqual(report["saved_pcb_values"], {"status": "MATCH", "missing": []})
+        for label, value, diagnostic in (("both_nonempty", "22nF", "声明冲突"),
+                                         ("embedded_clear", "", "声明冲突"),
+                                         ("explicit_null", None, "声明无效"),
+                                         ("not_string", 100, "声明无效")):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, diagnostic):
+                self.run_case(label, saved_value_attrs=(("local-6", value),))
+            self.assert_no_output(label)
+        with self.assertRaisesRegex(ValueError, "没有当前代归属证据"):
+            self.run_case("tombstoned_external", replacement="current",
+                          saved_value_attrs=(("local-1", self.VALUES[0]),))
+        self.assert_no_output("tombstoned_external")
+
+    def test_same_ref_with_new_uid_or_changed_save_cannot_carry_old_value_proof(self):
+        # Same ref and saved Value are not sufficient to accept a different stable UID.
+        with self.assertRaisesRegex(ValueError, "位号、Unique ID"):
+            self.run_case("replacement", {"C2": self.saved["C2"] | {"Unique ID": "other-uid"}})
+        self.assert_no_output("replacement")
+        with self.assertRaisesRegex(ValueError, "装配声明格式、候选版本或变体不符"):
+            self.run_case("prior_save", prior_export=True)
+        self.assert_no_output("prior_save")

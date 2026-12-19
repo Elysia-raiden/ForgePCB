@@ -36,7 +36,8 @@ def _verify_saved_assembly(copy, source, path, export, plan, sch, pcb):
             saved.project(poses=False)  # 保留断代时外置 ATTR/PAD_NET 的独立守卫。
         records = saved.project(poses=True)
         native_poses._layers(records)
-        instances = native_poses._saved(records)
+        components = native_poses._saved_components(records)
+        instances = native_poses._saved_poses(components)
         actual = {ref: uid for ref, (uid, _) in instances.items()}
 
         for label, expected in (
@@ -68,8 +69,33 @@ def _verify_saved_assembly(copy, source, path, export, plan, sch, pcb):
                     different.append("面别")
                 if different:
                     raise ValueError(f"{ref} 保存 PCB 的装配位姿与方案不符：{'、'.join(different)}")
+        return records, components
     except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
         raise ValueError(f"保存 PCB 的装配身份或位姿缺少完整原生证据：{exc}") from exc
+
+
+def _verify_saved_values(records, components, design):
+    """承接已核同版原件/身份；不得从设计、网表或发行表填补原件字段。"""
+    declarations = native_poses._saved_values(records, components)
+    missing = []
+    for part in design["parts"]:
+        ref, uid = part["id"], part["object_id"]
+        expected = part.get("value")
+        if type(expected) is not str:
+            raise ValueError(f"{ref} 独立装配意向的 Value 缺失或无效")
+        values = declarations[ref]
+        if not values:
+            missing.append(dict(designator=ref, object_id=uid))
+            continue
+        concrete = {value for value in values if type(value) is str}
+        if len(concrete) > 1:
+            raise ValueError(f"{ref} 保存 PCB 的 Value 声明冲突")
+        if concrete and concrete != {expected}:
+            raise ValueError(f"{ref} 保存 PCB 的 Value 与装配意向不符")
+        if any(type(value) is not str for value in values):
+            raise ValueError(f"{ref} 保存 PCB 的 Value 声明无效，不能确认一致")
+    return dict(status="UNKNOWN" if missing else "MATCH",
+                missing=sorted(missing, key=lambda item: item["designator"]))
 
 
 def _candidate_report(path):
@@ -134,7 +160,8 @@ def collect(args, design):
         reopened_count = export_coverage.ground_count(data)
         _verify_report_claims(report, evidence, review, reopened_count, netlist_stats)
         path, = copy.rglob("*.epcb2")
-        _verify_saved_assembly(copy, source, path, data, plan, sch, pcb)
+        records, components = _verify_saved_assembly(copy, source, path, data, plan, sch, pcb)
+        saved_pcb_values = _verify_saved_values(records, components, design)
         builder.verify_board(path, design, timer_board.WIDTHS)
         for part in design["parts"]:
             spec = circuit["parts"][part["id"]]
@@ -159,11 +186,12 @@ def collect(args, design):
         with (args.out/filename).open("xb") as f:
             f.write(content)
         hashes[filename] = sha256(content).hexdigest()
-    return dict(fingerprint=evidence["fingerprint"], files=hashes, assembly=plan)
+    return dict(fingerprint=evidence["fingerprint"], files=hashes, assembly=plan,
+                saved_pcb_values=saved_pcb_values)
 
 
 def assembly(folder, design):
-    """保留内存副表接口；新输入须声明候选版本、变体及逐件装配策略。"""
+    """仅按表及显式装配策略生成副表，不声明已核保存 PCB 的 Value。"""
     return _tables(folder, design, assembly_plan.resolve(design))
 
 
@@ -265,6 +293,7 @@ def build(args):
             excluded.append(f"{row['designator']}（{reason}）")
     result = dict(status="PASS",scope="timer_export_checks",ipc_pads=ipc,gerber=gerber,silk=printing,
                   assembly_parts=count, assembly=plan, release="REVIEW",
+                  saved_pcb_values=report["saved_pcb_values"],
                   review=["机器装配副表排除：" + ("、".join(excluded) or "无"),
                           "原始锡膏层未修改，需另行复核开口",
                           "未核实采购料号、丝印互距、钢网工艺及工厂能力"])

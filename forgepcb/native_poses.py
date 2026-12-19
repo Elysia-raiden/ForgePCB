@@ -324,7 +324,7 @@ def _pose(body, layer_key, angle_key):
     return x, y, angle, layer, locked
 
 
-def _saved(records):
+def _saved_components(records):
     components = records["COMPONENT"]
     if not components:
         raise ValueError("没有保存的器件位姿，不能证明覆盖")
@@ -347,9 +347,36 @@ def _saved(records):
         uid = _saved_field(embedded, attrs[key], "Unique ID")
         if ref in saved or uid in seen_uids:
             raise ValueError(f"{ref} 保存的位号或 Unique ID 重复")
-        saved[ref] = uid, _pose(body, "layerId", "angle")
+        saved[ref] = uid, key, body
         seen_uids.add(uid)
     return saved
+
+
+def _saved_poses(components):
+    return {ref: (uid, _pose(body, "layerId", "angle"))
+            for ref, (uid, _, body) in components.items()}
+
+
+def _saved(records):
+    return _saved_poses(_saved_components(records))
+
+
+def _saved_values(records, components):
+    """取同一活跃板级实例的原样声明；无声明、空字符串及类型错误不能互换。"""
+    keys = {key for _, key, _ in components.values()}
+    external = defaultdict(list)
+    for row in records["ATTR"].values():
+        if row.get("key") == "Value":
+            parent = board.normalized(_text(row.get("parentId")))
+            if parent not in keys:
+                raise ValueError("保存 PCB 的外置 Value 无当前器件归属")
+            external[parent].append(row.get("value"))
+    result = {}
+    for ref, (_, key, body) in components.items():
+        attrs = body.get("attrs", {})
+        copies = ((attrs["Value"],) if "Value" in attrs else ()) + tuple(external[key])
+        result[ref] = copies
+    return result
 
 
 def _checked_poses(saved, export_rows, pcb):
