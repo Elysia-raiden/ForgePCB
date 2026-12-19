@@ -312,6 +312,15 @@ _SEAL = ("CREATE TABLE forge_seal(id INTEGER PRIMARY KEY CHECK(id=1), tail TEXT 
          " log TEXT NOT NULL, checkpoint TEXT NOT NULL)")
 
 
+@dataclass(frozen=True)
+class _ClaimWitness:
+    pin: str
+    generation: int
+    seal: tuple[str, str, str]
+    blockers: tuple[str, ...]
+    files: tuple[tuple[str, str], ...]
+
+
 class Workspace(_Disk):
     """T01/X04，每工程一个专用库，受控目录中只允许本适配器操作隔离文件。
 
@@ -332,6 +341,7 @@ class Workspace(_Disk):
         super().__init__(connection)
         _names(origin)
         self.origin = origin
+        self._claim_witness = None
         path = next(p for _, name, p in connection.execute("PRAGMA database_list") if name == "main")
         if not path:
             raise ValueError("需要专用磁盘数据库")
@@ -451,14 +461,20 @@ class Workspace(_Disk):
         self._db.execute("INSERT OR REPLACE INTO main.forge_seal VALUES (1,?,?,?)",
                          (tail, state.log.dumps(), state.log.checkpoint))
 
-    def _load(self, expected=None):
+    def _verified_rows(self):
         if sorted(self._schema()) != sorted([(_SCHEMA,), (_SEAL,)]):
             raise ValueError("缺少完整版本事务库，不能从旧引用日志恢复写权")
-        state, entries, last = None, [], None
+        last = None
         rows = self._db.execute("SELECT seq, body, hash FROM main.forge_transactions ORDER BY seq")
         for n, (seq, body, signature) in enumerate(rows, 1):
             if seq != n or digest([n, last, body]) != signature:
                 raise ValueError("事务缺号或内容损坏")
+            yield body, signature
+            last = signature
+
+    def _load(self, expected=None):
+        state, entries, last = None, [], None
+        for n, (body, signature) in enumerate(self._verified_rows(), 1):
             entry = parse(body)
             if n == 1:
                 state = Replay(self.origin, entry)
@@ -476,6 +492,26 @@ class Workspace(_Disk):
             raise ValueError("事务与已提交事件历史不符")
         state.log = log
         return state, entries
+
+    @contextmanager
+    def _claim_guard(self, pin, generation):
+        """按 Workspace → Ledger 顺序持锁，允许已核同一尾针的短时领取。"""
+        with self._transaction():
+            checked = self._claim_witness
+            if checked is None or checked.pin != pin or checked.generation != generation or checked.blockers:
+                raise ValueError("领取父版、任务代次或阻塞状态未核实")
+            last = None
+            for _, last in self._verified_rows():
+                pass
+            seal = self._db.execute("SELECT tail, log, checkpoint FROM main.forge_seal").fetchone()
+            if (last != pin or seal != checked.seal
+                    or any(self._read(copy_id) != text for copy_id, text in checked.files)):
+                raise ValueError("领取父版已变、日志损坏或原生现场漂移")
+            # Read-only SQLite can accept BEGIN IMMEDIATE without excluding a writer.
+            # Require real main-DB write intent without changing any seal row or adding an event.
+            self._db.execute("UPDATE main.forge_seal SET tail=tail WHERE 0")
+            # 尾针固定已核重放的全部状态；不再次运行评估器，也不在此窗口调用外部观察器。
+            yield
 
     def _parents(self, state):
         return {key: self._read(key) for key in state.files}
@@ -567,14 +603,18 @@ class Workspace(_Disk):
             if state.active:
                 blockers.append("readback_required")
             latest_configuration = state.configuration_confirmation
-            return dict(origin=self.origin, pin=state.pin, task=state.task, inputs=state.inputs,
-                        versions=tuple(state.versions), decisions=state.operations, evidence=entries,
-                        event_log=state.log.dumps(), checkpoint=state.log.checkpoint, events=state.log.events,
-                        configuration=latest_configuration["configuration"] if latest_configuration else None,
-                        configuration_confirmation=latest_configuration,
-                        active_operation=state.active["approval"].operation_id if state.active else None,
-                        active_copy=state.active["copy_id"] if state.active else None,
-                        outcomes=state.outcomes, blockers=tuple(blockers),
-                        next_action=("retry_exact_create" if not state.ready else
-                                     "reconcile_isolated_copy" if state.active else
-                                     "resolve_blockers" if blockers else "fresh_approval_and_preflight"))
+            result = dict(origin=self.origin, pin=state.pin, task=state.task, inputs=state.inputs,
+                          versions=tuple(state.versions), decisions=state.operations, evidence=entries,
+                          event_log=state.log.dumps(), checkpoint=state.log.checkpoint, events=state.log.events,
+                          configuration=latest_configuration["configuration"] if latest_configuration else None,
+                          configuration_confirmation=latest_configuration,
+                          active_operation=state.active["approval"].operation_id if state.active else None,
+                          active_copy=state.active["copy_id"] if state.active else None,
+                          outcomes=state.outcomes, blockers=tuple(blockers),
+                          next_action=("retry_exact_create" if not state.ready else
+                                       "reconcile_isolated_copy" if state.active else
+                                       "resolve_blockers" if blockers else "fresh_approval_and_preflight"))
+        self._claim_witness = _ClaimWitness(state.pin, state.task.generation,
+                                             (state.pin, result["event_log"], result["checkpoint"]),
+                                             result["blockers"], tuple(state.files.items()))
+        return result

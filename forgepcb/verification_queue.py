@@ -182,15 +182,17 @@ class VerificationQueue:
                 self._jobs[job_id] = replace(job, state="CANCELLED", reason="inputs_changed")
         return delta
 
-    def refresh_generation(self, generation, *, scene_ref=None):
+    def refresh_generation(self, generation, *, scene_ref=None, preserve_admitted=False):
         """同一修订下重新绑定任务输入；取消旧请求，不抹去问题与原始回执。"""
         if self._gap or type(generation) is not int or generation <= self.generation:
             raise ValueError("须在完整历史上提升代次")
+        can_reference = preserve_admitted and scene_ref in (None, self._scene_ref)
         if scene_ref is not None:
             _names(scene_ref)
             self._scene_ref = scene_ref
         self._generation = generation
-        self._admitted.clear()  # 外围现场或任务重新绑定，旧签收不再可供新引用。
+        if not can_reference:
+            self._admitted.clear()  # 外围现场或普通任务重新绑定，旧签收不再供引用。
         for job_id, job in tuple(self._jobs.items()):
             if job.state in ("WAITING", "QUEUED", "RUNNING"):
                 self._jobs[job_id] = replace(job, state="CANCELLED", reason="generation_changed")

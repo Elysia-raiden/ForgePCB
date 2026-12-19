@@ -28,6 +28,15 @@ def _candidate(request):
 
 def read_plan(state):
     """Consume a fresh Workspace.recover() result, never a draft or historical display."""
+    return dispatch_inputs(state)[0]
+
+
+def dispatch_inputs(state):
+    """Return (read-only report, verified Rule tuple, raw per-check controls).
+
+    A non-PLANNED report carries no catalog or control authority. Even a
+    projected candidate does not claim a job, attest a receipt, or dispatch.
+    """
     result = dict(status="UNKNOWN", reason=None, binding=None, source=None,
                   gate="UNKNOWN", compiler_status=None, obligations=None, coverage_gaps=None,
                   manual_pending=None, exclusions=None, issues=None, uncovered_required_checks=None,
@@ -38,7 +47,7 @@ def read_plan(state):
                   authorizes_engineering_release=False)
 
     def unknown(reason):
-        return result | dict(reason=reason)
+        return result | dict(reason=reason), (), {}
 
     task = state["task"]
     logical = state["inputs"].get(_DOMAIN)
@@ -143,7 +152,7 @@ def read_plan(state):
                       reason="no_current_applicable_obligation", source=row["source"])
                  for check_id, row in sorted(checks.items()) if row["required"] and check_id not in applicable]
 
-    return result | dict(
+    report = result | dict(
         status="PLANNED", source=_basis(source),
         binding=dict(project_id=task.project_id, revision=logical.revision, domain=_DOMAIN,
                      mode=task.mode, generation=task.generation, snapshot_sha256=view.facts.fingerprint,
@@ -155,3 +164,4 @@ def read_plan(state):
         auto_candidates=[_candidate(item) for item in plan["auto_candidates"]],
         manual_candidates=[_candidate(item) for item in plan["manual_candidates"]],
         candidate_budget=plan["budget"])
+    return report, catalog, options

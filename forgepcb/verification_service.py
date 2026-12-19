@@ -7,7 +7,8 @@
     report = service.barrier()      # 从现场重读，不会顺便消费漏投的事件
 
 observe_scene 是独立读取的外围现场标识（不含 Workspace 已跟踪的版本）。目录、
-来源及上限由可信控制端固定；更换目录须新开实例。工程和替身调度需串行，
+来源及上限由可信控制端固定；固定目录入口更换目录须新开实例。from_configuration
+入口改由当前 Workspace 的可信原件核定目录，只调度其 AUTO 电路候选。工程和替身调度需串行，
 累计预算池可跨进程共享。冷启从工程真源重放，既不恢复执行权也不导入内存
 回执，须重新验证；预算预留不重置。这里只交付本地描述符，非模型/服务授权。
 observe_runtime(scope, model_ids) 只读实际运行端，由可信本地调用方独立提供。
@@ -17,7 +18,7 @@ from dataclasses import asdict, dataclass, replace
 from secrets import token_hex
 import sqlite3
 
-from . import rule_inputs
+from . import circuit_evidence, rule_inputs
 from .context_ledger import Ledger
 from .events import EventLog
 from .project import canonical, digest
@@ -134,7 +135,7 @@ def _history(state, prefix):
         raise ValueError("事件缺号或现场与历史不一致")
 
 
-def _payload(job, data):
+def _payload(job, data, *, claim_boundary=None):
     """只取检查依赖闭包的事实引用、直接选择的器件参数和绑定，不传原件或整工程。"""
     req = job.request
     binding = req.binding
@@ -144,23 +145,40 @@ def _payload(job, data):
         for circuit in data.circuits:
             for part in circuit.parts:
                 key = f"part/{circuit.id}/{part.id}"
-                if key in binding.roots:
+                if key in binding.roots or (claim_boundary is not None and key in facts):
                     parts[key] = dict(value=part.value, unit=part.unit)
     else:
         for trace in data.physical.traces or ():
             key = "copper/" + trace.copper_id
             if key in binding.roots:
                 widths[key] = trace.width_nm
-    return canonical(dict(job_id=job.job_id, revision=binding.snapshot.revision,
-                          domain=binding.snapshot.snapshot_kind, generation=binding.generation,
-                          check_id=binding.check_id, scope=binding.scope, version=binding.checker_version,
-                          input_hash=req.input_hash, runtime_epoch=req.runtime_epoch,
-                          facts=facts, parts=parts, widths_nm=widths))
+    envelope = dict(job_id=job.job_id, revision=binding.snapshot.revision,
+                    domain=binding.snapshot.snapshot_kind, generation=binding.generation,
+                    check_id=binding.check_id, scope=binding.scope, version=binding.checker_version,
+                    input_hash=req.input_hash, runtime_epoch=req.runtime_epoch,
+                    facts=facts, parts=parts, widths_nm=widths)
+    if claim_boundary is not None:
+        pin, task_generation = claim_boundary
+        envelope.update(workspace_pin=pin, task_generation=task_generation)
+    return canonical(envelope)
+
+
+def _claim_identity(request):
+    return dict(target_hash=digest([request.owner, request.binding.check_id, request.binding.checker_version]),
+                input_hash=request.input_hash, policy_hash=digest(asdict(request)))
+
+
+def _unsettled_claim(usage, identity):
+    return any(row["role"] == "verification"
+               and (row["state"] == "UNCERTAIN" or row["state"] == "RESERVED"
+                    and row["policy_hash"] == identity["policy_hash"])
+               and all(row[key] == identity[key] for key in ("target_hash", "input_hash"))
+               for row in usage["rows"])
 
 
 class ContinuousVerification:
     def __init__(self, workspace, rules, policies, ledger, observe_scene, *,
-                 observe_runtime=None, exceptions=(), expected=None):
+                 observe_runtime=None, exceptions=(), expected=None, _configuration=False):
         if not isinstance(workspace, Workspace) or type(ledger) is not Ledger or not callable(observe_scene):
             raise ValueError("需要工程、预算池与独立现场读回")
         if observe_runtime is not None and not callable(observe_runtime):
@@ -169,6 +187,11 @@ class ContinuousVerification:
         self._runtime_seen = {}
         self._runtime_high = {}
         self._workspace = workspace
+        self._configuration = _configuration
+        self._configuration_keys = set()
+        self._configuration_basis = None
+        self._claim_boundaries = {}
+        self._uncertain_claims = set()
         self._rules, self._exceptions = rules, exceptions
         self._policies = dict(policies)
         if any(type(p) is not Policy for p in self._policies.values()):
@@ -185,6 +208,24 @@ class ContinuousVerification:
         self._running = set()
         self._archive = []
         self.sync(expected=expected)
+
+    @classmethod
+    def from_configuration(cls, workspace, ledger, observe_scene, *, observe_runtime, expected=None):
+        """Use only the verified current Workspace configuration for logical dispatch."""
+        return cls(workspace, (), {}, ledger, observe_scene, observe_runtime=observe_runtime,
+                   expected=expected, _configuration=True)
+
+    @property
+    def configuration_bound(self):
+        return self._configuration
+
+    def claim_boundary(self, job_id):
+        """Return the exact (workspace pin, task generation) attached to a formal claim."""
+        return self._claim_boundaries[job_id]
+
+    def observes_runtime(self, observer):
+        """Allow a local coordinator to bind the same runtime reader without exposing it."""
+        return self._runtime_observer is observer
 
     @property
     def events(self):
@@ -206,7 +247,11 @@ class ContinuousVerification:
         """各域当前有效范围的最新请求，含等待原因、原始代次、引用来源。"""
         return tuple(self._queues[d].latest((a["check_id"], a["scope"]))
                      for d, plan in self._plans.items() for a in plan["activations"]
-                     if a["applicability"] != "NOT_APPLICABLE")
+                     if a["applicability"] != "NOT_APPLICABLE" and self._eligible(d, a))
+
+    def _eligible(self, domain, row):
+        return (not self._configuration or domain == "logical"
+                and (row["check_id"], row["scope"]) in self._configuration_keys)
 
     def _read(self, expected=None):
         try:
@@ -226,7 +271,7 @@ class ContinuousVerification:
     def _policy(self, row):
         return self._policies.get(row["check_id"], Policy("unassigned", 0, 0, None))
 
-    def _runtime(self, snapshot, data, row):
+    def _runtime(self, snapshot, data, row, *, policy=None):
         if snapshot.snapshot_kind != "logical":
             return None, ()
         roots = (*row["required_inputs"], row["object_id"])
@@ -235,7 +280,7 @@ class ContinuousVerification:
         if not model_ids:
             return None, ()
         scope = RuntimeScope(snapshot.project_id, snapshot.snapshot_kind, row["mode"], row["check_id"],
-                             row["scope"], row["validator_version"], self._policy(row).owner, model_ids)
+                             row["scope"], row["validator_version"], (policy or self._policy(row)).owner, model_ids)
         expected = {m.id: m for m in data.models}
         try:
             observed = (self._runtime_observer(scope, model_ids)
@@ -289,14 +334,14 @@ class ContinuousVerification:
         job = q.request(spec)
         self._owners[job.job_id] = q
         if (reuse and prior and prior.state in ("DONE", "REFERENCED")
-                and prior.request.binding.generation == q.generation - 1):
+                and (self._configuration or prior.request.binding.generation == q.generation - 1)):
             q.reference(prior.reused_from or prior.job_id, job.job_id)
         return q.get(job.job_id)
 
     def _schedule(self, domain, data, plan, *, reuse=False):
         touched = {a["scope"] for a in plan.get("reconsider", ())}
         for row in plan["activations"]:
-            if row["applicability"] != "NOT_APPLICABLE":
+            if row["applicability"] != "NOT_APPLICABLE" and self._eligible(domain, row):
                 self._schedule_one(domain, data, plan, row, reuse=reuse and row["scope"] not in touched)
         self._plans[domain] = plan
 
@@ -324,6 +369,93 @@ class ContinuousVerification:
             self._schedule(domain, version["inputs"][domain], plan, reuse=not self._dirty)
         self._version = version
 
+    def _dispatch_plan(self, state):
+        """Rebuild current candidates independently of the live queue and event replay."""
+        from .configuration_verification import dispatch_inputs
+
+        report, catalog, execution = dispatch_inputs(state)
+        if report["status"] != "PLANNED":
+            return report, (), {}, None, set()
+        try:
+            task = state["task"]
+            data = state["inputs"]["logical"]
+            plan = rule_inputs.precheck(data, catalog)
+            expected = dict(project_id=task.project_id, revision=data.revision, domain="logical",
+                            mode=task.mode, generation=task.generation,
+                            snapshot_sha256=plan["snapshot_hash"], catalog_sha256=plan["catalog_hash"])
+            if state["blockers"] or any(report["binding"].get(key) != value for key, value in expected.items()):
+                raise ValueError("configuration_binding_mismatch")
+            policies = {name: Policy(**values) for name, values in execution.items()}
+            rows = {(a["check_id"], a["scope"]): a for a in plan["activations"]}
+            selected = set()
+            for candidate in report["auto_candidates"]:
+                if candidate["check_id"] != circuit_evidence.CHECK_ID:
+                    continue
+                key = candidate["check_id"], candidate["scope"]
+                row = rows[key]
+                request = from_activation(data.snapshot(), task.generation, plan, row,
+                                          **asdict(policies[key[0]]))
+                case_roots = tuple(k for k in request.binding.roots if k.startswith("case/"))
+                if (row["validator_version"] != circuit_evidence.VERSION or row["execution"] != "READY"
+                        or case_roots != (row["object_id"],) or request.wait_reason or key in selected
+                        or candidate["input_hash"] != request.input_hash
+                        or tuple(candidate["roots"]) != request.binding.roots
+                        or candidate["owner"] != request.owner
+                        or candidate["estimate_micros"] != request.estimate_micros):
+                    raise ValueError("configuration_candidate_mismatch")
+                selected.add(key)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            unavailable = report | dict(status="UNKNOWN", gate="BLOCKED", reason="dispatch_binding_unverified",
+                                        auto_candidates=[], manual_candidates=[])
+            return unavailable, (), {}, None, set()
+        return report, catalog, policies, plan, selected
+
+    def _sync_configuration(self, state, scene, versions):
+        # Reconstruct the true history without asking the runtime or scheduling historical requests.
+        for version in versions:
+            event = version["event"]
+            if event is not None:
+                self._log.append(event)
+            for q in self._queues.values():
+                if event is not None:
+                    q.committed(event)
+                if self._version is not None and (event is None or event.after.snapshot_kind != q.snapshot.snapshot_kind):
+                    # Keep admitted evidence solely for the later, independently checked reference path.
+                    q.refresh_generation(q.generation + 1, preserve_admitted=True)
+            self._version = version
+        if self._pin is not None and self._pin != state["pin"]:
+            # A native attempt/reconciliation can move the transaction tail without adding a version.
+            if not versions:
+                for q in self._queues.values():
+                    q.refresh_generation(q.generation + 1, preserve_admitted=True)
+            # A bound wire ticket never survives a new tail, even when its fact closure is unchanged.
+            for job_id in self._running:
+                if self.claim_boundary(job_id)[0] != state["pin"]:
+                    self._owners[job_id].cancel(job_id)
+        can_reuse = not self._dirty
+        if self._dirty and not state["blockers"]:
+            for q in self._queues.values():
+                q.refresh_generation(q.generation + 1, scene_ref=scene)
+            self._dirty = False
+
+        report, self._rules, self._policies, plan, selected = self._dispatch_plan(state)
+        logical = self._queues.get("logical")
+        if logical is not None:
+            for key in self._configuration_keys - selected:
+                old = logical.latest(key)
+                if old is not None:
+                    logical.cancel(old.job_id)
+        self._configuration_keys = selected
+        self._plans = {}
+        basis = None
+        if plan is not None:
+            basis = digest([state["configuration_confirmation"]["event"]["event_id"], plan["catalog_hash"],
+                            {key: asdict(policy) for key, policy in self._policies.items()}])
+            self._schedule("logical", state["inputs"]["logical"], plan,
+                           reuse=can_reuse and basis == self._configuration_basis)
+        self._configuration_basis = basis
+        return report
+
     def sync(self, *, expected=None):
         """消费完整 recover 的新后缀；重复调用不创建作业或增加合并次数。"""
         state, scene = self._read(expected)
@@ -337,19 +469,31 @@ class ContinuousVerification:
                                                  peers=tuple(v for k, v in roots.items() if k != d))
                             for d, snap in roots.items()}
         consumed = self._version["task"].generation if self._version else 0
-        for version in versions[consumed:]:
-            self._advance(version, scene)
-        if self._dirty and not state["blockers"]:
-            self._rebuild(self._version, scene)
-            self._dirty = False
-        for domain, plan in self._plans.items():
-            self._schedule(domain, state["inputs"][domain], plan)
+        blockers = state["blockers"]
+        report = None
+        if self._configuration:
+            report = self._sync_configuration(state, scene, versions[consumed:])
+            if report["status"] != "PLANNED":
+                blockers = (*blockers, "configuration_plan_unavailable")
+            if self._uncertain_claims:
+                blockers = (*blockers, "claim_reconciliation_required")
+        else:
+            for version in versions[consumed:]:
+                self._advance(version, scene)
+            if self._dirty and not state["blockers"]:
+                self._rebuild(self._version, scene)
+                self._dirty = False
+            for domain, plan in self._plans.items():
+                self._schedule(domain, state["inputs"][domain], plan)
         self._scene = scene
         self._pin = state["pin"]
         self._prefix = (len(state["evidence"]), digest(state["evidence"]))
         self._budget()
-        return dict(pin=self._pin, checkpoint=self._log.checkpoint, blockers=state["blockers"],
-                    jobs=self.jobs)
+        result = dict(pin=self._pin, checkpoint=self._log.checkpoint, blockers=blockers, jobs=self.jobs)
+        return result if report is None else result | dict(verification_plan=report)
+
+    def _boundary(self):
+        return (self._pin, self._version["task"].generation) if self._configuration else None
 
     def _budget(self):
         """根据当前持有量刷新可排状态。仅为预检，并发竞争在交付前由账本裁决。"""
@@ -359,10 +503,11 @@ class ContinuousVerification:
             if job.state != "QUEUED" and job.reason != "budget_reservation_denied":
                 continue
             domain = job.request.binding.snapshot.snapshot_kind
-            payload = _payload(job, self._version["inputs"][domain])
+            payload = _payload(job, self._version["inputs"][domain], claim_boundary=self._boundary())
             available = (not usage["overrun"] and usage["calls"] < limits.max_calls
                          and usage["bytes"] + len(payload.encode()) <= limits.max_bytes
-                         and usage["held_micros"] + job.request.estimate_micros <= limits.max_cost_micros)
+                         and usage["held_micros"] + job.request.estimate_micros <= limits.max_cost_micros
+                         and (not self._configuration or not _unsettled_claim(usage, _claim_identity(job.request))))
             self._queues[domain].budget_available(job.job_id, available)
 
     def cancel(self, job_id):
@@ -373,16 +518,64 @@ class ContinuousVerification:
         self.sync()
         q = self._owners[job_id]
         old = q.get(job_id)
-        if old != q.latest(old.request.key):
+        if (old != q.latest(old.request.key)
+                or (self._configuration and not any(j.job_id == job_id for j in self.jobs))):
             raise ValueError("只能重试当前请求")
         job = q.request(old.request, retry=True)
         self._owners[job.job_id] = q
         self._budget()
         return q.get(job.job_id)
 
+    def _claim_configured(self, queue, job, row, boundary):
+        may_have_hold = False
+        try:
+            # Only these local state transitions run under the Workspace lock, in Workspace → Ledger order.
+            with self._workspace._claim_guard(*boundary):
+                if queue.candidate() != job:
+                    raise ValueError("claim_candidate_changed")
+                if _unsettled_claim(self._ledger.audit(), _claim_identity(job.request)):
+                    queue.budget_available(job.job_id, False)
+                    return "denied"
+                may_have_hold = True
+                try:
+                    self._ledger._reserve([row])
+                except (ValueError, sqlite3.Error, OverflowError, OSError):
+                    may_have_hold = any(item["operation"] == row["operation"] for item in self._ledger.audit()["rows"])
+                    if may_have_hold:
+                        raise
+                    queue.budget_available(job.job_id, False)
+                    return "denied"
+                actual = queue.claim()
+                if actual is None or actual.job_id != job.job_id:
+                    raise ValueError("claim_transition_unverified")
+                self._running.add(job.job_id)
+                self._claim_boundaries[job.job_id] = boundary
+        except BaseException as error:
+            self._running.discard(job.job_id)
+            self._claim_boundaries.pop(job.job_id, None)
+            queue.cancel(job.job_id)
+            self._dirty = True
+            if may_have_hold:
+                self._uncertain_claims.add(job.job_id)
+                # Do not refund, fabricate a receipt, or issue a ticket after an ambiguous handoff.
+                try:
+                    self._ledger._finish(row["operation"], None, None)
+                except (ValueError, sqlite3.Error, OverflowError, OSError):
+                    pass  # A surviving RESERVED row is still held for reconciliation.
+            if not isinstance(error, Exception):
+                raise
+            return "blocked"
+        return "claimed"
+
     def claim(self):
         """交付 (job_id, 规范文本) 或 None；先用 R10c 持久预留累计上限。"""
-        if self.sync()["blockers"]:
+        try:
+            state = self.sync()
+        except (ValueError, sqlite3.Error, OSError):
+            if not self._configuration:
+                raise
+            return None
+        if state["blockers"]:
             return None
         while True:
             jobs = (q.candidate() for q in self._queues.values())
@@ -400,19 +593,25 @@ class ContinuousVerification:
             if job.state != "QUEUED":
                 continue
             req = job.request
-            payload = _payload(job, data)
-            row = dict(operation=digest(job.job_id), role="verification",
-                       target_hash=digest([req.owner, req.binding.check_id, req.binding.checker_version]),
-                       input_hash=req.input_hash, policy_hash=digest(asdict(req)),
+            boundary = self._boundary()
+            payload = _payload(job, data, claim_boundary=boundary)
+            row = dict(operation=digest(job.job_id), role="verification", **_claim_identity(req),
                        page_hash=digest(payload), wire_bytes=len(payload.encode()),
                        input_tokens=None, upper_bound=req.estimate_micros)
-            try:
-                self._ledger._reserve([row])
-            except (ValueError, sqlite3.Error, OverflowError):
-                q.budget_available(job.job_id, False)
-                continue
-            q.claim()
-            self._running.add(job.job_id)
+            if boundary is None:
+                try:
+                    self._ledger._reserve([row])
+                except (ValueError, sqlite3.Error, OverflowError):
+                    q.budget_available(job.job_id, False)
+                    continue
+                q.claim()
+                self._running.add(job.job_id)
+            else:
+                outcome = self._claim_configured(q, job, row, boundary)
+                if outcome == "blocked":
+                    return None
+                if outcome == "denied":
+                    continue
             return job.job_id, payload
 
     def finish(self, job_id, result):
@@ -428,7 +627,10 @@ class ContinuousVerification:
             cost = result.usage.cost_micros
             try:
                 self._ledger._finish(digest(job_id), cost, digest(asdict(result)))
-                if self.sync()["blockers"]:
+                state = self.sync()
+                if self._configuration and self.claim_boundary(job_id) != self._boundary():
+                    reason = "stale_binding"
+                elif state["blockers"]:
                     reason = "workspace_blocked"
                 elif (req.runtime_epoch is not None
                       and q.latest(req.key).request.runtime_epoch != req.runtime_epoch):
@@ -472,22 +674,35 @@ class ContinuousVerification:
         blockers = set(state["blockers"]) | set(unresolved)
         if self._dirty or state["pin"] != self._pin or self._log.checkpoint != state["checkpoint"]:
             blockers.add("scene_or_history_changed")
+        catalog, policies = self._rules, self._policies
+        if self._configuration:
+            if self._uncertain_claims:
+                blockers.add("claim_reconciliation_required")
+            report, catalog, policies, plan, _ = self._dispatch_plan(state)
+            if plan is None:
+                blockers.add("configuration_plan_unavailable")
+                return dict(state="BLOCKED", pin=state["pin"], blockers=tuple(sorted(blockers)), domains={})
+            if report["uncovered_required_checks"]:
+                blockers.add("required_configuration_check_uncovered")
+            if any(row["hard"] for row in report["manual_pending"]):
+                blockers.add("manual_configuration_checks_pending")
         reports, runtime_checks = {}, {}
 
         def observe_runtime(view, data, row):
-            result = self._runtime(view.facts, data, row)
+            policy = policies.get(row["check_id"])
+            result = self._runtime(view.facts, data, row, policy=policy)
             if result[0] is not None:
-                runtime_checks[row["check_id"], row["scope"]] = (view.facts, data, row, result)
+                runtime_checks[row["check_id"], row["scope"]] = (view.facts, data, row, policy, result)
             return result
 
         for domain, data in state["inputs"].items():
-            view = rule_inputs.project(data, mode=_mode(state, domain))
-            plan = self._plans[domain]
+            view = rule_inputs.project(data, mode=_mode(state, domain), rules=catalog)
+            plan = self._plans.get(domain)
             reports[domain] = self._queues[domain].barrier(
-                view, self._rules, observed_scene_ref=scene, exceptions=self._exceptions,
-                incremental=plan if plan["entry"] == "COMMITTED" else None,
+                view, catalog, observed_scene_ref=scene, exceptions=self._exceptions,
+                incremental=plan if plan and plan["entry"] == "COMMITTED" else None,
                 runtime_check=lambda row: observe_runtime(view, data, row))
-        if any(r.hard and r.domain not in reports and state["task"].mode in r.modes for r in self._rules):
+        if any(r.hard and r.domain not in reports and state["task"].mode in r.modes for r in catalog):
             blockers.add("missing_domain")
         required = any(r["required"] for r in reports.values())
         ready = required and not blockers and all(
@@ -498,8 +713,8 @@ class ContinuousVerification:
             try:
                 latest, observed = self._read(expected=state["pin"])
                 ready = observed == scene and not latest["blockers"]
-                if ready and any(self._runtime(snapshot, data, row) != result
-                                 for snapshot, data, row, result in runtime_checks.values()):
+                if ready and any(self._runtime(snapshot, data, row, policy=policy) != result
+                                 for snapshot, data, row, policy, result in runtime_checks.values()):
                     blockers.add("runtime_inputs_changed")
                     ready = False
             except (ValueError, sqlite3.Error, OSError):
