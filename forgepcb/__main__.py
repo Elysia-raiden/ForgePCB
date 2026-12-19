@@ -126,6 +126,9 @@ def execute(args):
     if args.command == "assign":
         from . import resources
         return resources.command(args)
+    if args.command == "config":
+        from . import configuration_cli
+        return configuration_cli.command(args)
     if args.command == "fabrication":
         from . import fabrication
         return fabrication.build(args)
@@ -173,6 +176,8 @@ def execute(args):
 
 
 def main():
+    from . import configuration_cli
+
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("control", help="分配接口，生成双页 MCU 控制板并进行客户端复验")
@@ -188,6 +193,7 @@ def main():
     p.add_argument("--firmware", type=Path, help="逐模式核对声明的 GPIO 复用和外围模块使能")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--measure", action="store_true")
+    configuration_cli.add_parser(commands)
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
     p.add_argument("--out", type=Path, required=True)
@@ -251,11 +257,12 @@ def main():
     if getattr(args, "limit", 1) < 1 or getattr(args, "offset", 0) < 0 or getattr(args, "net", "x").strip() == "":
         parser.error("limit 必须为正，offset 不能为负，网络名不能为空")
     started = perf_counter()
+    measure = getattr(args, "measure", False)
     try:
         inputs = [getattr(args, k, None) for k in ("source", "target", "library", "firmware", "layout", "tolerance", "model")]
         inputs.extend(getattr(args, "nets", None) or [])
         size = (sum(p.stat().st_size for p in inputs if p)
-                if args.measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
+                if measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
         if hasattr(args, "state") and args.state.suffix != ".forgepcb":
             raise ValueError("本地检查点文件必须使用 .forgepcb 扩展名")
         data = execute(args)
@@ -265,11 +272,13 @@ def main():
         size = None
         code = 2
     else:
-        code = int(data.get("status") in {"STALE", "FAIL", "UNKNOWN"} or data.get("connectivity") == "FAIL"
+        config_refused = args.command == "config" and data.get("can_confirm") is False
+        code = int(config_refused or data.get("status") in {"STALE", "FAIL", "UNKNOWN"} or data.get("connectivity") == "FAIL"
                    or "FAIL" in data.get("cross_checks", []))
-    line = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    # The configuration CLI is machine-readable even on a redirected, legacy Windows codepage.
+    line = json.dumps(data, ensure_ascii=args.command == "config", separators=(",", ":"))
     print(line)
-    if args.measure:
+    if measure:
         print(json.dumps({"command": args.command, "exit": code, "input_file_bytes": size,
                           "json_utf8_bytes": len(line.encode("utf-8")),
                           "elapsed_ms": round((perf_counter() - started) * 1000, 3)}), file=sys.stderr)

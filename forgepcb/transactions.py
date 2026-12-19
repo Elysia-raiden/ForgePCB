@@ -321,8 +321,9 @@ class Workspace(_Disk):
 
     上游先用 transaction_inputs.review_text 格式独立固定具体改版依据并装入
     任务包，再提交与原件、最新尾针相符的 Approval；包本身不是写入请求。
-    commit_logical 一步提交。write_native 只执行一次本地隔离写，不签收；中断
-    后只能 reconcile，绝不恢复写许可。创建仅允许原请求重试，经核对完成已登记
+    commit_logical 一步提交。confirm_configuration 只接受本代白名单允许且重新
+    评估通过的配置预览，不接受调用方指定的逻辑目标。write_native 只执行一次
+    本地隔离写，不签收；中断后只能 reconcile，绝不恢复写许可。创建仅允许原请求重试，经核对完成已登记
     的初始化，不重置工程。文件锁域是同库 SQLite IMMEDIATE 事务，
     不是跨库、外部编辑器或分布式互斥。文件只是合成规范输入，不是 EDA 文件。
     """
@@ -482,8 +483,8 @@ class Workspace(_Disk):
     def _change(self, action, payload):
         with self._transaction():
             state, entries = self._load()
-            if action == "logical":
-                result = state.duplicate_logical(parse(canonical(payload)))
+            if action in ("logical", "configuration"):
+                result = state.duplicate_commit(action, parse(canonical(payload)))
                 if result is not None:
                     return result  # 历史 ACK，不推进日志、代次或工程头
             if action == "observe":
@@ -508,6 +509,21 @@ class Workspace(_Disk):
 
     def commit_logical(self, target, approval: Approval):
         return self._change("logical", dict(target=encode(target), approval=encode(approval)))
+
+    def confirm_configuration(self, draft, *, pin, operation_id, actor, preview_digest):
+        """确认一份试配。actor 由可信调用方提供；记录其声明，不认证身份。"""
+        _names(pin, operation_id, actor, preview_digest)
+        if type(draft) is not dict:
+            raise ValueError("配置草稿须为 JSON 对象")
+        try:
+            packed = json.dumps(draft, allow_nan=False, sort_keys=True)
+            normalized = json.loads(packed)
+            if normalized != draft:
+                raise ValueError("配置草稿不得依赖 Python 值转换")
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise ValueError("配置草稿须为 JSON 对象") from exc
+        return self._change("configuration", dict(draft=normalized, pin=pin, operation_id=operation_id,
+                                                  actor=actor, preview_digest=preview_digest))
 
     def write_native(self, target, approval: Approval):
         """仅本次调用持有执行机会；先持久占位，再在同库排他事务下写一次。"""
@@ -550,9 +566,12 @@ class Workspace(_Disk):
                 blockers.append("parent_drift")
             if state.active:
                 blockers.append("readback_required")
+            latest_configuration = state.configuration_confirmation
             return dict(origin=self.origin, pin=state.pin, task=state.task, inputs=state.inputs,
                         versions=tuple(state.versions), decisions=state.operations, evidence=entries,
                         event_log=state.log.dumps(), checkpoint=state.log.checkpoint, events=state.log.events,
+                        configuration=latest_configuration["configuration"] if latest_configuration else None,
+                        configuration_confirmation=latest_configuration,
                         active_operation=state.active["approval"].operation_id if state.active else None,
                         active_copy=state.active["copy_id"] if state.active else None,
                         outcomes=state.outcomes, blockers=tuple(blockers),

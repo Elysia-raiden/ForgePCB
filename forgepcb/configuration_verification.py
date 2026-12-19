@@ -1,0 +1,149 @@
+"""Read the current confirmed SI1 policy into the real, read-only check planner.
+
+Only the trusted Workspace task package may register a planning original.
+A projected candidate is not a job, a receipt, a reservation, or dispatch authority.
+"""
+from dataclasses import asdict
+
+from . import check_plan, rule_inputs, rules
+from .configuration_workflow import (
+    EXECUTIONS, POLICY_REFERENCE, _basis, _keys, _pin, _policy, _source_index, _strict_object, _text,
+)
+from .project import canonical
+from .transaction_inputs import decode
+
+
+PLAN_REFERENCE = "forgepcb.configuration-plan"
+PLAN_FORMAT = PLAN_REFERENCE + "/1"
+_DOMAIN = "logical"
+_FIELDS = ("format", "project_id", "domain", "mode", "generation", "policy",
+           "catalog_sha256", "rules", "execution", "budget")
+_EXECUTION_FIELDS = ("owner", "priority", "budget_micros", "estimate_micros")
+
+
+def _candidate(request):
+    return dict(check_id=request.key[0], scope=request.key[1], input_hash=request.input_hash,
+                roots=request.binding.roots, owner=request.owner,
+                estimate_micros=request.estimate_micros)
+
+
+def read_plan(state):
+    """Consume a fresh Workspace.recover() result, never a draft or historical display."""
+    result = dict(status="UNKNOWN", reason=None, binding=None, source=None,
+                  gate="UNKNOWN", compiler_status=None, obligations=None, coverage_gaps=None,
+                  manual_pending=None, exclusions=None, issues=None, uncovered_required_checks=None,
+                  auto_candidates=None, manual_candidates=None, candidate_budget=None,
+                  accounting_scope="this_read_only_plan",
+                  effects=dict(jobs=0, calls=0, reservations=0, spend_micros=0),
+                  runtime_accounting="NOT_READ", authorizes_dispatch=False,
+                  authorizes_engineering_release=False)
+
+    def unknown(reason):
+        return result | dict(reason=reason)
+
+    task = state["task"]
+    logical = state["inputs"].get(_DOMAIN)
+    saved = state["configuration_confirmation"]
+    if logical is None or saved is None:
+        return unknown("configuration_not_confirmed")
+    preview = saved["confirmation"]["preview"]
+    if (saved["event"]["revision"] != logical.revision
+            or preview["generation"] + 1 != task.generation
+            or preview["project_id"] != task.project_id
+            or canonical(saved["configuration"]) != logical.configuration):
+        return unknown("configuration_not_current")
+    if state["blockers"]:
+        return unknown("workspace_blocked")
+
+    try:
+        sources = _source_index(task)
+        plan_sources = [pair for pair in sources.values() if pair[0].reference == PLAN_REFERENCE]
+        if not plan_sources:
+            return unknown("planning_source_missing")
+        if len(plan_sources) != 1:
+            return unknown("planning_source_ambiguous")
+        source, content = plan_sources[0]
+        original = _strict_object(content)
+        if not _keys(original, _FIELDS) or original["format"] != PLAN_FORMAT:
+            return unknown("planning_source_invalid")
+        if (original["project_id"] != task.project_id or original["domain"] != _DOMAIN
+                or original["mode"] != task.mode or type(original["generation"]) is not int
+                or original["generation"] != task.generation):
+            return unknown("planning_scope_mismatch")
+
+        policy_source = _pin(original["policy"])
+        effective = saved["configuration"]
+        registered_policy = sources.get((policy_source.reference, policy_source.revision))
+        if (policy_source.reference != POLICY_REFERENCE or registered_policy is None
+                or registered_policy[0] != policy_source or effective["policy"] != _basis(policy_source)):
+            return unknown("planning_policy_mismatch")
+        policy = _strict_object(registered_policy[1])
+        _policy(policy)
+        checks = effective["checks"]
+        if not _keys(checks, policy["checks"]):
+            return unknown("planning_policy_mismatch")
+
+        if type(original["rules"]) is not list or not original["rules"]:
+            return unknown("planning_catalog_invalid")
+        catalog = tuple(decode(rules.Rule, row) for row in original["rules"])
+        if ({rule.validator for rule in catalog} != checks.keys()
+                or any(rule.domain != _DOMAIN or rule.hard is not policy["checks"][rule.validator]["required"]
+                       or rule.hard is not checks[rule.validator]["required"]
+                       or checks[rule.validator]["execution"] not in EXECUTIONS for rule in catalog)):
+            return unknown("planning_catalog_policy_mismatch")
+
+        options = original["execution"]
+        if not _keys(original["budget"], ("max_calls", "max_cost_micros")) or not _keys(options, checks):
+            return unknown("planning_controls_invalid")
+        budget = check_plan.DispatchBudget(**original["budget"])
+        # Validate every declared control, including those with no activation in this mode.
+        for row in options.values():
+            if (not _keys(row, _EXECUTION_FIELDS) or not _text(row["owner"])
+                    or any(type(row[k]) is not int or row[k] < 0 for k in ("priority", "budget_micros"))
+                    or (row["estimate_micros"] is not None and
+                        (type(row["estimate_micros"]) is not int or row["estimate_micros"] < 0))):
+                return unknown("planning_controls_invalid")
+
+        view = rule_inputs.project(logical)
+        if (view.facts.project_id != task.project_id or view.facts.revision != logical.revision
+                or view.facts.snapshot_kind != _DOMAIN or view.mode != task.mode):
+            return unknown("planning_scope_mismatch")
+        compiled = rules.precheck(view, catalog)
+        if compiled["catalog_hash"] != original["catalog_sha256"]:
+            return unknown("planning_catalog_mismatch")
+        preferences = tuple(check_plan.ExecutionPreference(
+            check_plan.activation_key(compiled, row, generation=task.generation),
+            checks[row["check_id"]]["execution"], **options[row["check_id"]])
+            for row in compiled["activations"])
+        # SI1 cannot attest runtime evidence or manual triggers. An empty supplied
+        # receipt set keeps the absent evidence visible in the real stage gate.
+        plan = check_plan.project(view, catalog, expected_catalog_hash=original["catalog_sha256"],
+                                  generation=task.generation, preferences=preferences, budget=budget,
+                                  receipts=())
+    except (AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError):
+        return unknown("planning_inputs_unverified")
+
+    def rows(section):
+        return [dict(item, target=asdict(item["target"])) for item in plan[section]]
+
+    # A validator's presence in the catalog is not coverage. An out-of-mode
+    # rule, an optional selector miss, or undetermined applicability cannot
+    # stand in for a current obligation required by the confirmed policy.
+    applicable = {item["target"].check_id for item in plan["obligations"]
+                  if item["applicability"] == "APPLICABLE"}
+    uncovered = [dict(check_id=check_id, execution=row["execution"], evidence_status="UNKNOWN",
+                      reason="no_current_applicable_obligation", source=row["source"])
+                 for check_id, row in sorted(checks.items()) if row["required"] and check_id not in applicable]
+
+    return result | dict(
+        status="PLANNED", source=_basis(source),
+        binding=dict(project_id=task.project_id, revision=logical.revision, domain=_DOMAIN,
+                     mode=task.mode, generation=task.generation, snapshot_sha256=view.facts.fingerprint,
+                     catalog_sha256=compiled["catalog_hash"]),
+        gate="BLOCKED" if uncovered else plan["upstream_gate"], compiler_status=plan["upstream_status"],
+        uncovered_required_checks=uncovered,
+        obligations=rows("obligations"), coverage_gaps=rows("coverage_gaps"),
+        manual_pending=rows("manual_pending"), exclusions=rows("exclusions"), issues=plan["issues"],
+        auto_candidates=[_candidate(item) for item in plan["auto_candidates"]],
+        manual_candidates=[_candidate(item) for item in plan["manual_candidates"]],
+        candidate_budget=plan["budget"])

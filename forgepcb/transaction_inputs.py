@@ -101,7 +101,8 @@ def _decode(cls, doc):
         return tuple(_decode(t, row) for t, row in zip(args, doc, strict=True))
     if is_dataclass(cls) and type(doc) is dict:
         hints = get_type_hints(cls)
-        return cls(**{f.name: _decode(hints[f.name], doc[f.name]) for f in fields(cls)})
+        return cls(**{f.name: _decode(hints[f.name], doc[f.name]) for f in fields(cls)
+                      if cls is not LogicalDesign or f.name != "configuration" or f.name in doc})
     if cls is str and type(doc) is str and doc.strip():
         return doc
     if cls in (bool, int) and type(doc) is cls:
@@ -113,7 +114,10 @@ def encode(value):
     if type(value) is NativeReadback:
         return dict(history=value.history.dumps(), expected=asdict(value.expected),
                     physical=asdict(value.physical), expected_physical_sha256=value.expected_physical_sha256)
-    return asdict(value)
+    doc = asdict(value)
+    if type(value) is LogicalDesign and value.configuration is None:
+        del doc["configuration"]  # 旧版的编码、输入摘要及独立 Approval 不变。
+    return doc
 
 
 def decode(cls, doc):

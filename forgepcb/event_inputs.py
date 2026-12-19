@@ -11,7 +11,7 @@ from .circuit_evidence import Case, Circuit, Model, Part, logical_facts
 from .event_native import PhysicalReadback
 from .events import EngineeringEvent, EventLog, Fact, Snapshot
 from .identity_history import Head, History
-from .project import digest
+from .project import canonical, digest
 from .source_checks import PinTable
 from .stackup import Stackup
 
@@ -49,6 +49,7 @@ class LogicalDesign:
     cases: tuple[Case, ...]
     libraries: tuple[PinTable, ...]
     stackup: Stackup
+    configuration: str | None = None
 
     def snapshot(self):
         _rows(self.circuits, Circuit)
@@ -87,6 +88,14 @@ class LogicalDesign:
                      Fact("drawing", digest(sorted(drawing)), ("title",)),
                      Fact("stackup", digest(stack), () if _stack_inputs_present(self.stackup) else None),
                      Fact("channel/" + scope.object_id, "channel:1", ("stackup",))))
+        if self.configuration is not None:
+            if type(self.configuration) is not str:
+                raise ValueError("配置须为规范 JSON 对象文本")
+            configuration = json.loads(self.configuration)
+            if type(configuration) is not dict or canonical(configuration) != self.configuration:
+                raise ValueError("配置须为规范 JSON 对象文本")
+            json.dumps(configuration, allow_nan=False)
+            rows.append(Fact("configuration", digest(configuration), ()))
         return Snapshot(self.project_id, self.revision, "logical", tuple(rows))
 
 

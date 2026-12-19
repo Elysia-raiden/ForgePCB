@@ -12,6 +12,14 @@ def image(origin, copy_id, value):
                           native=encode(value)))
 
 
+def _configuration_operation(payload):
+    fields = ("pin", "operation_id", "actor", "preview_digest")
+    if (set(payload) != {*fields, "draft"} or type(payload["draft"]) is not dict
+            or any(type(payload[key]) is not str or not payload[key].strip() for key in fields)):
+        raise ValueError("配置确认需草稿、父版、操作 ID、操作者和预览摘要")
+    return payload["operation_id"]
+
+
 class Replay:
     def __init__(self, origin, root):
         if root["format"] != "forgepcb.workspace/2" or root["origin"] != origin:
@@ -21,6 +29,8 @@ class Replay:
         self.files = {}
         if root["logical"] is not None:
             self.inputs["logical"] = decode(LogicalDesign, root["logical"])
+            if self.inputs["logical"].configuration is not None:
+                raise ValueError("初始配置只能通过确认事务产生")
         if root["native"] is not None:
             value = decode(NativeReadback, root["native"])
             if value.expected.generation != 1:
@@ -31,7 +41,8 @@ class Replay:
         self.active = None
         self.ready = False
         self.operations = {}
-        self.logic_results = {}
+        self.commit_results = {}
+        self.configuration_confirmation = None
         self.outcomes = {}
         self.versions = []
         self.pin = None
@@ -58,6 +69,8 @@ class Replay:
             raise ValueError("缺少域、需求或决策依据")
         before = self.inputs[domain]
         after = decode(type(before), payload["target"])
+        if domain == "logical" and after.configuration != before.configuration:
+            raise ValueError("工程配置必须使用独立的配置确认入口")
         if input_digest(after) != approval.target:
             raise ValueError("改版与批准内容不一致")
         self.task.check(self.inputs | {domain: after})
@@ -78,21 +91,63 @@ class Replay:
         self.operations[approval.operation_id] = approval
         return after, approval, allowed
 
-    def _record(self, log, after, approval, allowed):
+    def _record(self, log, after, operation_id, cause_id, allowed):
         domain = after.snapshot().snapshot_kind
         return record_commit(log, self.inputs[domain], after,
                              kind="native_readback" if domain == "native" else "logic_committed",
-                             operation_id=approval.operation_id, cause_id=digest(encode(approval)),
+                             operation_id=operation_id, cause_id=cause_id,
                              sequence=len(log.events) + 1,
                              parent_event_id=log.events[-1].event_id if log.events else None,
                              whitelist=allowed)
 
-    def _commit(self, after, approval, allowed):
-        event, delta = self._record(self.log, after, approval, allowed)
+    def _commit(self, after, operation_id, cause_id, allowed):
+        event, delta = self._record(self.log, after, operation_id, cause_id, allowed)
         self.inputs[event.after.snapshot_kind] = after
         self._version(replace(self.task, generation=self.task.generation + 1), event)
-        self.outcomes[approval.operation_id] = "COMMITTED"
+        self.outcomes[operation_id] = "COMMITTED"
         return dict(state="COMMITTED", event=event.record(), impact=encode(delta))
+
+    def _commit_approved(self, after, approval, allowed):
+        return self._commit(after, approval.operation_id, digest(encode(approval)), allowed)
+
+    def _confirm_configuration(self, payload, op):
+        allowed = ("configuration",)
+        if self.active or self.task.blockers or payload["pin"] != self.pin or op in self.operations:
+            raise ValueError("单写占用、任务阻塞、父版过期或操作重复")
+        before = self.inputs.get("logical")
+        if before is None or ("logical", "configuration") not in self.task.rules:
+            raise ValueError("当前工程没有配置改版权限")
+
+        # 在排他事务内和冷读重放中，均用可信父版重新评估；不接受调用方提交的目标或差异。
+        from .configuration_workflow import evaluate
+
+        result = evaluate(self.task, before, payload["draft"])
+        if (result.get("status") != "READY" or result.get("preview_digest") != payload["preview_digest"]
+                or type(result.get("configuration")) is not dict):
+            raise ValueError("配置预览未就绪或摘要与当前父版不符")
+        configuration = canonical(result["configuration"])
+        if configuration == before.configuration:
+            raise ValueError("配置没有实际变化")
+        confirmation = {key: payload[key] for key in ("operation_id", "actor", "pin", "preview_digest")}
+        confirmation["preview"] = result
+        cause_id = digest(confirmation)
+        revision = digest(["forgepcb.configuration/1", before.revision, cause_id])
+        stackup = replace(before.stackup, scope=replace(before.stackup.scope, revision=revision))
+        after = replace(before, revision=revision, stackup=stackup, configuration=configuration)
+        self.task.check(self.inputs | {"logical": after})
+        delta = impact(self.log.head("logical"), after.snapshot(), whitelist=allowed)
+        if delta.changed_ids != allowed or any(d == "logical" and key in delta.observe_ids
+                                              for d, key, _ in self.task.locks):
+            raise ValueError("配置确认超白名单或涉及锁定对象")
+
+        committed = self._commit(after, op, cause_id, allowed)
+        previous_configuration = parse(before.configuration) if before.configuration is not None else None
+        committed = parse(canonical(committed | dict(configuration=result["configuration"],
+                                                      previous_configuration=previous_configuration,
+                                                      confirmation=confirmation)))
+        self.operations[op] = committed["confirmation"]
+        self.configuration_confirmation = committed
+        return committed
 
     def _observe(self, payload):
         op = payload["operation_id"]
@@ -114,7 +169,7 @@ class Replay:
             state = "NOT_APPLIED"
         else:
             observed = decode(NativeReadback, parse(text)["native"])
-            result = self._commit(observed, active["approval"], active["allowed"])
+            result = self._commit_approved(observed, active["approval"], active["allowed"])
             self.files[key] = text
             self.active = None
             return result
@@ -122,11 +177,15 @@ class Replay:
         self.outcomes[op] = state
         return dict(state=state)
 
-    def duplicate_logical(self, payload):
-        op = decode(Approval, payload["approval"]).operation_id
-        if op in self.logic_results:
-            request, result = self.logic_results[op]
-            if canonical(payload) != request:
+    def _operation(self, action, payload):
+        return (_configuration_operation(payload) if action == "configuration"
+                else decode(Approval, payload["approval"]).operation_id)
+
+    def duplicate_commit(self, action, payload):
+        op = self._operation(action, payload)
+        if op in self.commit_results:
+            prior_action, request, result = self.commit_results[op]
+            if action != prior_action or canonical(payload) != request:
                 raise ValueError("同操作 ID 的逻辑请求载荷不一致")
             return result
         if op in self.operations:
@@ -146,15 +205,19 @@ class Replay:
                 raise ValueError("任务包父版已经过期")
             self._version(decode(TaskPackage, payload["task"]), None)
             return dict(state="REBOUND")
-        if action == "logical":
-            result = self._commit(*self._prepare(payload, action))
-            self.logic_results[payload["approval"]["operation_id"]] = canonical(payload), result
+        if action in ("logical", "configuration"):
+            op = self._operation(action, payload)
+            if action == "logical":
+                result = self._commit_approved(*self._prepare(payload, action))
+            else:
+                result = self._confirm_configuration(payload, op)
+            self.commit_results[op] = action, canonical(payload), result
             return result
         if action == "native":
             value, approval, allowed = self._prepare(payload, action)
             # 在一次性副本上核验身份链、物理父版和真正工程变化，不能污染已提交事件流。
             preview = EventLog.loads(self.log.dumps(), expected=self.log.checkpoint)
-            self._record(preview, value, approval, allowed)
+            self._record(preview, value, approval.operation_id, digest(encode(approval)), allowed)
             key = digest([self.origin, approval.operation_id, payload["nonce"]])
             self.active = dict(copy_id=key, target=value, approval=approval,
                                generation=self.task.generation, allowed=allowed, armed=False)
