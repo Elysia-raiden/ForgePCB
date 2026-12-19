@@ -18,7 +18,9 @@ def add_parser(commands):
                           ("preview", "只读试配，不提交"),
                           ("confirm", "明确绑定预览与父版后提交"),
                           ("show", "冷读当前配置和最后一次确认"),
-                          ("query", "按稳定目标查询同版事实与已提交差异")):
+                          ("query", "按稳定目标查询同版事实与已提交差异"),
+                          ("replace-task", "按父针登记独立任务包的新代次"),
+                          ("commit-logical", "提交经独立审批的完整逻辑目标")):
         parser = actions.add_parser(action, help=label)
         parser.add_argument("--db", type=Path, required=True, help="专用本地 SQLite 文件")
         parser.add_argument("--origin", type=Path, required=True, help="单独保存的工程锚点文件")
@@ -26,8 +28,16 @@ def add_parser(commands):
             parser.add_argument("--bundle", type=Path, required=True, help="{task, logical} JSON")
         if action in ("preview", "confirm"):
             parser.add_argument("--draft", type=Path, required=True, help="候选配置 JSON")
-        if action in ("confirm", "show", "query"):
+        if action in ("confirm", "show", "query", "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action != "show", help="可信工作区尾针")
+        if action == "show":
+            parser.add_argument("--include-logical", action="store_true",
+                                help="返回供独立审查的完整逻辑输入，必须同时指定 --pin")
+        if action == "replace-task":
+            parser.add_argument("--task", required=True, type=Path, help="完整新代次的 TaskPackage JSON")
+        if action == "commit-logical":
+            parser.add_argument("--target", required=True, type=Path, help="完整目标 LogicalDesign JSON")
+            parser.add_argument("--approval", required=True, type=Path, help="独立提供的 Approval JSON")
         if action == "query":
             parser.add_argument("--target", required=True, help="逻辑事实 ID、port/<ID> 或 check/<ID>")
             parser.add_argument("--since-revision", help="同一工作区已提交的逻辑基础版")
@@ -137,22 +147,40 @@ def _init(args):
 
 
 def command(args):
+    from .event_inputs import LogicalDesign
+    from .transaction_inputs import Approval, TaskPackage, decode, encode
     from .transactions import Workspace
 
     action = args.config_action
     if action == "init":
         return _init(args)
+    include_logical = getattr(args, "include_logical", False)
+    if include_logical and not args.pin:
+        raise ValueError("导出完整逻辑输入必须给出可信尾针 --pin")
     origin = _anchor(args.origin)
     draft = _read_json(args.draft) if action in ("preview", "confirm") else None
-    with closing(_existing(args.db, "rw" if action == "confirm" else "ro")) as connection:
+    write = action in ("confirm", "replace-task", "commit-logical")
+    with closing(_existing(args.db, "rw" if write else "ro")) as connection:
         workspace = Workspace(connection, origin)
         if action == "confirm":
             return workspace.confirm_configuration(
                 draft, pin=args.pin, operation_id=args.operation_id, actor=args.actor,
                 preview_digest=args.preview_digest)
+        if action == "replace-task":
+            task = decode(TaskPackage, _read_json(args.task))
+            return workspace.replace_task(task, expected=args.pin)
+        if action == "commit-logical":
+            approval = decode(Approval, _read_json(args.approval))
+            if approval.pin != args.pin:
+                raise ValueError("命令尾针与审批父针不符")
+            target = decode(LogicalDesign, _read_json(args.target))
+            return workspace.commit_logical(target, approval)
         state = workspace.recover(expected=getattr(args, "pin", None))
     if action == "show":
-        return _show(state)
+        result = _show(state)
+        if include_logical:
+            result["logical"] = encode(state["inputs"]["logical"])
+        return result
     if action == "query":
         from .configuration_query import query
 

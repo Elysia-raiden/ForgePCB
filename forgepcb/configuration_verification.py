@@ -5,11 +5,10 @@ A projected candidate is not a job, a receipt, a reservation, or dispatch author
 """
 from dataclasses import asdict
 
-from . import check_plan, rule_inputs, rules
+from . import check_plan, circuit_evidence, configuration_rebinding as rebinding, rule_inputs, rules
 from .configuration_workflow import (
     EXECUTIONS, POLICY_REFERENCE, _basis, _keys, _pin, _policy, _source_index, _strict_object, _text,
 )
-from .project import canonical
 from .transaction_inputs import decode
 
 
@@ -46,16 +45,13 @@ def read_plan(state):
     saved = state["configuration_confirmation"]
     if logical is None or saved is None:
         return unknown("configuration_not_confirmed")
-    preview = saved["confirmation"]["preview"]
-    if (saved["event"]["revision"] != logical.revision
-            or preview["generation"] + 1 != task.generation
-            or preview["project_id"] != task.project_id
-            or canonical(saved["configuration"]) != logical.configuration):
-        return unknown("configuration_not_current")
-    if state["blockers"]:
-        return unknown("workspace_blocked")
-
     try:
+        history = rebinding.confirmation_history(state, saved, logical, task)
+        if not history:
+            return unknown("configuration_not_current")
+        historical = len(history) > 1
+        if state["blockers"]:
+            return unknown("workspace_blocked")
         sources = _source_index(task)
         plan_sources = [pair for pair in sources.values() if pair[0].reference == PLAN_REFERENCE]
         if not plan_sources:
@@ -64,12 +60,15 @@ def read_plan(state):
             return unknown("planning_source_ambiguous")
         source, content = plan_sources[0]
         original = _strict_object(content)
-        if not _keys(original, _FIELDS) or original["format"] != PLAN_FORMAT:
+        additional = rebinding.SCOPE_FIELDS if historical else ()
+        if not _keys(original, _FIELDS, additional) or original["format"] != PLAN_FORMAT:
             return unknown("planning_source_invalid")
         if (original["project_id"] != task.project_id or original["domain"] != _DOMAIN
                 or original["mode"] != task.mode or type(original["generation"]) is not int
                 or original["generation"] != task.generation):
             return unknown("planning_scope_mismatch")
+        if historical and not _keys(original, _FIELDS + additional):
+            return unknown("planning_source_invalid")
 
         policy_source = _pin(original["policy"])
         effective = saved["configuration"]
@@ -78,7 +77,13 @@ def read_plan(state):
                 or registered_policy[0] != policy_source or effective["policy"] != _basis(policy_source)):
             return unknown("planning_policy_mismatch")
         policy = _strict_object(registered_policy[1])
-        _policy(policy)
+        policy_library = _policy(policy)
+        inherited = {}
+        if historical:
+            inherited, reason = rebinding.bind(state, saved, logical, original, policy, policy_source,
+                                                policy_library, sources, source, history)
+            if reason is not None:
+                return unknown(reason)
         checks = effective["checks"]
         if not _keys(checks, policy["checks"]):
             return unknown("planning_policy_mismatch")
@@ -91,6 +96,9 @@ def read_plan(state):
                        or rule.hard is not checks[rule.validator]["required"]
                        or checks[rule.validator]["execution"] not in EXECUTIONS for rule in catalog)):
             return unknown("planning_catalog_policy_mismatch")
+        if any(rule.validator == circuit_evidence.CHECK_ID
+               and rule.validator_version != circuit_evidence.VERSION for rule in catalog):
+            return unknown("planning_validator_version_mismatch")
 
         options = original["execution"]
         if not _keys(original["budget"], ("max_calls", "max_cost_micros")) or not _keys(options, checks):
@@ -104,7 +112,7 @@ def read_plan(state):
                         (type(row["estimate_micros"]) is not int or row["estimate_micros"] < 0))):
                 return unknown("planning_controls_invalid")
 
-        view = rule_inputs.project(logical)
+        view = rule_inputs.project(logical, rules=catalog)
         if (view.facts.project_id != task.project_id or view.facts.revision != logical.revision
                 or view.facts.snapshot_kind != _DOMAIN or view.mode != task.mode):
             return unknown("planning_scope_mismatch")
@@ -139,7 +147,7 @@ def read_plan(state):
         status="PLANNED", source=_basis(source),
         binding=dict(project_id=task.project_id, revision=logical.revision, domain=_DOMAIN,
                      mode=task.mode, generation=task.generation, snapshot_sha256=view.facts.fingerprint,
-                     catalog_sha256=compiled["catalog_hash"]),
+                     catalog_sha256=compiled["catalog_hash"], **inherited),
         gate="BLOCKED" if uncovered else plan["upstream_gate"], compiler_status=plan["upstream_status"],
         uncovered_required_checks=uncovered,
         obligations=rows("obligations"), coverage_gaps=rows("coverage_gaps"),

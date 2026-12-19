@@ -13,6 +13,8 @@ from .receipts import CheckResult, assess_evidence
 VERSION = "r05a:2"
 UNITS = frozenset(("nm", "mdeg", "mV", "mA", "us", "count"))
 DOMAINS = ("logical", "native")
+_CIRCUIT_VALIDATOR = "circuit.early_sim"
+_CIRCUIT_ROLE = "circuit_case"
 
 
 def _text(*values):
@@ -29,8 +31,8 @@ def _names(values):
     return tuple(sorted(values))
 
 
-def _table(values, cls, key):
-    if type(values) is not tuple or any(type(v) is not cls for v in values):
+def _table(values, cls, key, *, alternatives=()):
+    if type(values) is not tuple or any(type(v) not in (cls, *alternatives) for v in values):
         raise ValueError(f"需要 {cls.__name__} 元组")
     table = {key(v): v for v in values}
     if len(table) != len(values):
@@ -161,6 +163,18 @@ class Subject:
 
 
 @dataclass(frozen=True)
+class CircuitCaseSubject(Subject):
+    """电路提取物的待核项；不改变旧通道/原生 Subject 的编译输入格式。"""
+    input_gaps: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.role != _CIRCUIT_ROLE or not self.object_id.startswith("case/"):
+            raise ValueError("需要逻辑电路场景身份")
+        object.__setattr__(self, "input_gaps", _names(self.input_gaps))
+
+
+@dataclass(frozen=True)
 class View:
     """完整单域快照的规则投影，由上游独立提供而非从变更事件猜测。
 
@@ -175,13 +189,16 @@ class View:
     def __post_init__(self):
         _text(self.mode)
         object.__setattr__(self, "missing_collections", _names(self.missing_collections))
-        subjects = _table(self.subjects, Subject, lambda s: s.object_id)
+        subjects = _table(self.subjects, Subject, lambda s: s.object_id, alternatives=(CircuitCaseSubject,))
         if type(self.facts) is not Snapshot or not subjects.keys() <= self.facts.index().keys():
             raise ValueError("对象必须来自当前事实索引")
         object.__setattr__(self, "subjects", tuple(subjects[k] for k in sorted(subjects)))
 
 
 def _match(rule, subject, fragment):
+    # 电路验证器只消费场景；其他规则即使通配，也保留原通道/原生对象集合。
+    if (subject.role == _CIRCUIT_ROLE) != (rule.validator == _CIRCUIT_VALIDATOR):
+        return None
     select = rule.selector
     unknown = []
     for field, wanted, current in (("role", select.roles, subject.role),
@@ -319,6 +336,8 @@ def _compile(view, rules, exceptions):
             inputs = tuple(sorted(set(rule.required_inputs).union(s.dependencies)))
             missing = {*unknown, *(f"input:{k}" for k in inputs
                                    if k not in facts or facts[k].depends_on is None)}
+            if type(s) is CircuitCaseSubject:
+                missing.update(s.input_gaps)
             if s.length_nm is not None or len(s.fragments) > 1 or p.length_nm is not None:
                 gap = _length_gap(s)
                 if gap:

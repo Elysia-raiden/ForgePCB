@@ -269,6 +269,10 @@ def main():
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error,
             sqlite3.Error, subprocess.TimeoutExpired) as exc:
         data = {"status": "ERROR", "reason": str(exc)}
+        if args.command == "config":
+            from .transaction_inputs import IncompleteLogicalInput
+            if isinstance(exc, IncompleteLogicalInput) and exc.model_gaps:
+                data.update(input_revision=exc.input_revision, model_gaps=exc.model_gaps)
         size = None
         code = 2
     else:

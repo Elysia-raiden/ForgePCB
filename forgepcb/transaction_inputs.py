@@ -120,6 +120,20 @@ def encode(value):
     return doc
 
 
+class IncompleteLogicalInput(ValueError):
+    """Diagnostic for the input being decoded, not an event or a runtime result."""
+
+    def __init__(self, logical, snapshot):
+        super().__init__("有效输入不完整")
+        self.input_revision = logical.revision
+        states = {"model/" + model.id: model.state for model in logical.models}
+        self.model_gaps = tuple(
+            dict(object_id=fact.object_id, state=states.get(fact.object_id, "missing"))
+            for fact in snapshot.facts
+            if fact.object_id.startswith("model/") and fact.depends_on is None
+        )
+
+
 def decode(cls, doc):
     try:
         if cls is NativeReadback:
@@ -131,8 +145,12 @@ def decode(cls, doc):
             value = _decode(cls, doc)
         if canonical(encode(value)) != canonical(doc):
             raise ValueError("版本内容非规范")
-        if cls in (LogicalDesign, NativeReadback) and not value.snapshot().complete:
-            raise ValueError("有效输入不完整")
+        if cls in (LogicalDesign, NativeReadback):
+            snapshot = value.snapshot()
+            if not snapshot.complete:
+                if cls is LogicalDesign:
+                    raise IncompleteLogicalInput(value, snapshot)
+                raise ValueError("有效输入不完整")
         return value
     except (KeyError, TypeError, IndexError, AttributeError, RecursionError) as exc:
         raise ValueError("无法还原完整版本包") from exc
