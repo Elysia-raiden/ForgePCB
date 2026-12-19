@@ -147,7 +147,7 @@ python -m forgepcb timer examples/timer/1hz.json --model examples/timer/tlc555.j
 
 ## 项目进度
 
-**2026-12-17 · 开发预览版，当前暂停开发**　[主线提交记录](https://github.com/Elysia-raiden/ForgePCB/commits/main/) · [开发分支](https://github.com/Elysia-raiden/ForgePCB/tree/dev)
+**2026-12-20 · 开发预览版，当前重点是系统集成**　[主线提交记录](https://github.com/Elysia-raiden/ForgePCB/commits/main/) · [开发分支](https://github.com/Elysia-raiden/ForgePCB/tree/dotdev)
 
 | 能力 | 当前进度 |
 |---|---|
@@ -155,11 +155,11 @@ python -m forgepcb timer examples/timer/1hz.json --model examples/timer/tlc555.j
 | [持续验证队列](forgepcb/verification_service.py) | 已验证提交后排队、缺模型时等待、取消、迟到结果隔离和全量复核。当前是 Python 模块，不会在打开工程时自动运行。 |
 | [双面位姿](forgepcb/mechanical.py)与[跨层连通](forgepcb/clearance.py) | 已在合成板上验证双面矩形贴片焊盘的连通性，以及贯通孔与两面铜箔的净距。装配声明接入生成流程目前只验证了顶面。 |
 | 尚缺的联合验证 | 让同一份含正反面器件的多页工程贯穿生成、逐脚引出、保存文件读回和装配核对。目前不能仅凭各分项通过就认定整条流程可用。 |
-| 下一步计划 | 建立按工程选择检查项目的配置入口；按任务查询资料、几何与变化，并能回到原始证据。然后接入选型、原理图、工艺及用户工作台。 |
+| 下一步计划 | 先让同一逻辑工程从配置、改参走到自动仿真、问题定位和修复复验，再接原生保存读回与用户工作台。[开发计划](docs/architecture/roadmap.md) · [验收矩阵](docs/acceptance/matrix.md) |
 
 v0.5 是**架构计划**，不是软件发行号。原有 30 个工作包中，12 项在各自的软件范围内通过、1 项部分通过、14 项待验、3 项后置。新增 6 项均待验。工作包大小不同，不能据此折算产品完成度。
 
-[最近一次软件验收基线](https://github.com/Elysia-raiden/ForgePCB/commit/d822b06f9231bd8c9145c680bd13e5e2f61ab477) 在 Windows 上运行 564 项测试，563 项通过，1 项仅适用 POSIX 的测试跳过。包含两项 ngspice 实跑，不包含实板验收。
+[最近一次软件验收基线](https://github.com/Elysia-raiden/ForgePCB/commit/4a82fe9f45efd6e3483907fb8a502b8bf4f0f74b) 在 Windows 上运行 2,194 项测试，2,190 项通过，4 项跳过。结果只覆盖该版软件，不代表上述工程流程或实板已通过。
 
 ```sh
 python -m unittest discover -s tests
