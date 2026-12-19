@@ -362,6 +362,36 @@ class BuildBindingTests(unittest.TestCase):
                 self.build(legacy=legacy)
             self.assertFalse(self.final.exists())
 
+    def test_top_build_cannot_silently_forward_unowned_pcb_sides(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                self.inputs(MIXED)
+                part = self.parts[0]
+                self.design["pcb"]["sides"] = {part["id"]: dict(object_id=part["object_id"], layer=2)}
+                if legacy:
+                    for row in self.parts:
+                        del row["object_id"]
+                with (patch.object(self, "generator", wraps=self.generator) as generate,
+                      self.assertRaisesRegex(ValueError, r"pcb\.sides.*装配")):
+                    self.build(legacy=legacy)
+                generate.assert_not_called()
+                self.assertFalse(self.final.exists())
+
+        def inject(design, geometry):
+            design["pcb"]["sides"] = {"J1": {"layer": 2}}
+            return {}
+
+        self.inputs(MIXED)
+        for row in self.parts:
+            del row["object_id"]
+        original = self.generator
+        with patch.object(self, "generator", side_effect=original) as generator:
+            with self.assertRaisesRegex(ValueError, r"pcb\.sides.*装配"):
+                self.build(legacy=True, wire=inject)
+            self.assertEqual(generator.call_count, 1)
+            self.assertIn("--geometry", generator.call_args.args[0])
+        self.assertFalse(self.final.exists())
+
     def test_reject_invalid_intent_identity_or_pose(self):
         for change in (
             lambda: self.intent.update(revision="stale"),

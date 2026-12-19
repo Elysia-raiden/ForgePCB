@@ -101,10 +101,19 @@ def footprints(design, variant, mapping, reviewed):
     return result
 
 
+def _reject_supplied_sides(design):
+    # pcb.sides is a wire request produced only from the bound mixed-face
+    # intent. A legacy generator may silently ignore a caller-supplied value.
+    pcb = design.get("pcb")
+    if isinstance(pcb, dict) and "sides" in pcb:
+        raise ValueError("pcb.sides 是内部生成请求；面别须由显式装配意向声明")
+
+
 def prepare(design, circuit, indexed, intent, mapping, reviewed, *, two_sided_smd=False, locks=None):
     """仅在私有副本上剥离生成器不使用的身份；保留独立的设计约束快照。"""
     if "assembly" in design:
         raise ValueError("生成输入不能携带已绑定的装配声明")
+    _reject_supplied_sides(design)
     if intent is None:
         if mapping is not None or reviewed is not None:
             raise ValueError("封装映射只能用于显式装配意向")
@@ -159,6 +168,8 @@ def _constraints(design):
 
 def check_inputs(design, constraints):
     """布线回调不能另附合同，也不能移动独立声明的器件。"""
+    if constraints is None:
+        _reject_supplied_sides(design)
     if "assembly" in design or (constraints is not None and (
             {"revision", "variant", "fingerprint"} & design.keys()
             or _constraints(design) != constraints)):
