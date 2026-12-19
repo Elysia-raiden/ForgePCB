@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
+from unittest.mock import patch
 
 from forgepcb import circuit_spice
 from forgepcb.circuit_execution import CircuitExecution, LocalSolver
@@ -103,8 +104,14 @@ class CircuitIssueScopeTests(TestCase):
             runtime=runtime, solver=LocalSolver(library, self.library_sha256, 400), artifacts=artifacts,
             expected=self.pin)
 
-    def read_failed_run(self):
-        run = self.runner.run_one()
+    def read_failed_run(self, scope=None):
+        if scope is None:
+            # Older readback fixtures ask this test helper for the next original.
+            # The helper chooses the fixture case; production still takes an explicit scope.
+            selected = min((job for job in self.runner.service.jobs if job.state == "QUEUED"),
+                           key=lambda job: job.request.key)
+            scope = selected.request.binding.scope
+        run = self.runner.run_one(scope=scope, expected_pin=self.pin)
         self.assertEqual((run["state"], run["verdict"]), ("ACCEPTED", "FAIL"), run)
         saved = _read(run["evidence_path"])
         basis, queue = saved["evidence"], saved["queue_receipt"]
@@ -145,9 +152,47 @@ class CircuitIssueScopeTests(TestCase):
         self.assertEqual(queue["findings"][0], asdict(finding) | {"objects": list(finding.objects)})
         return run, basis, finding
 
+    def test_unscoped_run_refuses_even_when_only_one_of_two_scopes_is_ready(self):
+        first, second = sorted(self.runner.service.jobs, key=lambda job: job.request.key)
+        pinned = first.request.binding.scope
+        unavailable = second.request.binding.scope
+        original_capability = self.runner._runtime._probe
+
+        def readback(scope):
+            if scope.scope == unavailable:
+                return RuntimeCapability(scope, 2, "revoked")
+            return original_capability(scope)
+
+        before = self.ledger.audit()
+        with patch.object(self.runner._runtime, "_probe", side_effect=readback):
+            state = self.runner.service.sync(expected=self.pin)
+            self.assertEqual({row.request.binding.scope: row.state for row in state["jobs"]},
+                             {pinned: "QUEUED", unavailable: "WAITING"})
+            with patch.object(circuit_spice, "execute", side_effect=AssertionError("ambiguous claim")) as solve:
+                self.assertEqual(self.runner.run_one()["state"], "NO_CLAIM")
+                self.assertEqual(self.runner.run_one(scope=unavailable, expected_pin=self.pin)["state"],
+                                 "NO_CLAIM")
+            solve.assert_not_called()
+            self.assertEqual((self.ledger.audit(), self.runner.service.notifications), (before, ()))
+            run, basis, _ = self.read_failed_run(pinned)
+        self.assertEqual((run["job_id"], basis["claim"]["scope"]), (first.job_id, pinned))
+        self.assertEqual(self.ledger.audit()["calls"], 1)
+
     def test_same_probe_two_rule_scopes_open_two_independent_issues_and_retry_does_not_duplicate(self):
-        first, left, left_issue = self.read_failed_run()
-        second, right, right_issue = self.read_failed_run()
+        jobs = sorted(self.runner.service.jobs, key=lambda job: job.request.key)
+        self.assertEqual([job.state for job in jobs], ["QUEUED", "QUEUED"])
+        before = self.ledger.audit()
+        with patch.object(circuit_spice, "execute", side_effect=AssertionError("ambiguous claim")) as solve:
+            self.assertEqual(self.runner.run_one()["state"], "NO_CLAIM")
+        solve.assert_not_called()
+        self.assertEqual((self.ledger.audit(), self.runner.service.notifications), (before, ()))
+        # Invert the global priority order: scope selection decides the actual dequeue.
+        preferred, selected = (job.request.binding.scope for job in jobs)
+        first, left, left_issue = self.read_failed_run(selected)
+        self.assertEqual((left["claim"]["scope"], first["job_id"]), (selected, jobs[1].job_id))
+        self.assertEqual(self.runner.service.get(jobs[0].job_id).state, "QUEUED")
+        second, right, right_issue = self.read_failed_run(preferred)
+        self.assertEqual(second["job_id"], jobs[0].job_id)
         self.assertEqual({left["case_object"], right["case_object"]}, set(CASES))
         self.assertEqual(left["claim"]["revision"], right["claim"]["revision"])
         self.assertNotEqual(left["claim"]["scope"], right["claim"]["scope"])
@@ -168,7 +213,7 @@ class CircuitIssueScopeTests(TestCase):
         self.assertEqual(self.runner.run_one()["state"], "NO_CLAIM")
 
         retried = self.runner.service.retry(first["job_id"])
-        third, retry, repeated = self.read_failed_run()
+        third, retry, repeated = self.read_failed_run(selected)
         self.assertEqual(third["job_id"], retried.job_id)
         self.assertNotEqual(third["job_id"], first["job_id"])
         self.assertEqual(retry["claim"]["scope"], left["claim"]["scope"])

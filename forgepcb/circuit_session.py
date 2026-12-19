@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import sqlite3
+from threading import Lock
 from typing import Callable
 
 from .circuit_execution import LocalSolver
@@ -123,10 +125,147 @@ class _PinnedWorkspace(Workspace):
             raise WorkspacePinMismatch("circuit workspace pin differs from the authorized pin")
         return super().recover(expected=self._pin)
 
-    def _claim_guard(self, pin, generation):
+    @contextmanager
+    def _claim_guard(self, pin, generation, *, fixed_pin=False):
         if pin != self._pin:
             raise WorkspacePinMismatch("circuit workspace pin differs from the authorized pin")
-        return super()._claim_guard(pin, generation, fixed_pin=True)
+        _confirm_dispatch_lease(self)
+        with super()._claim_guard(pin, generation, fixed_pin=True):
+            _confirm_dispatch_lease(self)
+
+            def confirm():
+                _guarded_claim_seal(self, pin, generation)
+                _confirm_dispatch_lease(self)
+
+            yield confirm
+
+
+@dataclass(frozen=True)
+class _WorkspaceLease:
+    workspace: Workspace
+    connection: sqlite3.Connection
+    path: Path
+    origin: str
+    identity: tuple[int, int]
+
+
+_AUDIT_HANDLES: dict[int, _WorkspaceLease] = {}
+_DISPATCH_HANDLES: dict[int, _WorkspaceLease] = {}
+_WORKSPACE_HANDLES_LOCK = Lock()
+
+
+def _identity(path):
+    stat = path.stat()
+    # Windows/other VFSs that do not expose a usable file identity do not
+    # get a formal lease. An unavailable identity is not a matching one.
+    if stat.st_ino <= 0:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
+def _database_path(workspace):
+    path, = (row[2] for row in workspace._db.execute("PRAGMA main.database_list") if row[1] == "main" and row[2])
+    return Path(path).resolve(strict=True)
+
+
+def _lease_matches(proof, workspace):
+    return (proof is not None and proof.workspace is workspace and proof.connection is workspace._db
+            and proof.origin == workspace.origin and _identity(proof.path) == proof.identity
+            and _database_path(workspace) == proof.path)
+
+
+@contextmanager
+def _open_workspace_lease(db, anchor, *, pin=None, write=False):
+    path = Path(db).resolve(strict=True)
+    before = _identity(path)
+    with closing(_existing(path, "rw" if write else "ro")) as connection:
+        after = _identity(path)
+        if before != after:
+            raise ValueError("circuit database identity changed while opening its connection")
+        workspace = _PinnedWorkspace(connection, anchor, pin) if write else Workspace(connection, anchor)
+        if _database_path(workspace) != path or _identity(path) != after:
+            raise ValueError("circuit database identity no longer matches the opened connection")
+        if after is None:
+            if not write:
+                raise ValueError("filesystem cannot attest the read-only circuit database identity")
+            # Legacy non-controlled CLI runs retain their original path.
+            # Formal controlled execution cannot use an unregistered dispatch.
+            yield workspace
+            return
+        proof = _WorkspaceLease(workspace, connection, path, anchor, after)
+        registry = _DISPATCH_HANDLES if write else _AUDIT_HANDLES
+        with _WORKSPACE_HANDLES_LOCK:
+            registry[id(workspace)] = proof
+        try:
+            yield workspace
+        finally:
+            with _WORKSPACE_HANDLES_LOCK:
+                del registry[id(workspace)]
+
+
+@contextmanager
+def open_circuit_audit_workspace(db, origin):
+    """Open a distinct SQLite URI mode=ro observer with a session-scoped lease."""
+    with _open_workspace_lease(db, _anchor(Path(origin))) as workspace:
+        yield workspace
+
+
+@contextmanager
+def _open_circuit_dispatch_workspace(db, anchor, pin, *, write):
+    if write:
+        with _open_workspace_lease(db, anchor, pin=pin, write=True) as workspace:
+            yield workspace
+    else:
+        with closing(_existing(Path(db), "ro")) as connection:
+            yield _PinnedWorkspace(connection, anchor, pin)
+
+
+def _confirm_dispatch_lease(workspace):
+    with _WORKSPACE_HANDLES_LOCK:
+        proof = _DISPATCH_HANDLES.get(id(workspace))
+        if proof is not None and not _lease_matches(proof, workspace):
+            raise ValueError("the circuit dispatch database identity moved")
+
+
+def bind_circuit_audit_workspace(dispatch, audit, *, require_read_only=False):
+    """Match independently opened and still-live actual dispatch and mode=ro leases."""
+    if type(dispatch) not in (Workspace, _PinnedWorkspace) or type(audit) is not Workspace:
+        raise ValueError("exact read-only circuit audit Workspace required")
+    if dispatch.origin != audit.origin:
+        raise ValueError("audit Workspace origin differs from the dispatch Workspace")
+    if require_read_only or type(dispatch) is _PinnedWorkspace:
+        with _WORKSPACE_HANDLES_LOCK:
+            writer = _DISPATCH_HANDLES.get(id(dispatch))
+            reader = _AUDIT_HANDLES.get(id(audit))
+            if (writer is None or reader is None or writer.connection is reader.connection
+                    or (writer.origin, writer.path, writer.identity) != (reader.origin, reader.path, reader.identity)
+                    or not _lease_matches(writer, dispatch) or not _lease_matches(reader, audit)):
+                raise ValueError("formal circuit audit needs matching live dispatch and mode=ro database leases")
+        return
+    if dispatch is not audit and not _database_path(dispatch).samefile(_database_path(audit)):
+        raise ValueError("audit must use the independently read connection to the same Workspace database")
+
+
+def _read_claim_seal(workspace):
+    return workspace._db.execute("SELECT tail, log, checkpoint FROM main.forge_seal").fetchone()
+
+
+def _guarded_claim_seal(dispatch, pin, generation):
+    """Compare with the witness of the already-held guard, without reopening it."""
+    witness = dispatch._claim_witness
+    if (not dispatch._db.in_transaction or witness is None or witness.blockers
+            or (witness.pin, witness.generation) != (pin, generation)
+            or _read_claim_seal(dispatch) != witness.seal):
+        raise WorkspacePinMismatch("the guarded circuit claim witness changed")
+    return witness.seal
+
+
+def confirm_circuit_claim_audit(dispatch, audit, pin, generation, *, require_read_only=False):
+    """Check the same already-open dispatch/audit leases and fixed tail before reserve."""
+    bind_circuit_audit_workspace(dispatch, audit, require_read_only=require_read_only)
+    if _read_claim_seal(audit) != _guarded_claim_seal(dispatch, pin, generation):
+        raise WorkspacePinMismatch("the independent audit does not see the guarded circuit claim")
+    bind_circuit_audit_workspace(dispatch, audit, require_read_only=require_read_only)
 
 
 def approved_logical_head(state):
@@ -193,8 +332,7 @@ def open_session(db, origin, pin, local, ledger_path, *, write=False, create_led
     anchor = _anchor(Path(origin))
     # Workspace._claim_guard requires actual SQLite write intent (a zero-row
     # UPDATE), so that a competing writer cannot change the checked parent.
-    with closing(_existing(Path(db), "rw" if write else "ro")) as connection:
-        workspace = _PinnedWorkspace(connection, anchor, pin)
+    with _open_circuit_dispatch_workspace(db, anchor, pin, write=write) as workspace:
         state = workspace.recover()
         if state["configuration_confirmation"] is None or "logical" not in state["inputs"]:
             raise ValueError("confirmed logical workspace required")

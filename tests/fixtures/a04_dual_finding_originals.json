@@ -1,0 +1,1 @@
+{"display_name":"synthetic operating limit","fixture":"forgepcb.a04-dual-finding-originals/1","logical":{"max_ohm":60,"object":"part/test/load","original_ohm":70,"repair_ohm":50},"mode":"run","native":{"min_nm":5,"object":"copper/route-a","original_nm":4}}

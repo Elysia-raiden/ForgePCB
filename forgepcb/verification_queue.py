@@ -243,18 +243,22 @@ class VerificationQueue:
         elif job.state == "WAITING" and job.reason == "budget_reservation_denied" and available:
             self._jobs[job_id] = replace(job, state="QUEUED", reason="")
 
-    def candidate(self):
+    def candidate(self, *, key=None):
         if self._gap:
             return None
+        if key is not None:
+            job = self.latest(key)
+            return job if job is not None and job.state == "QUEUED" else None
         candidates = (self._jobs[k] for k in self._latest.values())
         return min((j for j in candidates if j.state == "QUEUED"),
                    key=lambda j: (-j.request.priority, j.request.key, j.job_id), default=None)
 
-    def claim(self):
-        """只交付描述符；调用方另行评估调用/数据权限，队列不执行任务。"""
-        job = self.candidate()
-        if job is not None:
-            self._jobs[job.job_id] = job = replace(job, state="RUNNING")
+    def claim(self, *, key=None, expected_job_id=None):
+        """只领取当前描述符；指定检查范围或作业时绝不改领其他工作。"""
+        job = self.candidate() if key is None else self.candidate(key=key)
+        if job is None or (expected_job_id is not None and job.job_id != expected_job_id):
+            return None
+        self._jobs[job.job_id] = job = replace(job, state="RUNNING")
         return job
 
     def cancel(self, job_id):

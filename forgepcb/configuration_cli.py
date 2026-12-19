@@ -38,6 +38,8 @@ def add_parser(commands):
         if action == "commit-logical":
             parser.add_argument("--target", required=True, type=Path, help="完整目标 LogicalDesign JSON")
             parser.add_argument("--approval", required=True, type=Path, help="独立提供的 Approval JSON")
+            from .circuit_frontier_binding import add_write_args
+            add_write_args(parser)
         if action == "query":
             parser.add_argument("--target", required=True, help="逻辑事实 ID、port/<ID> 或 check/<ID>")
             parser.add_argument("--since-revision", help="同一工作区已提交的逻辑基础版")
@@ -174,7 +176,8 @@ def command(args):
             if approval.pin != args.pin:
                 raise ValueError("命令尾针与审批父针不符")
             target = decode(LogicalDesign, _read_json(args.target))
-            return workspace.commit_logical(target, approval)
+            from .circuit_frontier_binding import commit_and_capture
+            return commit_and_capture(args, workspace, target, approval)
         state = workspace.recover(expected=getattr(args, "pin", None))
     if action == "show":
         result = _show(state)

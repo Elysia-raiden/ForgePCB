@@ -14,7 +14,7 @@ observe_scene 是独立读取的外围现场标识（不含 Workspace 已跟踪�
 observe_runtime(scope, model_ids) 只读实际运行端，由可信本地调用方独立提供。
 不能用工程内附原件、声明或期望摘要填回实际观测；没有观察器的模型检查等待。
 """
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from secrets import token_hex
 import sqlite3
 
@@ -174,6 +174,36 @@ def _unsettled_claim(usage, identity):
                     and row["policy_hash"] == identity["policy_hash"])
                and all(row[key] == identity[key] for key in ("target_hash", "input_hash"))
                for row in usage["rows"])
+
+
+class ConfiguredClaimRefused(ValueError):
+    """The explicit configured candidate was denied before attempting a reserve."""
+
+
+@dataclass(frozen=True)
+class ConfiguredClaim:
+    """Pin and scope already authorized by the caller; not a dispatch grant."""
+
+    pin: str
+    scope: str
+    expected_job_id: str | None = None
+    _started: bool = field(init=False, default=False, compare=False)
+    _entered_guard: bool = field(init=False, default=False, compare=False)
+    _job_id: str | None = field(init=False, default=None, compare=False)
+
+    def __post_init__(self):
+        def sha(value):
+            return (type(value) is str and len(value) == 64
+                    and all(char in "0123456789abcdef" for char in value))
+
+        if (not sha(self.pin) or type(self.scope) is not str or not self.scope or self.scope != self.scope.strip()
+                or self.expected_job_id is not None and not sha(self.expected_job_id)):
+            raise ValueError("explicit claim pin and exact scope required")
+
+    @property
+    def entered_reserve_guard(self):
+        """The guarded path reached the reservation boundary, not just its lock."""
+        return self._entered_guard
 
 
 class ContinuousVerification:
@@ -526,16 +556,51 @@ class ContinuousVerification:
         self._budget()
         return q.get(job.job_id)
 
-    def _claim_configured(self, queue, job, row, boundary):
+    @staticmethod
+    def configured_candidate(state, *, scope=None):
+        """Pick an exact current logical circuit candidate from a fresh service sync.
+
+        A waiting peer still counts for unscoped selection. A scoped selection
+        never falls through to another check, domain, or current job.
+        """
+        if state["blockers"]:
+            return None
+        matches = [job for job in state["jobs"] if (
+            job.request.binding.snapshot.snapshot_kind == "logical"
+            and job.request.binding.check_id == circuit_evidence.CHECK_ID
+            and (scope is None or job.request.binding.scope == scope))]
+        return matches[0] if len(matches) == 1 and matches[0].state == "QUEUED" else None
+
+    def _claim_configured(self, queue, job, row, boundary, *, constraint=None,
+                          runtime_context=None, confirm_reserve=None):
         may_have_hold = False
         try:
             # Only these local state transitions run under the Workspace lock, in Workspace → Ledger order.
-            with self._workspace._claim_guard(*boundary):
-                if queue.candidate() != job:
+            guard = (self._workspace._claim_guard(*boundary) if constraint is None else
+                     self._workspace._claim_guard(*boundary, fixed_pin=True))
+            with guard as confirm_dispatch:
+                candidate = queue.candidate() if constraint is None else queue.candidate(key=job.request.key)
+                if candidate != job:
                     raise ValueError("claim_candidate_changed")
                 if _unsettled_claim(self._ledger.audit(), _claim_identity(job.request)):
                     queue.budget_available(job.job_id, False)
                     return "denied"
+                if constraint is not None:
+                    # Re-read just this job's runtime under the already-fixed
+                    # Workspace pin. The runtime observer is read-only; a new
+                    # epoch is not permission to trade this job for another.
+                    data, activation = runtime_context
+                    live = self._runtime(job.request.binding.snapshot, data, activation)
+                    if live != (job.request.runtime_epoch, ()) or queue.candidate(key=job.request.key) != job:
+                        return "denied"
+                    try:
+                        if confirm_reserve is not None:
+                            confirm_reserve(*boundary)
+                        if confirm_dispatch is not None:
+                            confirm_dispatch()
+                    except (OSError, ValueError, sqlite3.Error) as error:
+                        raise ConfiguredClaimRefused("configured claim lost its guarded Workspace cut") from error
+                    object.__setattr__(constraint, "_entered_guard", True)
                 may_have_hold = True
                 try:
                     self._ledger._reserve([row])
@@ -545,11 +610,14 @@ class ContinuousVerification:
                         raise
                     queue.budget_available(job.job_id, False)
                     return "denied"
-                actual = queue.claim()
+                actual = (queue.claim() if constraint is None else
+                          queue.claim(key=job.request.key, expected_job_id=job.job_id))
                 if actual is None or actual.job_id != job.job_id:
                     raise ValueError("claim_transition_unverified")
                 self._running.add(job.job_id)
                 self._claim_boundaries[job.job_id] = boundary
+                if constraint is not None:
+                    object.__setattr__(constraint, "_job_id", job.job_id)
         except BaseException as error:
             self._running.discard(job.job_id)
             self._claim_boundaries.pop(job.job_id, None)
@@ -563,15 +631,21 @@ class ContinuousVerification:
                 except (ValueError, sqlite3.Error, OverflowError, OSError):
                     pass  # A surviving RESERVED row is still held for reconciliation.
             if not isinstance(error, Exception) or (
-                    isinstance(error, WorkspacePinMismatch) and not may_have_hold):
+                    isinstance(error, (ConfiguredClaimRefused, WorkspacePinMismatch)) and not may_have_hold):
                 raise
             return "blocked"
         return "claimed"
 
-    def claim(self):
+    def claim(self, *, constraint=None, confirm_reserve=None):
         """交付 (job_id, 规范文本) 或 None；先用 R10c 持久预留累计上限。"""
+        if confirm_reserve is not None and (constraint is None or not callable(confirm_reserve)):
+            raise ConfiguredClaimRefused("reserve confirmation needs an explicit configured claim")
+        if constraint is not None:
+            if type(constraint) is not ConfiguredClaim or not self._configuration or constraint._started:
+                raise ConfiguredClaimRefused("explicit configured claim constraint unavailable")
+            object.__setattr__(constraint, "_started", True)
         try:
-            state = self.sync()
+            state = self.sync() if constraint is None else self.sync(expected=constraint.pin)
         except WorkspacePinMismatch:
             raise  # Refused authorization is not an ordinary empty queue.
         except (ValueError, sqlite3.Error, OSError):
@@ -581,9 +655,14 @@ class ContinuousVerification:
         if state["blockers"]:
             return None
         while True:
-            jobs = (q.candidate() for q in self._queues.values())
-            job = min((j for j in jobs if j), default=None,
-                      key=lambda j: (-j.request.priority, j.request.key))
+            if self._configuration:
+                job = self.configured_candidate(state, scope=constraint.scope if constraint else None)
+                if job is not None and constraint is not None and constraint.expected_job_id not in (None, job.job_id):
+                    raise ConfiguredClaimRefused("configured candidate changed since authorization")
+            else:
+                jobs = (q.candidate() for q in self._queues.values())
+                job = min((j for j in jobs if j), default=None,
+                          key=lambda j: (-j.request.priority, j.request.key))
             if not job:
                 return None
             q = self._owners[job.job_id]
@@ -592,11 +671,16 @@ class ContinuousVerification:
             plan = self._plans[domain]
             data = self._version["inputs"][domain]
             activation = next(a for a in plan["activations"] if (a["check_id"], a["scope"]) == req.key)
-            job = self._schedule_one(domain, data, plan, activation)
-            if job.state != "QUEUED":
+            refreshed = self._schedule_one(domain, data, plan, activation)
+            if self._configuration and refreshed != job:
+                return None  # Runtime readback moved; do not reserve a replacement request.
+            if refreshed.state != "QUEUED":
                 continue
+            job = refreshed
             req = job.request
             boundary = self._boundary()
+            if constraint is not None and (boundary is None or boundary[0] != constraint.pin):
+                raise ConfiguredClaimRefused("actual configured claim does not match the authorized pin")
             payload = _payload(job, data, claim_boundary=boundary)
             row = dict(operation=digest(job.job_id), role="verification", **_claim_identity(req),
                        page_hash=digest(payload), wire_bytes=len(payload.encode()),
@@ -610,17 +694,22 @@ class ContinuousVerification:
                 q.claim()
                 self._running.add(job.job_id)
             else:
-                outcome = self._claim_configured(q, job, row, boundary)
-                if outcome == "blocked":
-                    return None
-                if outcome == "denied":
-                    continue
+                outcome = (self._claim_configured(q, job, row, boundary) if constraint is None else
+                           self._claim_configured(q, job, row, boundary, constraint=constraint,
+                                                  runtime_context=(data, activation),
+                                                  confirm_reserve=confirm_reserve))
+                if outcome != "claimed":
+                    return None  # This call has exactly one configured target; no fallback.
             return job.job_id, payload
 
-    def finish(self, job_id, result):
+    def finish(self, job_id, result, *, constraint=None):
         """单次交付单次结算；即便晚到也结算，但不得采信或改变问题状态。"""
         if type(result) is not CheckResult:
             raise ValueError("需要原始检查回执")
+        if constraint is not None and (type(constraint) is not ConfiguredClaim
+                or not constraint.entered_reserve_guard or constraint._job_id != job_id
+                or self.claim_boundary(job_id)[0] != constraint.pin):
+            raise ValueError("finish does not identify the original controlled claim")
         if job_id not in self._running:
             reason = "not_dispatched_or_duplicate"
         else:
@@ -644,6 +733,8 @@ class ContinuousVerification:
                     reason = q.finish(job_id, result)
                     if reason == "ACCEPTED":
                         return reason
+            except WorkspacePinMismatch:
+                reason = "stale_binding" if constraint is not None else "reconciliation_required"
             except (ValueError, sqlite3.Error, OverflowError, OSError):
                 reason = "reconciliation_required"
             q.cancel(job_id)

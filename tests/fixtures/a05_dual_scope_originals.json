@@ -1,0 +1,1 @@
+{"allowed_case_override_ohm":[1,2],"cases":{"case/test/dc":{"override_ohm":null},"case/test/dc-other":{"override_ohm":null}},"format":"forgepcb.a05-dual-scope-originals/1","rc_lower_mv":1500,"slow_physical_ohm":100,"timing_profiles":["500","300","missing"]}

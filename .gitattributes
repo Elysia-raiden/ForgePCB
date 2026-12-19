@@ -10,3 +10,4 @@
 *.epcb2 -text diff
 *.ecfg -text diff
 *.evar -text diff
+/tests/fixtures/a02_manual_timing_originals.json -text

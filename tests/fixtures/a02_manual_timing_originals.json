@@ -1,0 +1,20 @@
+{
+  "format": "forgepcb.a02-manual-timing-synthetic/1",
+  "project_id": "demo",
+  "rule_id": "a02-stable-rail-to-reset",
+  "mode": "run",
+  "object_id": "channel/link",
+  "minimum_us": 500,
+  "hold_us": 100,
+  "rail_band_mv": [1700, 1900],
+  "requirement_original": "Synthetic reset release after verified rail band for 100 us, then at least 500 us before reset rise.",
+  "cases": {
+    "nominal": {"temperature": 25, "load": "normal"},
+    "corner": {"temperature": 60, "load": "high"}
+  },
+  "profiles": {
+    "500": {"nominal": [2900, 3500], "corner": [3100, 3700]},
+    "300": {"nominal": [2900, 3300], "corner": [3100, 3700]},
+    "missing": {"nominal": [2900, 3500]}
+  }
+}

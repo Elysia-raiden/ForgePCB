@@ -245,8 +245,11 @@ def audit(log, points, observations, history, *, authority: Authority | None):
             break
         row, = rows
         try:
+            # Like full and incremental verification, reconstruct the view
+            # from the rule catalog pinned for this cut (case subjects are opt-in).
             if (input_digest(row.original) != cut.input_sha256
-                    or rule_inputs.project(row.original, mode=_mode(point)) != point.source.view):
+                    or rule_inputs.project(row.original, mode=_mode(point), rules=point.source.catalog)
+                    != point.source.view):
                 raise ValueError("unverified current input")
             current = coverage._activations(point.source)
             maps.append(current)

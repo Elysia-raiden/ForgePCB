@@ -19,7 +19,8 @@ from .project import canonical, digest
 from .receipts import CheckResult, Finding, Usage, assess_evidence
 from .source_checks import Source
 from .transaction_inputs import parse
-from .verification_service import ContinuousVerification, RuntimeReadback, RuntimeScope
+from .verification_service import (ConfiguredClaim, ConfiguredClaimRefused, ContinuousVerification,
+                                   RuntimeReadback, RuntimeScope)
 
 
 _FORMAT = "forgepcb.circuit-execution/1"
@@ -193,6 +194,29 @@ def _publish(directory, job_id, value, *, suffix=".json"):
     return target
 
 
+class CircuitRunControl:
+    """Optional trusted lifecycle observer for the one existing CircuitExecution path.
+
+    The context handlers receive real decisions; they never replace claim/finish
+    or supply a ticket. The owner still authorizes the run outside this interface.
+    """
+
+    def __init__(self, constraint):
+        if type(constraint) is not ConfiguredClaim:
+            raise ValueError("exact configured claim constraint required")
+        self.constraint = constraint
+
+    def claiming(self):
+        raise NotImplementedError
+
+    def before_reserve(self, pin, generation):
+        """Read-only, deny-only callback after runtime readback inside the existing guard."""
+        raise NotImplementedError
+
+    def finishing(self):
+        raise NotImplementedError
+
+
 class CircuitExecution:
     """Own the configured, serialized local service and consume only its fresh claims.
 
@@ -214,12 +238,35 @@ class CircuitExecution:
         self._workspace, self._ledger, self._solver, self._artifacts = workspace, ledger, solver, directory
         self._runtime = runtime
 
-    def run_one(self):
-        """Claim internally and finish once. ACCEPTED is distinct from a solver PASS."""
+    def run_one(self, *, control=None, scope=None, expected_pin=None):
+        """Claim and finish once, optionally for one explicitly pinned scope.
+
+        Selection narrows an existing dispatch authorization. A controller owns
+        its own constraint; callers cannot override it through this method.
+        """
+        if control is not None and (not isinstance(control, CircuitRunControl)
+                                    or scope is not None or expected_pin is not None):
+            raise ValueError("controller must own the circuit lifecycle constraint")
+        constraint = None
+        if control is not None:
+            constraint = control.constraint
+        elif scope is not None or expected_pin is not None:
+            constraint = ConfiguredClaim(expected_pin, scope)
         if not self._solver.current():
             return dict(state="UNAVAILABLE", verdict="UNKNOWN", reason="solver_library_missing_or_changed",
                         job_id=None)
-        ticket = self.service.claim()
+        if control is None:
+            try:
+                ticket = self.service.claim() if constraint is None else self.service.claim(constraint=constraint)
+            except ConfiguredClaimRefused:
+                if constraint is None or constraint.entered_reserve_guard:
+                    raise
+                return dict(state="NO_CLAIM", verdict="UNKNOWN", job_id=None,
+                            reason="configured_claim_refused_before_reserve", safe_to_clear_marker=True)
+        else:
+            with control.claiming() as observe:
+                ticket = self.service.claim(constraint=constraint, confirm_reserve=control.before_reserve)
+                observe(ticket)
         if ticket is None:
             return dict(state="NO_CLAIM", verdict="UNKNOWN", job_id=None)
         job_id, payload = ticket
@@ -298,7 +345,13 @@ class CircuitExecution:
                 request.binding.snapshot.revision, *request.key, "ERROR", "UNKNOWN",
                 gap=stage, input_hash=request.input_hash, usage=self._usage(started))
         try:
-            settled = self.service.finish(job_id, queue_receipt)
+            if control is None:
+                settled = (self.service.finish(job_id, queue_receipt) if constraint is None else
+                           self.service.finish(job_id, queue_receipt, constraint=constraint))
+            else:
+                with control.finishing() as observe:
+                    settled = self.service.finish(job_id, queue_receipt, constraint=constraint)
+                    observe(job_id, queue_receipt, settled)
         except Exception:
             settled = "reconciliation_required"
         verdict = assess_evidence(queue_receipt).effective_verdict if settled == "ACCEPTED" else "UNKNOWN"
