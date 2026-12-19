@@ -1,6 +1,7 @@
 """Z05: saved native evidence -> real issue summary -> separately authorized exact line."""
 
 from codecs import BOM_UTF16_BE
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
@@ -196,10 +197,33 @@ class OriginalJumpFlowTests(TestCase):
     def no_label_open(self):
         return patch.object(Path, "open", side_effect=AssertionError("原生标签不能当文件路径"))
 
+    @contextmanager
+    def original_byte_access(self, *, allowed=(), required=False):
+        # Trace the real original-byte attribute, including a plain
+        # artifact.raw[0:6] read on an already-held object. Do not replace
+        # bytes, the consumer, or an operation's return value. Assert after
+        # leaving the boundary so a swallowed producer exception cannot
+        # make an unauthorized read invisible.
+        allow = {id(source) for source in allowed}
+        actual = adapters.Artifact.__getattribute__
+        reads = []
+
+        def observe(source, name):
+            if name == "raw":
+                reads.append(id(source))
+            return actual(source, name)
+
+        with patch.object(adapters.Artifact, "__getattribute__", observe):
+            yield
+        self.assertFalse(any(source not in allow for source in reads),
+                         "ungranted original Artifact.raw read")
+        if required:
+            self.assertTrue(reads, "authorized delivery did not read its actual source")
+
     def safe_page(self, flow):
         # Fail, do not stub results, if the ordinary summary starts reading
         # originals or attempts the detail path. The production page still runs.
-        with (self.no_label_open(),
+        with (self.original_byte_access(), self.no_label_open(),
               patch.object(adapters.Artifact, "text", side_effect=AssertionError("summary must not decode")),
               patch.object(adapters.Artifact, "sha256", property(
                   lambda _: self.fail("summary must not hash an original"))),
@@ -247,8 +271,13 @@ class OriginalJumpFlowTests(TestCase):
         with (self.no_label_open(),
               patch.object(source_locator, "locate", wraps=source_locator.locate) as locator,
               patch.object(original_index, "locate_original", wraps=original_index.locate_original) as index):
-            self.assert_exact_delivery(capture, flow.jump(bridge, meta), body=False)
-            self.assert_exact_delivery(capture, flow.jump(bridge, capture.grant(PIN_LINE, body=True), body=True))
+            with self.original_byte_access(allowed=(capture.board,), required=True):
+                header = flow.jump(bridge, meta)
+            self.assert_exact_delivery(capture, header, body=False)
+            permit = capture.grant(PIN_LINE, body=True)
+            with self.original_byte_access(allowed=(capture.board,), required=True):
+                opened = flow.jump(bridge, permit, body=True)
+            self.assert_exact_delivery(capture, opened)
         self.assertEqual(locator.call_count, 2)
         self.assertEqual(index.call_count, 2)
         for call in locator.call_args_list:
@@ -273,7 +302,8 @@ class OriginalJumpFlowTests(TestCase):
         grant = capture.grant(PIN_LINE, body=True)
         self.assertEqual(BOARD_LABEL.rsplit("\\", 1)[1], SHEET_LABEL.rsplit("\\", 1)[1])
         wrong = replace(grant, binding=capture.bindings[SHEET_ID])
-        with patch.object(source_locator, "locate", side_effect=AssertionError("wrong artifact cannot locate")):
+        with (self.original_byte_access(),
+              patch.object(source_locator, "locate", side_effect=AssertionError("wrong artifact cannot locate"))):
             self.assertEqual(flow.jump(bridge, wrong, body=True), UNKNOWN)
         repinned = Capture(note="另一件同标签，权外字段不同")
         self.assertEqual(capture.pad_record(), repinned.pad_record())  # identical actual row descriptor, not enough
@@ -301,14 +331,16 @@ class OriginalJumpFlowTests(TestCase):
         opaque, = [r for r in capture.obs.opaque if r.native_id == "uninterpreted-entry"]
         # Coverage item does not create a FindingScope. An independent source
         # viewer can still show this exact observed opaque record, not its meaning.
-        with self.no_label_open():
+        with (self.no_label_open(),
+              self.original_byte_access(allowed=(capture.board,), required=True)):
             raw_line = source_locator.locate(capture.obs, opaque, manifest=capture.manifest,
                 grants={BOARD_ID: capture.grant(OPAQUE_LINE, body=True)}, include_bytes=True)
         self.assertIsNone(raw_line.gap)
         self.assertEqual((raw_line.location.first_line, raw_line.location.last_line, raw_line.content),
                          (OPAQUE_LINE, OPAQUE_LINE, capture.expected_bytes(OPAQUE_LINE)))
         self.assertIsNone(capture.obs.logical)
-        with patch.object(original_index, "locate_original", side_effect=AssertionError("no opaque grant")):
+        with (self.original_byte_access(),
+              patch.object(original_index, "locate_original", side_effect=AssertionError("no opaque grant"))):
             denied = source_locator.locate(capture.obs, opaque, manifest=capture.manifest, grants={},
                                            include_bytes=True)
         self.assertEqual(denied, original_index.OriginalResult(gap="not_authorized"))
@@ -326,13 +358,15 @@ class OriginalJumpFlowTests(TestCase):
         self.assertEqual(gap.native_id, "01")
         self.assertIsNone(capture.obs.logical)
         grant = {BOARD_ID: capture.grant(COMPONENT_LINE, body=True)}
-        with patch.object(original_index, "locate_original",
-                          side_effect=AssertionError("missing-pin gap does not prove a physical row")):
+        with (self.original_byte_access(),
+              patch.object(original_index, "locate_original",
+                           side_effect=AssertionError("missing-pin gap does not prove a physical row"))):
             result = source_locator.locate(capture.obs, gap, manifest=capture.manifest,
                                            grants=grant, include_bytes=True)
         self.assertEqual(result, original_index.OriginalResult(gap="not_line_locator"))
-        explicit_host = source_locator.locate(capture.obs, host, manifest=capture.manifest,
-                                             grants=grant, include_bytes=True)
+        with self.original_byte_access(allowed=(capture.board,), required=True):
+            explicit_host = source_locator.locate(capture.obs, host, manifest=capture.manifest,
+                                                  grants=grant, include_bytes=True)
         self.assertEqual((explicit_host.location.first_line, explicit_host.content),
                          (COMPONENT_LINE, capture.expected_bytes(COMPONENT_LINE)))
 
@@ -343,7 +377,8 @@ class OriginalJumpFlowTests(TestCase):
         exact_grant = capture.grant(PIN_LINE, body=True)
         original = self.safe_page(flow)
         self.assert_exact_delivery(capture, flow.jump(bridge, exact_grant, body=True))
-        with patch.object(source_locator, "locate", side_effect=AssertionError("revoked reads stop before locator")):
+        with (self.original_byte_access(),
+              patch.object(source_locator, "locate", side_effect=AssertionError("revoked reads stop before locator"))):
             for revoked in (None, capture.grant(PIN_LINE)):
                 self.assertEqual(flow.jump(bridge, revoked, body=True), UNKNOWN)
             self.assertEqual(flow.jump(bridge, exact_grant, body=True, current_access=None), UNKNOWN)
@@ -356,7 +391,8 @@ class OriginalJumpFlowTests(TestCase):
         later = Capture(revision="saved-r2")
         self.assertEqual((capture.board.raw, capture.sheet.raw), (later.board.raw, later.sheet.raw))
         self.assertEqual(capture.pad_record(), later.pad_record())
-        with patch.object(source_locator, "locate", side_effect=AssertionError("other revision cannot locate")):
+        with (self.original_byte_access(),
+              patch.object(source_locator, "locate", side_effect=AssertionError("other revision cannot locate"))):
             self.assertEqual(flow.jump(bridge, capture.grant(PIN_LINE, body=True),
                                        body=True, observation=later.obs), UNKNOWN)
             stale_page = finding_digest.page(flow.queue, snapshot=replace(flow.queue.snapshot, revision="saved-r2"),
@@ -371,11 +407,13 @@ class OriginalJumpFlowTests(TestCase):
         # Fault injection: an already-admitted finding is paired with its
         # adjacent literal "1" grant instead of "01". No product mock.
         altered = capture.grant(PIN_LINE + 1, body=True)
-        actual = flow.jump(bridge, altered, body=True)
+        with self.original_byte_access():
+            actual = flow.jump(bridge, altered, body=True)
         self.assertEqual(actual, UNKNOWN)
         with self.assertRaises(AssertionError):
             self.assert_exact_delivery(capture, actual)
-        span = source_locator.locate(capture.obs, capture.pad_record(),
-            last=capture.pad_record("1"),
-            manifest=capture.manifest, grants={BOARD_ID: capture.grant(PIN_LINE, body=True)}, include_bytes=True)
+        with self.original_byte_access():
+            span = source_locator.locate(capture.obs, capture.pad_record(),
+                last=capture.pad_record("1"),
+                manifest=capture.manifest, grants={BOARD_ID: capture.grant(PIN_LINE, body=True)}, include_bytes=True)
         self.assertEqual(span, original_index.OriginalResult(gap="outside_scope"))
