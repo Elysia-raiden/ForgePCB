@@ -269,6 +269,39 @@ class WindowTruthFlowTests(TestCase):
                                     corridor_rows={(world.neck, RUN): world.proof}),
                          window.Report("UNKNOWN", gaps=(window.Gap(world.neck, "corridor_unverified"),)))
 
+    def test_one_authorized_window_keeps_both_relations_for_one_corridor(self):
+        world = NativeWorld(fanout=96)
+        pair = ((RUN, world.neck), (NEIGHBOR, world.neck))
+        alternate = world.corridor(world.snapshot, world.scope, consumer=NEIGHBOR)
+        self.assertNotEqual(world.proof.source.sha256, alternate.source.sha256)
+        target = window.Target((RUN, NEIGHBOR), physical=(RUN, NEIGHBOR), corridors=pair)
+        first = world.approve(world.visible_for_task, target=target)
+        both = replace(first, corridor_sha256s=(world.proof.fingerprint(), alternate.fingerprint()))
+        selected = (*world.local_window, NEIGHBOR, MID, world.far)
+        trace_rows = {key: world.physical[key] for key in target.physical}
+        corridor_rows = dict(zip(pair, (world.proof, alternate)))
+        baseline = world.state()
+
+        # One query with two roots, not a union of two single-root reports.
+        actual = world.check(both, selected, trace_rows=trace_rows, corridor_rows=corridor_rows)
+        self.assertEqual((actual.status, actual.gaps), ("OMISSIONS", ()))
+        self.assertCountEqual(
+            [(row.object_id, row.needed_by, row.basis) for row in actual.omissions],
+            [(world.neck, RUN, "explicit_corridor"), (world.neck, NEIGHBOR, "explicit_corridor")],
+            "one authorized shared corridor must retain both directed consumer relations",
+        )
+
+        # The exact same proposed window does not supply missing evidence for
+        # the second direction. It remains a gap, independent of the first.
+        partial = world.check(first, selected, trace_rows=trace_rows, corridor_rows={pair[0]: world.proof})
+        self.assertEqual(partial, window.Report(
+            "OMISSIONS", (window.Omission(world.neck, RUN, "explicit_corridor"),),
+            (window.Gap(NEIGHBOR, "corridor_unverified"),),
+        ))
+        self.assertEqual(world.check(both, (*selected, world.neck), trace_rows=trace_rows,
+                                     corridor_rows=corridor_rows), window.Report("COVERED_IN_SCOPE"))
+        self.assertEqual(world.state(), baseline)
+
     def test_genuine_missing_reference_keeps_known_corridor_and_a_visible_gap(self):
         world = NativeWorld(missing_refs=True)
         self.assertIsNone(world.physical[RUN].reference_layers)
