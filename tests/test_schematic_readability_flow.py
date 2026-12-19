@@ -83,7 +83,8 @@ def native_text(kind, uuid, items=()):
 
 
 class Coupon:
-    def __init__(self, root, revision, *, long_leads=False, feedback_gap=False, unknown=False):
+    def __init__(self, root, revision, *, long_leads=False, feedback_gap=False,
+                 feedback_page=1, unknown=False):
         self.root = root / revision
         self.root.mkdir()
         self.paths = tuple(self.root / path for path in PATHS)
@@ -95,7 +96,7 @@ class Coupon:
         for i, path in enumerate(self.paths, 1):
             path.write_bytes(native_text("SCH_PAGE", f"page-{i}", rows(
                 i, i == 1 and long_leads,
-                feedback_gap=i == 1 and feedback_gap, unknown=i == 1 and unknown,
+                feedback_gap=i == feedback_page and feedback_gap, unknown=i == 1 and unknown,
             )))
         pinned = [(f"page-{i}", sha256(path.read_bytes()).hexdigest()) for i, path in enumerate(self.paths, 1)]
         self.sheet = review.Sheet(PROJECT, revision, digest(pinned), tuple(page for page, _ in pinned))
@@ -225,3 +226,39 @@ class SchematicReadabilityFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"SCH_PAGE 改写范围 UNKNOWN.*未证实可改写的页图元 UNCLASSIFIED_DRAWING"):
             fixture.scope()
         self.assertEqual(fixture.state(), initial)
+
+    def test_second_page_feedback_is_checked_independently_of_the_first_page(self):
+        root = self.world()
+        good = Coupon(root, "both-pages-continuous")
+        broken = Coupon(root, "only-return-page-split", feedback_gap=True, feedback_page=2)
+        initial = (good.state(), broken.state())
+        self.assertEqual(broken.paths[0].read_bytes(), good.paths[0].read_bytes())
+        for coupon in (good, broken):
+            self.assertEqual(tuple(coupon.document(i)[0][1]["uuid"] for i in (1, 2)),
+                             ("page-1", "page-2"))
+            self.assertEqual(coupon.scope().pages, PLAN.pages)
+
+        original, modified = good.document(2), broken.document(2)
+        (old_line, new_line), = [(a, b) for a, b in zip(original, modified, strict=True) if a != b]
+        self.assertEqual(old_line[0]["id"], "line-FB")
+        self.assertEqual(new_line, (old_line[0], old_line[1] | {"endX": 660}))
+        marker = emit.properties(modified)["marker-FB"]["Global Net Name"]
+        self.assertEqual(marker["value"], "FB")
+        self.assertEqual(terminals.expected(CIRCUIT, TIPS)[(2, 220, 410)], ("FB", "U22.F"))
+
+        self.assertEqual(good.endpoints(), dict(status="PASS", ends=6, nets=3, sheets=2))
+        with self.assertRaisesRegex(ValueError, r"第 2 页 U22\.F 缺失、重复或错位的端口 FB.*660"):
+            broken.endpoints()
+
+        connected, complete = good.geometry()
+        separated, metrics = broken.geometry()
+        self.assertEqual((connected.verdict, separated.verdict), ("PASS", "FAIL"))
+        gap, = separated.findings
+        self.assertEqual((gap.rule, gap.objects),
+                         ("SCHEM.GEOM.TRACE_GAP", ("page-2/feedback-to-port", "page-2/power-return")))
+        self.assertEqual(complete["page-2/power-return"]["broken_paths"], 0)
+        self.assertEqual(metrics["page-2/power-return"]["broken_paths"], 1)
+        self.assertEqual(metrics["page-1/power-return"], complete["page-1/power-return"])
+        self.assertEqual(review.visual(broken.sheet, generator="fixture").verdict, "UNKNOWN")
+        self.assertEqual(review.electrical(broken.sheet).verdict, "UNKNOWN")
+        self.assertEqual((good.state(), broken.state()), initial)
