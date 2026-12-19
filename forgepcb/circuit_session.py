@@ -1,0 +1,232 @@
+"""Bind a current logical Workspace to independent local circuit controls."""
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from typing import Callable
+
+from .circuit_execution import LocalSolver
+from .circuit_runtime import LocalCircuitRuntime, LocalModelArtifact, RuntimeCapability
+from .configuration_cli import _anchor, _existing
+from .configuration_verification import read_plan
+from .context_ledger import Budget, Ledger
+from .nets import unique_object
+from .project import digest
+from .transaction_inputs import Approval, encode, input_digest
+from .transactions import Workspace, WorkspacePinMismatch
+from .verification_service import RuntimeScope
+
+
+@dataclass(frozen=True)
+class LocalCircuitInputs:
+    scene: str
+    model_root: Path
+    models: tuple[LocalModelArtifact, ...]
+    capability: RuntimeCapability
+    solver: LocalSolver
+    budget: Budget
+
+
+def _object(value, location, fields):
+    if type(value) is not dict or set(value) != set(fields.split()):
+        raise ValueError(f"invalid local circuit fields: {location}")
+    return value
+
+
+def _string(value, location):
+    if type(value) is not str or not value or value != value.strip() or "\x00" in value:
+        raise ValueError(f"invalid local circuit text: {location}")
+    return value
+
+
+def _absolute(value, location):
+    path = Path(_string(value, location))
+    if not path.is_absolute():
+        raise ValueError(f"local circuit path must be absolute: {location}")
+    return path
+
+
+def _reject_number(_):
+    # All numbers in this format are integer limits or a capability serial.
+    raise ValueError("local circuit controls require integer numbers")
+
+
+def load_local(path: Path) -> LocalCircuitInputs:
+    """Read the operator's JSON, without reading a project or executing a solver."""
+    with path.open(encoding="utf-8") as stream:
+        raw = json.load(stream, object_pairs_hook=unique_object,
+                        parse_float=_reject_number, parse_constant=_reject_number)
+    data = _object(raw, "root", "format scene model_root models capability solver budget")
+    if data["format"] != "forgepcb.circuit-local/1":
+        raise ValueError("unsupported local circuit input format")
+    scene = _string(data["scene"], "scene")
+    root = _absolute(data["model_root"], "model_root")
+
+    if type(data["models"]) is not list:
+        raise ValueError("local circuit models must be a list")
+    models = []
+    seen = set()
+    for source in data["models"]:
+        row = _object(source, "models[]", "model_id reference revision path")
+        model = LocalModelArtifact(
+            _string(row["model_id"], "models[].model_id"),
+            _string(row["reference"], "models[].reference"),
+            _string(row["revision"], "models[].revision"),
+            Path(_string(row["path"], "models[].path")),
+        )
+        if model.model_id in seen:
+            raise ValueError("duplicate local circuit model identity")
+        seen.add(model.model_id)
+        models.append(model)
+
+    scope_fields = "project domain mode check_id scope checker_version owner"
+    probe = _object(data["capability"], "capability", scope_fields + " model_ids serial state")
+    if type(probe["model_ids"]) is not list or not probe["model_ids"]:
+        raise ValueError("capability model_ids must be a nonempty list")
+    ids = tuple(_string(i, "capability.model_ids[]") for i in probe["model_ids"])
+    if ids != tuple(sorted(set(ids))):
+        raise ValueError("capability model_ids must be unique and sorted")
+    scope = RuntimeScope(*(_string(probe[key], f"capability.{key}") for key in scope_fields.split()), ids)
+    if scope.domain != "logical":
+        raise ValueError("local circuit capability must target the logical domain")
+    capability = RuntimeCapability(scope, probe["serial"], probe["state"])
+
+    solver_doc = _object(data["solver"], "solver", "library sha256 max_points")
+    solver = LocalSolver(_absolute(solver_doc["library"], "solver.library"), solver_doc["sha256"],
+                         solver_doc["max_points"])
+    budget = Budget(**_object(data["budget"], "budget",
+                              "project pool max_calls max_bytes max_input_tokens max_cost_micros"))
+    return LocalCircuitInputs(scene, root, tuple(models), capability, solver, budget)
+
+
+@dataclass(frozen=True)
+class CircuitSession:
+    workspace: Workspace
+    state: dict
+    ledger: Ledger | None
+    ledger_path: Path
+    runtime: LocalCircuitRuntime | None
+    solver: LocalSolver
+    observe_scene: Callable[[], str]
+
+
+class _PinnedWorkspace(Workspace):
+    """Keep every service reread within the command's explicit authorization."""
+
+    def __init__(self, connection, origin, pin):
+        super().__init__(connection, origin)
+        self._pin = pin
+
+    def recover(self, *, expected=None):
+        if expected is not None and expected != self._pin:
+            raise WorkspacePinMismatch("circuit workspace pin differs from the authorized pin")
+        return super().recover(expected=self._pin)
+
+    def _claim_guard(self, pin, generation):
+        if pin != self._pin:
+            raise WorkspacePinMismatch("circuit workspace pin differs from the authorized pin")
+        return super()._claim_guard(pin, generation, fixed_pin=True)
+
+
+def approved_logical_head(state):
+    """Find the real committed approval for the live logical revision."""
+    logical = state["inputs"].get("logical")
+    confirmed = state["configuration_confirmation"]
+    if logical is None or confirmed is None:
+        return False
+    for version in reversed(state["versions"]):
+        event = version["event"]
+        if event is None or event.after.snapshot_kind != "logical":
+            continue
+        approval = state["decisions"].get(event.operation_id)
+        return (type(approval) is Approval
+                and event.sequence > confirmed["event"]["sequence"]
+                and event.after == logical.snapshot()
+                and state["outcomes"].get(event.operation_id) == "COMMITTED"
+                and approval.pin == version["parent_pin"]
+                and approval.target == input_digest(logical)
+                and event.cause_id == digest(encode(approval)))
+    return False
+
+
+def _open_ledger(path, budget, *, write, create, allow_missing):
+    try:
+        current = path.resolve(strict=True)
+    except FileNotFoundError:
+        if allow_missing and not path.is_symlink():
+            return None, path.resolve()
+        if not create:
+            raise
+        # Existing paths (including raced creation or a broken link) are never
+        # replaced. Ledger.create itself performs an exclusive file creation.
+        ledger = Ledger.create(path, budget)
+        return ledger, path.resolve(strict=True)
+    if not current.is_file():
+        raise ValueError("circuit ledger must be a file")
+    if write:
+        return Ledger(current, budget), current
+
+    # This SI2b Ledger has no mode option, and the service requires its exact
+    # type. Bind its connection URI before using the original audit path;
+    # mode=ro prevents writes even if a query accidentally reaches _reserve.
+    ledger = Ledger.__new__(Ledger)
+    ledger.budget = budget
+    ledger._uri = current.as_uri() + "?mode=ro"
+    ledger.audit()
+    return ledger, current
+
+
+@contextmanager
+def open_session(db, origin, pin, local, ledger_path, *, write=False, create_ledger=False,
+                 audit_only=False, allow_missing_ledger=False):
+    """Only an authorized run may acquire write intent or use a writable ledger."""
+    if type(local) is not LocalCircuitInputs:
+        raise ValueError("independent local circuit inputs required")
+    if type(pin) is not str or not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise ValueError("trusted workspace pin required")
+    if (create_ledger and not write) or (audit_only and write):
+        raise ValueError("circuit queries cannot open or create a writable ledger")
+    if allow_missing_ledger and (write or audit_only):
+        raise ValueError("only circuit status may allow a missing ledger")
+
+    anchor = _anchor(Path(origin))
+    # Workspace._claim_guard requires actual SQLite write intent (a zero-row
+    # UPDATE), so that a competing writer cannot change the checked parent.
+    with closing(_existing(Path(db), "rw" if write else "ro")) as connection:
+        workspace = _PinnedWorkspace(connection, anchor, pin)
+        state = workspace.recover()
+        if state["configuration_confirmation"] is None or "logical" not in state["inputs"]:
+            raise ValueError("confirmed logical workspace required")
+        project = state["task"].project_id
+        if local.budget.project != project or local.capability.scope.project != project:
+            raise ValueError("local circuit capability or budget does not match the workspace project")
+
+        if write:
+            if not approved_logical_head(state):
+                raise ValueError("current_approved_logical_revision_required")
+            if state["blockers"] or read_plan(state)["status"] != "PLANNED":
+                raise ValueError("current_circuit_plan_required")
+
+        def observe_scene():
+            return local.scene
+
+        def observe_capability(scope):
+            return local.capability if local.capability.scope == scope else None
+
+        runtime = None if audit_only else LocalCircuitRuntime(
+            project, local.model_root, observe_capability, models=local.models)
+        def open_ledger():
+            return _open_ledger(Path(ledger_path), local.budget, write=write, create=create_ledger,
+                                allow_missing=allow_missing_ledger)
+
+        if create_ledger:
+            # Recover built the witness for the unaltered approval and plan.
+            # Hold the Workspace writer lock while rechecking that same witness
+            # and opening/creating the independent Ledger. This serializes
+            # Workspace edits against creation, not crash recovery across DBs.
+            with workspace._claim_guard(pin, state["task"].generation):
+                ledger, current = open_ledger()
+        else:
+            ledger, current = open_ledger()
+        yield CircuitSession(workspace, state, ledger, current, runtime, local.solver, observe_scene)

@@ -129,6 +129,9 @@ def execute(args):
     if args.command == "config":
         from . import configuration_cli
         return configuration_cli.command(args)
+    if args.command == "circuit":
+        from . import circuit_cli
+        return circuit_cli.command(args)
     if args.command == "fabrication":
         from . import fabrication
         return fabrication.build(args)
@@ -176,7 +179,7 @@ def execute(args):
 
 
 def main():
-    from . import configuration_cli
+    from . import circuit_cli, configuration_cli
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -194,6 +197,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--measure", action="store_true")
     configuration_cli.add_parser(commands)
+    circuit_cli.add_parser(commands)
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
     p.add_argument("--out", type=Path, required=True)
@@ -277,10 +281,13 @@ def main():
         code = 2
     else:
         config_refused = args.command == "config" and data.get("can_confirm") is False
-        code = int(config_refused or data.get("status") in {"STALE", "FAIL", "UNKNOWN"} or data.get("connectivity") == "FAIL"
-                   or "FAIL" in data.get("cross_checks", []))
-    # The configuration CLI is machine-readable even on a redirected, legacy Windows codepage.
-    line = json.dumps(data, ensure_ascii=args.command == "config", separators=(",", ":"))
+        if args.command == "circuit":
+            code = circuit_cli.exit_code(args, data)
+        else:
+            code = int(config_refused or data.get("status") in {"STALE", "FAIL", "UNKNOWN"}
+                       or data.get("connectivity") == "FAIL" or "FAIL" in data.get("cross_checks", []))
+    # Machine-facing commands also work when redirected to a legacy Windows codepage.
+    line = json.dumps(data, ensure_ascii=args.command in ("config", "circuit"), separators=(",", ":"))
     print(line)
     if measure:
         print(json.dumps({"command": args.command, "exit": code, "input_file_bytes": size,

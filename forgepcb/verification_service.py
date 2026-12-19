@@ -24,7 +24,7 @@ from .events import EventLog
 from .project import canonical, digest
 from .receipts import CheckResult
 from .source_checks import Source
-from .transactions import Workspace
+from .transactions import Workspace, WorkspacePinMismatch
 from .verification_queue import VerificationQueue, from_activation
 
 
@@ -562,7 +562,8 @@ class ContinuousVerification:
                     self._ledger._finish(row["operation"], None, None)
                 except (ValueError, sqlite3.Error, OverflowError, OSError):
                     pass  # A surviving RESERVED row is still held for reconciliation.
-            if not isinstance(error, Exception):
+            if not isinstance(error, Exception) or (
+                    isinstance(error, WorkspacePinMismatch) and not may_have_hold):
                 raise
             return "blocked"
         return "claimed"
@@ -571,6 +572,8 @@ class ContinuousVerification:
         """交付 (job_id, 规范文本) 或 None；先用 R10c 持久预留累计上限。"""
         try:
             state = self.sync()
+        except WorkspacePinMismatch:
+            raise  # Refused authorization is not an ordinary empty queue.
         except (ValueError, sqlite3.Error, OSError):
             if not self._configuration:
                 raise

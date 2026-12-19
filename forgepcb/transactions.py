@@ -19,6 +19,10 @@ from .transaction_replay import Replay, image
 _SCHEMA = "CREATE TABLE forge_transactions(seq INTEGER PRIMARY KEY, body TEXT NOT NULL, hash TEXT NOT NULL)"
 
 
+class WorkspacePinMismatch(ValueError):
+    """An explicitly trusted tail is not the current verified workspace tail."""
+
+
 def _names(*values):
     if any(type(v) is not str or not v.strip() for v in values):
         raise ValueError("标识及引用必须是非空字符串")
@@ -485,17 +489,19 @@ class Workspace(_Disk):
             state.pin = last = signature
             entries.append(entry)
         seal = self._db.execute("SELECT tail, log, checkpoint FROM main.forge_seal").fetchone()
-        if state is None or not seal or seal[0] != last or (expected is not None and expected != last):
+        if state is None or not seal or seal[0] != last:
             raise ValueError("事务检查点缺失或过期")
         log = EventLog.loads(seal[1], expected=seal[2])
         if log.dumps() != state.log.dumps():
             raise ValueError("事务与已提交事件历史不符")
+        if expected is not None and expected != last:
+            raise WorkspacePinMismatch("事务检查点缺失或过期")
         state.log = log
         return state, entries
 
     @contextmanager
-    def _claim_guard(self, pin, generation):
-        """按 Workspace → Ledger 顺序持锁，允许已核同一尾针的短时领取。"""
+    def _claim_guard(self, pin, generation, *, fixed_pin=False):
+        """按 Workspace → Ledger 顺序持锁。显式固定的尾针过期是授权拒绝。"""
         with self._transaction():
             checked = self._claim_witness
             if checked is None or checked.pin != pin or checked.generation != generation or checked.blockers:
@@ -504,6 +510,8 @@ class Workspace(_Disk):
             for _, last in self._verified_rows():
                 pass
             seal = self._db.execute("SELECT tail, log, checkpoint FROM main.forge_seal").fetchone()
+            if fixed_pin and last != pin and seal is not None and seal[0] == last:
+                raise WorkspacePinMismatch("领取父版已变")
             if (last != pin or seal != checked.seal
                     or any(self._read(copy_id) != text for copy_id, text in checked.files)):
                 raise ValueError("领取父版已变、日志损坏或原生现场漂移")
