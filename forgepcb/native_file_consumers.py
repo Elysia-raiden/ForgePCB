@@ -18,7 +18,7 @@ _FORMAT = "forgepcb.native-files-consumer-evidence/1"
 _KEYS = {"format", "project_id", "revision", "native_fingerprint", "editor",
          "frame", "pin_inventory", "netlists", "assembly_intent"}
 _POSE_KEYS = {"pose_observation", "pose_reference"}
-_TABLE_KEYS = {"verification_report", "board_outline"}
+_TABLE_KEYS = {"verification_report", "board_outline", "clearance_rules"}
 _FRAME_KEYS = {"origin_nm", "x_basis", "y_basis", "observed_face"}
 _SOURCE_KEYS = {"source_id", "sha256"}
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -215,8 +215,8 @@ def _held_scope(raw, snapshot):
     return identity, evidence
 
 
-def project_embedded_pads(snapshot, *, raw, outline, compare=(), partial_assignments=False):
-    from .native_file_pads import PinnedBoardOutline, inspect
+def _retained_outline(snapshot, raw, outline):
+    from .native_file_pads import PinnedBoardOutline
 
     retained, blocker = None, None
     if outline is not None:
@@ -234,6 +234,13 @@ def project_embedded_pads(snapshot, *, raw, outline, compare=(), partial_assignm
             except _ERRORS:
                 blocker = dict(state="UNVERIFIED", code="independent_board_outline_binding_required",
                                input="board_outline", file=location)
+    return retained, blocker
+
+
+def project_embedded_pads(snapshot, *, raw, outline, compare=(), partial_assignments=False):
+    from .native_file_pads import inspect
+
+    retained, blocker = _retained_outline(snapshot, raw, outline)
     result = inspect(snapshot, outline=retained, compare=compare, partial_assignments=partial_assignments)
     # Scope errors are not a mismatch in the saved board. Expose the real
     # failing input on either explicitly selected geometry comparison only.
@@ -257,3 +264,68 @@ def project_stackup(snapshot, *, raw):
                                 *result.get("issues", ()))
         return result
     return read_stackup(snapshot, editor=editor)
+
+
+def project_clearance_inputs(snapshot, *, raw, outline):
+    from .native_file_clearance import read_clearance_inputs
+
+    retained, blocker = _retained_outline(snapshot, raw, outline)
+    result = read_clearance_inputs(snapshot, outline=retained)
+    if blocker is not None and result["inputs"]["state"] == "UNVERIFIED":
+        result["gaps"] = (dict(blocker, scope="board_frame"), *result.get("gaps", ()))
+    return result
+
+
+def _competing_originals(evidence):
+    for role in ("pin_inventory", "assembly_intent", "pose_observation", "pose_reference",
+                 "verification_report", "board_outline"):
+        yield evidence.get(role)
+    raw = evidence.get("netlists")
+    if type(raw) is dict:
+        for role in ("schematic", "pcb"):
+            yield raw.get(role)
+
+
+def project_saved_clearance(snapshot, *, raw, outline, rule, rule_gap):
+    from .native_file_clearance_rules import PinnedClearanceRules, read_rules
+
+    def rule_stop(reason, *, input="clearance_rules", file=None):
+        return dict(rule_evidence=dict(state="UNVERIFIED", issues=(
+                    dict(state="UNVERIFIED", code=reason, input=input, file=file),)),
+                    clearance_check=dict(state="UNVERIFIED", evaluated=False), issues=())
+
+    if rule_gap is not None:
+        return rule_stop(rule_gap[0], file=rule_gap[1])
+    pinned = None
+    if rule is not None:
+        location, data = rule
+        try:
+            identity, evidence = _held_scope(raw, snapshot)
+        except _ERRORS:
+            return rule_stop("clearance_rules_evidence_scope_unverified", input="evidence")
+        try:
+            source, wanted = _source(evidence.get("clearance_rules"))
+        except _ERRORS:
+            return rule_stop("clearance_rules_independent_binding_required", file=location)
+        for descriptor in _competing_originals(evidence):
+            try:
+                other_source, other_sha = _source(descriptor)
+            except _ERRORS:
+                continue
+            if source == other_source or wanted == other_sha:
+                return rule_stop("clearance_rules_source_not_independent", file=location)
+        pinned = PinnedClearanceRules(source, location, data, wanted, identity.project_id,
+                                      identity.revision, snapshot.observed_fingerprint)
+    thresholds, proof = read_rules(snapshot, supplied=pinned)
+    if thresholds is None:
+        return dict(rule_evidence=proof, clearance_check=dict(state="UNVERIFIED", evaluated=False), issues=())
+    retained, obstacle = _retained_outline(snapshot, raw, outline)
+    if obstacle is not None:
+        return dict(rule_evidence=proof, clearance_check=dict(state="UNVERIFIED", evaluated=False),
+                    issues=(dict(obstacle, input=obstacle.get("input", "board_frame")),))
+    from .native_file_clearance_check import check
+
+    result = check(snapshot, outline=retained, thresholds=thresholds)
+    evaluated = result.get("evaluated", False)
+    return dict(result, rule_evidence=proof,
+                clearance_check=dict(state=result["state"] if evaluated else "UNVERIFIED", evaluated=evaluated))

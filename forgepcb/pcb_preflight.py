@@ -143,6 +143,10 @@ class _Origins:
         return self.active.get((document, key), (0, header))[1]
 
     def check_net_lifecycles(self, pcb):
+        for _, issue in self.net_lifecycle_issues(pcb):
+            raise issue
+
+    def net_lifecycle_issues(self, pcb):
         # Called only after authoritative framing, scope, ticket uniqueness and
         # tombstone replay succeeded. The latest-row projection alone cannot
         # prove an identity was always an independent net or pad association.
@@ -151,10 +155,14 @@ class _Origins:
                 continue
             active = self.on(pcb, key)
             related = tuple(kinds[kind] for kind in sorted(kinds) if kind != active.kind)
-            raise _Unknown("NET_LIFECYCLE", "同一 PCB 原生行键曾跨图元类别；不能作为独立网证据",
-                           active, related)
+            yield key, _Unknown("NET_LIFECYCLE", "同一 PCB 原生行键曾跨图元类别；不能作为独立网证据",
+                                active, related)
 
     def check_copper_lifecycles(self, pcb):
+        for _, issue in self.copper_lifecycle_issues(pcb):
+            raise issue
+
+    def copper_lifecycle_issues(self, pcb):
         # The admitted reader has already checked framing, scope and tickets.
         # Its latest-row projection cannot erase a LINE/VIA identity conflict.
         for (document, key), kinds in sorted(self.board_kinds.items()):
@@ -166,8 +174,8 @@ class _Origins:
             else:
                 # Another latest kind cannot serve as either copper witness.
                 first, other = kinds["LINE"], kinds["VIA"]
-            raise _Unknown("COPPER_LIFECYCLE", "同一 PCB 原生行键曾跨走线与通孔类别；铜对象身份不明",
-                           first, (other,))
+            yield key, _Unknown("COPPER_LIFECYCLE", "同一 PCB 原生行键曾跨走线与通孔类别；铜对象身份不明",
+                                first, (other,))
 
 
 def _check_records(records, libraries, origins, pcb):
@@ -245,14 +253,51 @@ def _layer_and_frame(records, outline, origins, pcb):
         raise _Unknown("BOARD_OUTLINE", "不能证明唯一的原生矩形板框及独立尺寸", at, related) from None
 
 
-def _native_shapes(records, origins, pcb, frame):
+def _simple_captured_copper_fields(kind, row, coords, sizes):
+    # Only the documented straight LINE / NORMAL VIA body, including inert
+    # editor metadata. Unknown payload fields cannot be treated as inert:
+    # https://prodocs.easyeda.com/en/format/primitives/pcb/line/
+    # https://prodocs.lceda.cn/en/format/primitives/pcb/via/
+    def number(value):
+        return type(value) is int or type(value) is Decimal and value.is_finite()
+
+    fields = {*coords, *sizes, "netName", "groupId", "partitionId", "locked", "zIndex"}
+    if kind == "LINE":
+        fields.add("layerId")
+    else:
+        fields.update(("viaType", "ruleName", "unusedInnerLayers", "propagationDelay",
+                       "topSolderExpansion", "bottomSolderExpansion"))
+        if (row.get("ruleName") not in (None, "") or row.get("unusedInnerLayers") not in (None, [])
+                or any(row.get(key) is not None and not number(row[key])
+                       for key in ("topSolderExpansion", "bottomSolderExpansion"))
+                or ("propagationDelay" in row and not number(row["propagationDelay"]))):
+            return False
+    group = row.get("groupId")
+    return (not row.keys() - fields
+            and (group in (None, "", "0") or type(group) is int and group == 0)
+            and row.get("partitionId") in (None, "")
+            and ("locked" not in row or type(row["locked"]) is bool)
+            and (row.get("zIndex") is None or number(row["zIndex"])))
+
+
+def _native_shapes(records, origins, pcb, frame, *, captured=None, retain_outside_for_edge=False):
     # Routed shapes in this scope are candidates, not proved clear copper.
+    # Only the separate finite edge checker keeps supported outside inputs;
+    # the default stage and clearance-inputs coverage still withhold them.
+    if retain_outside_for_edge and captured is None:
+        raise ValueError("outside geometry requires the explicit captured edge intake")
     copper = []
     for kind, coords, sizes in (
         ("LINE", ("startX", "startY", "endX", "endY"), ("width",)),
         ("VIA", ("centerX", "centerY"), ("holeDiameter", "viaDiameter")),
     ):
         for key, row in records[kind].items():
+            # Check before discarding a nominal decorative LINE: an unknown
+            # layer override could change whether it belongs in this input set.
+            if captured is not None and not _simple_captured_copper_fields(kind, row, coords, sizes):
+                raise _Unknown("COPPER_INPUT_FIELDS_UNVERIFIED",
+                               "原生走线或通孔的作用域、层或载荷字段不在已核支持范围",
+                               origins.on(pcb, key))
             if kind == "LINE" and row.get("layerId") not in build_routing._COPPER:
                 continue  # the own-layer silk gate checked it
             try:
@@ -269,11 +314,27 @@ def _native_shapes(records, origins, pcb, frame):
             except _NATIVE_ERRORS:
                 raise _Unknown("COPPER_NET", "现有走线或通孔没有明确的原生网名；不能判定网归属",
                                origins.on(pcb, key)) from None
-            if any(not (frame[0] <= x <= frame[2] and frame[1] <= y <= frame[3])
-                   for x, y in zip(location[::2], location[1::2])):
+            if not retain_outside_for_edge and any(
+                    not (frame[0] <= x <= frame[2] and frame[1] <= y <= frame[3])
+                    for x, y in zip(location[::2], location[1::2])):
                 raise _Unknown("COPPER_BOUNDARY", "现有走线端点或通孔中心不属于该原生板框",
                                origins.on(pcb, key))
             copper.append((key, name))
+            if captured is not None:
+                at = origins.on(pcb, key)
+                if at.line is None or (at.kind, at.object_id) != (kind, key):
+                    raise _Unknown("COPPER_SOURCE_UNVERIFIED", "铜输入缺少生效的保存原行", at)
+                row_out = dict(kind=kind, object_id=key, net_name=name, source=asdict(at))
+                coordinates, dimensions = tuple(map(str, location)), tuple(map(str, scale))
+                if kind == "LINE":
+                    row_out.update(native_layer=row["layerId"], width_mil=dimensions[0],
+                                   points_mil=[list(coordinates[:2]), list(coordinates[2:])])
+                else:
+                    # _check_records and _layer_and_frame prove an ordinary
+                    # THROUGH VIA on the supported native top/bottom stack.
+                    row_out.update(native_layers=[1, 2], at_mil=list(coordinates),
+                                   drill_diameter_mil=dimensions[0], outer_diameter_mil=dimensions[1])
+                captured.append(row_out)
     return copper
 
 

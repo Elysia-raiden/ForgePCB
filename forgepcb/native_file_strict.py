@@ -483,6 +483,15 @@ def _bounded_projection(row, *, default_input, next_step):
     return issue
 
 
+_FRAME_ACTION = "check_same_cut_saved_and_retained_geometry"
+
+
+def _frame_dependency(row):
+    issue = _bounded_projection(row, default_input="board_frame", next_step=_FRAME_ACTION)
+    issue["source_domain"] = "board-frame"
+    return issue
+
+
 def _pad_comparison(report, key):
     raw, blocked = _native_checks(report, key, outline_details=True)
     scope = dict(scope=("retained_independent_rectangular_frame_only" if key == "board_frame"
@@ -490,7 +499,8 @@ def _pad_comparison(report, key):
                  outside_scope=("electrical_connectivity", "clearance", "stackup", "process", "manufacturing"))
     if blocked is not None:
         return dict(scope, **blocked)
-    issues = [_bounded_projection(row, default_input=key, next_step="check_same_cut_saved_and_retained_geometry")
+    issues = [(_frame_dependency(row) if key == "rectangular_copper" and row.get("frame_cause")
+               else _bounded_projection(row, default_input=key, next_step=_FRAME_ACTION))
               for row in raw.get("issues", ())]
     status = _recorded_status(raw.get("state"), issues)
     if raw.get("source") is not None:
@@ -574,6 +584,68 @@ def _layer_thickness(report):
     return dict(scope, **_result(status, issues))
 
 
+def _clearance_inputs(report):
+    raw, blocked = _native_checks(report, "clearance_inputs")
+    scope = dict(scope="selected_native_pcb_saved_line_via_inputs",
+                 clearance_check={"state": "UNVERIFIED", "reason": "independent_same_cut_clearance_rules_missing",
+                                  "evaluated": False},
+                 outside_scope=("clearance_pass", "electrical_connectivity", "drc", "manufacturing"))
+    if blocked is not None:
+        return dict(scope, **blocked)
+    inputs = raw.get("inputs", {})
+    items = inputs.get("items", ())
+    scope["input_coverage"] = dict(inputs.get("counts", {}), total=len(items), omitted=max(0, len(items)-_LIMIT))
+    scope["input_preview"] = tuple(items[:_LIMIT])
+    scope["board_frame"] = raw.get("board_frame", {"state": "UNVERIFIED"})
+    issues = [(_frame_dependency(row) if row.get("scope") == "board_frame"
+               else _bounded_projection(row, default_input="saved_pcb_copper_input",
+                                        next_step="review_bound_outline_and_original_saved_line_or_via"))
+              for row in raw.get("gaps", ()) if row.get("scope") != "clearance"]
+    status = _recorded_status(inputs.get("state") if items else None, issues)
+    if not issues and status != "MATCH":
+        issues.append(_issue("UNVERIFIED", "saved_line_via_input_scope_unverified", input="saved_pcb_copper_input",
+                             next_step="review_bound_outline_and_original_saved_line_or_via"))
+    return dict(scope, **_result(status, issues))
+
+
+def _saved_clearance(report):
+    raw, blocked = _native_checks(report, "saved_clearance")
+    scope = dict(scope="supported_saved_two_face_clearance_only",
+                 outside_scope=("board_connectivity", "drc", "manufacturing", "whole_board_copper_coverage"),
+                 rule_evidence={"state": "UNVERIFIED"},
+                 clearance_check={"state": "UNVERIFIED", "evaluated": False})
+    if blocked is not None:
+        return dict(scope, **blocked)
+    rules = raw.get("rule_evidence", {})
+    scope["rule_evidence"] = {key: rules[key] for key in
+                              ("state", "source", "thresholds_mil", "native_layers") if key in rules} or scope["rule_evidence"]
+    scope["clearance_check"] = raw.get("clearance_check", scope["clearance_check"])
+    for key in ("coverage", "worst_known", "board_frame"):
+        if raw.get(key) is not None:
+            scope[key] = raw[key]
+    issues = []
+    for row in rules.get("issues", ()):
+        issues.append(_bounded_projection(row, default_input="clearance_rules",
+                                          next_step="select_independently_retained_same_cut_clearance_rules"))
+    for row in raw.get("issues", ()):
+        if row.get("input") == "board_frame" or row.get("scope") == "board_frame":
+            issues.append(_frame_dependency(row))
+            continue
+        issue = _bounded_projection(row, default_input="saved_clearance",
+                                    next_step="review_original_saved_copper_and_applicable_clearance_rule")
+        for key in ("objects", "measured_mil", "required_mil", "margin_mil", "precision", "exact",
+                    "actual_mil", "source"):
+            if row.get(key) is not None:
+                issue[key] = row[key]
+        issues.append(issue)
+    evaluated = scope["clearance_check"].get("evaluated") is True
+    state = _recorded_status(scope["clearance_check"].get("state") if evaluated else None, issues)
+    if not issues and state != "MATCH":
+        issues.append(_issue("UNVERIFIED", "supported_saved_clearance_scope_unverified", input="saved_clearance",
+                             next_step="review_original_saved_copper_and_applicable_clearance_rule"))
+    return dict(scope, **_result(state, issues))
+
+
 # Later scopes add the actual producer-specific handler here; existing scope
 # ordering, failure precedence and compact public projection remain unchanged.
 _PAIR_PATHS = ("evidence_path", "schematic_netlist_path", "pcb_netlist_path")
@@ -591,8 +663,22 @@ _CHECKS = {"dual-netlist": (_dual_netlist, _PAIR_PATHS),
            "endpoint-pad-crosscheck": (_endpoint_pad_crosscheck, ()),
            "board-frame": (_board_frame, ("evidence_path", "board_outline_path")),
            "rectangular-copper": (_rectangle_copper, ("evidence_path", "board_outline_path")),
-           "layer-thickness": (_layer_thickness, ("evidence_path",))}
+           "layer-thickness": (_layer_thickness, ("evidence_path",)),
+           "clearance-inputs": (_clearance_inputs, ("evidence_path", "board_outline_path")),
+           "saved-clearance": (_saved_clearance, ("evidence_path", "board_outline_path", "clearance_rules_path"))}
 DOMAINS = tuple(_CHECKS)
+_DOMAIN_ORDER = {domain: index for index, domain in enumerate(DOMAINS)}
+
+
+def _summary_priority(row):
+    # Preserve existing severity and locator precedence. Resolve exact ties
+    # by stable source scope, then favor its direct report over a dependent
+    # report, then the domain registry. Never reorder tied rows within a
+    # domain (e.g. the native geometry producer's own worst-item ordering).
+    domain = row["domain"]
+    source = row.get("source_domain", domain)
+    return (*_priority(row), _DOMAIN_ORDER.get(source, len(_DOMAIN_ORDER)),
+            source != domain, _DOMAIN_ORDER[domain])
 
 
 def _selected(required):
@@ -619,7 +705,9 @@ def inspect(files, *, required, identity_path=None, **evidence_paths):
                                                    table_poses="saved-position-tables" in selected,
                                                    embedded_pads="embedded-pads" in selected, pad_compare=pad_domains,
                                                    crosscheck_pads="endpoint-pad-crosscheck" in selected,
-                                                   layer_thickness="layer-thickness" in selected, **paths))
+                                                   layer_thickness="layer-thickness" in selected,
+                                                   clearance_inputs="clearance-inputs" in selected,
+                                                   saved_clearance="saved-clearance" in selected, **paths))
     return record(observed, required=selected)
 
 
@@ -629,7 +717,7 @@ def record(report, *, required):
     domains = [dict(domain=domain, **_CHECKS[domain][0](report)) for domain in selected]
     state = min((row["state"] for row in domains), key=_STATES.index)
     visible = sorted((dict(domain=row["domain"], **issue)
-                      for row in domains for issue in row["issues"]), key=_priority)
+                      for row in domains for issue in row["issues"]), key=_summary_priority)
     counts = {kind: sum(row["by_state"][kind] for row in domains) for kind in _STATES}
     summary = dict(total=sum(counts.values()), omitted=sum(row["omitted"] for row in domains),
                    by_state=counts, first=visible[0] if visible else None)

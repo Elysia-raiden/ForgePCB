@@ -407,7 +407,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      pose_reference_path: Path | None = None, assembly_tables: bool = False,
                      table_poses: bool = False, embedded_pads: bool = False,
                      pad_compare: tuple[str, ...] = (), crosscheck_pads: bool = False,
-                     layer_thickness: bool = False, board_outline_path: Path | None = None,
+                     layer_thickness: bool = False, clearance_inputs: bool = False, saved_clearance: bool = False,
+                     board_outline_path: Path | None = None, clearance_rules_path: Path | None = None,
                      verification_report_path: Path | None = None, bom_path: Path | None = None,
                      positions_path: Path | None = None, assembly_bom_path: Path | None = None,
                      assembly_positions_path: Path | None = None) -> NativeFilesReport:
@@ -424,10 +425,11 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
     table_slots = dict(zip(("bom.tsv", "positions.tsv", "assembly-bom.tsv", "assembly-positions.tsv"),
                            (bom_path, positions_path, assembly_bom_path, assembly_positions_path)))
     pads_requested = embedded_pads or bool(pad_compare) or crosscheck_pads
-    optional_slots = {"board_outline": board_outline_path if embedded_pads or pad_compare else None,
-                      "verification_report": verification_report_path if assembly_tables or table_poses else None}
+    optional_slots = {"board_outline": board_outline_path if embedded_pads or pad_compare or clearance_inputs or saved_clearance else None,
+                      "verification_report": verification_report_path if assembly_tables or table_poses else None,
+                      "clearance_rules": clearance_rules_path if saved_clearance else None}
     if (evidence_path is None and not any(evidence_slots.values()) and
-            not (assembly_tables or table_poses or pads_requested or layer_thickness)):
+            not (assembly_tables or table_poses or pads_requested or layer_thickness or clearance_inputs or saved_clearance)):
         report = inspect(files, expected=expected)
     else:
         stored, unavailable = {}, []
@@ -464,6 +466,16 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                 except _ERRORS:
                     unavailable.append(role)
             occupied = {retained[2][2], *(asset[2][2] for asset in stored.values())}
+            # New optional rules cannot steal an existing independent board or
+            # report original when the same physical file is selected twice.
+            # The historical behavior among the original optional roles stays
+            # fail-closed; simply adding the rule role does not revoke them.
+            if "clearance_rules" in found:
+                _, name, stamp = found["clearance_rules"]
+                if stamp[2] in {src[2][2] for role, src in found.items() if role != "clearance_rules"}:
+                    optional_input_gaps["clearance_rules"] = ("optional_consumer_source_alias",
+                                                              f"clearance_rules/{name}")
+                    del found["clearance_rules"]
             counts = Counter(stamp[2] for _, _, stamp in found.values())
             disjoint = {}
             for role, (root, name, stamp) in found.items():
@@ -471,6 +483,11 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     optional_input_gaps[role] = ("optional_consumer_source_alias", f"{role}/{name}")
                 else:
                     disjoint[role] = (root, name, stamp)
+            if (sum(stamp[3] for _, _, stamp in disjoint.values()) +
+                    sum(asset[2][3] for asset in stored.values()) > _SET_LIMIT and "clearance_rules" in disjoint):
+                _, name, _ = disjoint.pop("clearance_rules")
+                optional_input_gaps["clearance_rules"] = ("optional_consumer_capture_budget_exceeded",
+                                                          f"clearance_rules/{name}")
             if (sum(stamp[3] for _, _, stamp in disjoint.values()) +
                     sum(asset[2][3] for asset in stored.values()) > _SET_LIMIT):
                 for role, (_, name, _) in disjoint.items():
@@ -531,7 +548,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                 capture_optional_inputs()
                 scope_inputs = {
                     role: (f"{role}/{asset[1]}", asset[3])
-                    for role, asset in stored.items() if role not in {"evidence", "board_outline"}
+                    for role, asset in stored.items() if role not in {"evidence", "board_outline", "clearance_rules"}
                 }
                 scopes = native_file_consumers.project(
                     snapshot, native_fingerprint=snapshot.observed_fingerprint,
@@ -556,6 +573,18 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                 scopes["endpoint_pad_crosscheck"] = compare(snapshot, cross_pads)
             if layer_thickness:
                 scopes["layer_thickness"] = native_file_consumers.project_stackup(snapshot, raw=evidence_raw)
+            if clearance_inputs or saved_clearance:
+                asset = stored.get("board_outline")
+                source = None if asset is None else (f"board_outline/{asset[1]}", asset[3])
+                if clearance_inputs:
+                    scopes["clearance_inputs"] = native_file_consumers.project_clearance_inputs(
+                        snapshot, raw=evidence_raw, outline=source)
+                if saved_clearance:
+                    rule = stored.get("clearance_rules")
+                    original = None if rule is None else (f"clearance_rules/{rule[1]}", rule[3])
+                    scopes["saved_clearance"] = native_file_consumers.project_saved_clearance(
+                        snapshot, raw=evidence_raw, outline=source, rule=original,
+                        rule_gap=optional_input_gaps.get("clearance_rules"))
             report_gap = optional_input_gaps.get("verification_report")
             if report_gap is not None:
                 table_input_gaps["verification_report"] = report_gap
@@ -574,6 +603,11 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                         comparison["issues"] = (
                             dict(state="UNVERIFIED", code=code, input="board_outline", file=locator),
                             *comparison.get("issues", ()))
+            if outline_gap is not None and "clearance_inputs" in scopes:
+                code, locator = outline_gap
+                lane = scopes["clearance_inputs"]
+                lane["gaps"] = (dict(state="UNVERIFIED", code=code, input="board_outline",
+                                     file=locator, scope="board_frame"), *lane.get("gaps", ()))
             if unavailable:
                 scopes["unavailable_explicit_inputs"] = tuple(sorted(unavailable))
             for role, asset in stored.items():
