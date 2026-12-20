@@ -367,6 +367,29 @@ def _audit_state(status):
     return status if status in ("MATCH", "MISMATCH") else "UNVERIFIED"
 
 
+def _pad_component_identity(items, gaps):
+    # A local owner is a saved PCB record key, not a global component UID.
+    # Warn once per affected owner outside the strict assignment verdict.
+    owners = {}
+    for row in items:
+        if row.get("uid") is None:
+            owners.setdefault(row["owner_id"], dict(owner_id=row["owner_id"],
+                                                    component_source=row["component_source"]))
+    cause = next((row for row in gaps if row.get("code") == "SAVED_COMPONENT_IDENTITY_UNVERIFIED"), None)
+    source = (cause.get("location") or {}) if cause is not None else {}
+    detail = None
+    if cause is not None:
+        detail = _issue("UNVERIFIED", cause["code"], input="saved_pcb", file=source.get("path"),
+                        next_step="check_independently_bound_saved_component_identity")
+        if type(source.get("line")) is int:
+            detail["line"] = source["line"]
+    count = len(owners)
+    return dict(state="OBSERVED" if items and not count and cause is None else "UNVERIFIED",
+                blocking=False, scope="saved_component_identity_separate_from_local_pad_association",
+                unverified_owners=count, owners=tuple(owners.values())[:_LIMIT],
+                owners_omitted=max(0, count - _LIMIT), source_gap=detail)
+
+
 def _embedded_pads(report):
     consumers, endpoints = _proof_inputs(report)
     scope = dict(scope="saved_pcb_local_pad_associations",
@@ -376,6 +399,7 @@ def _embedded_pads(report):
     projected = consumers.get("embedded_pads", {})
     local = projected.get("assignments", {})
     status = _audit_state(local.get("state"))
+    scope["component_identity"] = _pad_component_identity(local.get("items", ()), projected.get("gaps", ()))
     scope["separate_checks"] = {key: projected.get(key, {}).get("state", "UNVERIFIED")
                                for key in ("board_frame", "rectangular_copper", "thickness", "process")}
     if local.get("items"):
@@ -399,7 +423,8 @@ def _embedded_pads(report):
         return dict(scope, **_result("MATCH"))
     issues = []
     for row in (*local.get("issues", ()),
-                *(r for r in projected.get("gaps", ()) if r.get("scope") == "assignments")):
+                *(r for r in projected.get("gaps", ())
+                  if r.get("scope") == "assignments" and r.get("blocks_scope", True))):
         location = row.get("location") or {}
         issue = _issue(_audit_state(row.get("state", status)),
                        row.get("code", row.get("reason", "saved_pad_association_unverified")),
@@ -418,6 +443,137 @@ def _embedded_pads(report):
     return dict(scope, **_result(status, issues))
 
 
+def _recorded_status(raw, issues):
+    if any(issue["state"] == "MISMATCH" for issue in issues):
+        return "MISMATCH"
+    if issues:
+        return "UNVERIFIED"
+    return "MATCH" if raw in {"MATCH", "OBSERVED"} else "UNVERIFIED"
+
+
+def _native_checks(report, key, *, outline_details=False):
+    consumers, endpoints = _proof_inputs(report)
+    if report.state != "OBSERVED" or report.identity_state != "MATCH":
+        return {}, _missing_pair(report, consumers, endpoints, {})
+    if outline_details:
+        result = consumers.get("embedded_pads", {}).get("comparisons", {}).get(key, {})
+    else:
+        result = consumers.get(key, {})
+    return result, None
+
+
+def _bounded_projection(row, *, default_input, next_step):
+    location = row.get("location") or {}
+    reason = row.get("code") or row.get("reason") or "selected_comparison_unverified"
+    issue = _issue(_audit_state(row.get("state")), reason,
+                   input=row.get("input", default_input), file=location.get("path", row.get("file")),
+                   object_id=row.get("object_id") or row.get("uid"),
+                   pin=row.get("pin"), next_step=next_step)
+    line = location.get("line", row.get("line"))
+    if type(line) is int and line > 0:
+        issue["line"] = line
+    if row.get("related"):
+        issue["related"] = tuple(row["related"][:_LIMIT])
+    if row.get("native_object_id") or location.get("object_id"):
+        issue["native_object_id"] = _label(row.get("native_object_id") or location["object_id"], 400)
+    for name in ("field", "native_layer", "local_pad_id", "owner_id", "comparison", "frame_cause",
+                 "minimum_margin_mil", "nearest_edge", "related_locator"):
+        if row.get(name) is not None:
+            issue[name] = row[name]
+    return issue
+
+
+def _pad_comparison(report, key):
+    raw, blocked = _native_checks(report, key, outline_details=True)
+    scope = dict(scope=("retained_independent_rectangular_frame_only" if key == "board_frame"
+                       else "saved_supported_axis_aligned_rectangular_pad_copper_only"),
+                 outside_scope=("electrical_connectivity", "clearance", "stackup", "process", "manufacturing"))
+    if blocked is not None:
+        return dict(scope, **blocked)
+    issues = [_bounded_projection(row, default_input=key, next_step="check_same_cut_saved_and_retained_geometry")
+              for row in raw.get("issues", ())]
+    status = _recorded_status(raw.get("state"), issues)
+    if raw.get("source") is not None:
+        scope["independent_outline_source"] = raw["source"]
+    if key == "board_frame":
+        for field in ("observed_bounds_mil", "expected_size_mil", "observed_size_mil", "location"):
+            if raw.get(field) is not None:
+                scope[field] = raw[field]
+    if raw.get("coverage") is not None:
+        scope["coverage"] = raw["coverage"]
+    if raw.get("worst_known") is not None:
+        scope["worst_known"] = raw["worst_known"]
+    if raw.get("items"):
+        scope["items_preview"] = tuple(raw["items"][:_LIMIT])
+        scope["items_omitted"] = max(0, len(raw["items"]) - _LIMIT)
+    if not issues and status != "MATCH":
+        issues.append(_issue("UNVERIFIED", "same_cut_selected_geometry_unverified", input=key,
+                             next_step="select_same_cut_independent_outline"))
+    return dict(scope, **_result(status, issues))
+
+
+def _board_frame(report):
+    return _pad_comparison(report, "board_frame")
+
+
+def _rectangle_copper(report):
+    return _pad_comparison(report, "rectangular_copper")
+
+
+def _endpoint_pad_crosscheck(report):
+    raw, blocked = _native_checks(report, "endpoint_pad_crosscheck")
+    scope = dict(scope="same_saved_pcb_endpoint_vs_embedded_pad_assignments",
+                 outside_scope=("physical_connectivity", "schematic_netlist", "pad_copper", "manufacturing"))
+    if blocked is not None:
+        return dict(scope, **blocked)
+    issues = [_bounded_projection(row, default_input="saved_pcb",
+                                 next_step="review_both_saved_pcb_endpoint_and_embedded_pad_sources")
+              for row in raw.get("issues", ())]
+    status = _recorded_status(raw.get("state"), issues)
+    scope["coverage"] = raw.get("counts", {})
+    if raw.get("matched_example") is not None:
+        scope["matched_example"] = raw["matched_example"]
+    if not issues and status != "MATCH":
+        issues.append(_issue("UNVERIFIED", "endpoint_pad_common_coverage_unverified", input="saved_pcb",
+                             next_step="select_supported_same_cut_saved_endpoints_and_embedded_pads"))
+    return dict(scope, **_result(status, issues))
+
+
+def _layer_thickness(report):
+    raw, blocked = _native_checks(report, "layer_thickness")
+    scope = dict(scope="active_copper_and_explicit_saved_physical_records",
+                 independent_constraints={"state": "UNVERIFIED",
+                                          "reason": "independent_same_version_stackup_specification_missing"},
+                 outside_scope=("total_board_thickness", "manufacturing_stackup", "process"))
+    if blocked is not None:
+        return dict(scope, **blocked)
+    allowed = raw.get("independent_constraints", {})
+    if allowed.get("state") == "UNVERIFIED":
+        scope["independent_constraints"] = allowed
+    coverage = raw.get("record_coverage", {})
+    items = coverage.get("items", ())
+    scope["record_coverage"] = dict(state=coverage.get("state", "UNVERIFIED"), total=len(items),
+                                    items=tuple(items[:_LIMIT]), omitted=max(0, len(items) - _LIMIT))
+    issues = []
+    for row in raw.get("issues", ()):
+        issue = _bounded_projection(row, default_input="saved_pcb_stackup",
+                                    next_step="review_original_saved_layer_and_thickness_record")
+        locator = _label(row.get("locator"), 230)
+        if locator is not None:
+            issue["locator"] = locator
+            file, marker, line = locator.rpartition(":")
+            if marker and file and line.isascii() and line.isdigit() and 0 < len(line) < 12 and int(line) > 0:
+                issue["file"], issue["line"] = file, int(line)
+            elif issue["file"] is None:
+                issue["file"] = locator
+        issues.append(issue)
+    status = _recorded_status(coverage.get("state"), issues)
+    if not issues and status != "MATCH":
+        issues.append(_issue("UNVERIFIED", "saved_layer_thickness_records_unverified", input="saved_pcb_stackup",
+                             next_step="review_original_saved_layer_and_supported_editor"))
+    return dict(scope, **_result(status, issues))
+
+
 # Later scopes add the actual producer-specific handler here; existing scope
 # ordering, failure precedence and compact public projection remain unchanged.
 _PAIR_PATHS = ("evidence_path", "schematic_netlist_path", "pcb_netlist_path")
@@ -431,7 +587,11 @@ _CHECKS = {"dual-netlist": (_dual_netlist, _PAIR_PATHS),
            "saved-position-tables": (_table_poses, ("evidence_path", "assembly_intent_path", "pose_observation_path",
                "verification_report_path", "bom_path", "positions_path", "assembly_bom_path",
                "assembly_positions_path")),
-           "embedded-pads": (_embedded_pads, ("evidence_path", "board_outline_path"))}
+           "embedded-pads": (_embedded_pads, ("evidence_path", "board_outline_path")),
+           "endpoint-pad-crosscheck": (_endpoint_pad_crosscheck, ()),
+           "board-frame": (_board_frame, ("evidence_path", "board_outline_path")),
+           "rectangular-copper": (_rectangle_copper, ("evidence_path", "board_outline_path")),
+           "layer-thickness": (_layer_thickness, ("evidence_path",))}
 DOMAINS = tuple(_CHECKS)
 
 
@@ -451,11 +611,15 @@ def inspect(files, *, required, identity_path=None, **evidence_paths):
     # Unrelated supplied optional files are neither opened nor fenced in
     # strict mode; an unneeded file must not revoke this domain's proof.
     paths = {key: path for key, path in evidence_paths.items() if key in needed}
+    pad_domains = tuple(domain for domain, cli in (("board_frame", "board-frame"),
+                                                  ("rectangular_copper", "rectangular-copper")) if cli in selected)
     observed = (native_files.inspect(files) if identity_path is None
                 else native_files.inspect_retained(files, identity_path=identity_path,
                                                    assembly_tables="assembly-tables" in selected,
                                                    table_poses="saved-position-tables" in selected,
-                                                   embedded_pads="embedded-pads" in selected, **paths))
+                                                   embedded_pads="embedded-pads" in selected, pad_compare=pad_domains,
+                                                   crosscheck_pads="endpoint-pad-crosscheck" in selected,
+                                                   layer_thickness="layer-thickness" in selected, **paths))
     return record(observed, required=selected)
 
 

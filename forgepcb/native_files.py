@@ -406,7 +406,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      assembly_intent_path: Path | None = None, pose_observation_path: Path | None = None,
                      pose_reference_path: Path | None = None, assembly_tables: bool = False,
                      table_poses: bool = False, embedded_pads: bool = False,
-                     board_outline_path: Path | None = None,
+                     pad_compare: tuple[str, ...] = (), crosscheck_pads: bool = False,
+                     layer_thickness: bool = False, board_outline_path: Path | None = None,
                      verification_report_path: Path | None = None, bom_path: Path | None = None,
                      positions_path: Path | None = None, assembly_bom_path: Path | None = None,
                      assembly_positions_path: Path | None = None) -> NativeFilesReport:
@@ -422,9 +423,11 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                           pose_observation=pose_observation_path, pose_reference=pose_reference_path)
     table_slots = dict(zip(("bom.tsv", "positions.tsv", "assembly-bom.tsv", "assembly-positions.tsv"),
                            (bom_path, positions_path, assembly_bom_path, assembly_positions_path)))
-    optional_slots = {"board_outline": board_outline_path if embedded_pads else None,
+    pads_requested = embedded_pads or bool(pad_compare) or crosscheck_pads
+    optional_slots = {"board_outline": board_outline_path if embedded_pads or pad_compare else None,
                       "verification_report": verification_report_path if assembly_tables or table_poses else None}
-    if evidence_path is None and not any(evidence_slots.values()) and not (assembly_tables or table_poses or embedded_pads):
+    if (evidence_path is None and not any(evidence_slots.values()) and
+            not (assembly_tables or table_poses or pads_requested or layer_thickness)):
         report = inspect(files, expected=expected)
     else:
         stored, unavailable = {}, []
@@ -536,12 +539,23 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     identity_hashes=tuple((row.relative_path, row.sha256) for row in expected.files),
                     raw=stored["evidence"][3], table_loader=load_tables if (assembly_tables or table_poses) else None,
                     reconcile_tables=assembly_tables, table_poses=table_poses, **scope_inputs)
-            if embedded_pads:
+            evidence_raw = stored["evidence"][3] if "evidence" in stored and "evidence_set" not in unavailable else None
+            if embedded_pads or pad_compare:
                 asset = stored.get("board_outline")
-                evidence_raw = stored["evidence"][3] if "evidence" in stored and "evidence_set" not in unavailable else None
                 original_outline = None if asset is None else (f"board_outline/{asset[1]}", asset[3])
-                scopes["embedded_pads"] = native_file_consumers.project_embedded_pads(
-                    snapshot, raw=evidence_raw, outline=original_outline)
+                pads = native_file_consumers.project_embedded_pads(
+                    snapshot, raw=evidence_raw, outline=original_outline, compare=pad_compare)
+                scopes["embedded_pads"] = pads
+            if crosscheck_pads:
+                from .native_file_endpoint_pad_compare import compare
+
+                # Same immutable capture, without borrowing a requirement or
+                # an optional input from the selected geometry or local lane.
+                cross_pads = native_file_consumers.project_embedded_pads(
+                    snapshot, raw=None, outline=None, partial_assignments=True)
+                scopes["endpoint_pad_crosscheck"] = compare(snapshot, cross_pads)
+            if layer_thickness:
+                scopes["layer_thickness"] = native_file_consumers.project_stackup(snapshot, raw=evidence_raw)
             report_gap = optional_input_gaps.get("verification_report")
             if report_gap is not None:
                 table_input_gaps["verification_report"] = report_gap
@@ -555,6 +569,11 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                 scopes["embedded_pads"]["gaps"] = (
                     {"scope": "board_frame", "code": code, "location": {"path": locator}},
                     *scopes["embedded_pads"].get("gaps", ()))
+                for comparison in scopes["embedded_pads"].get("comparisons", {}).values():
+                    if comparison["state"] == "UNVERIFIED":
+                        comparison["issues"] = (
+                            dict(state="UNVERIFIED", code=code, input="board_outline", file=locator),
+                            *comparison.get("issues", ()))
             if unavailable:
                 scopes["unavailable_explicit_inputs"] = tuple(sorted(unavailable))
             for role, asset in stored.items():

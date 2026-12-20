@@ -202,23 +202,58 @@ def _position_tables(snapshot, evidence, report, design, observation, load_table
     return dict(result, sources=sources)
 
 
-def project_embedded_pads(snapshot, *, raw, outline):
-    from .native_file_pads import PinnedBoardOutline, inspect
-
-    retained = None
-    if outline is not None and raw is not None and snapshot.matched_identity is not None:
-        try:
-            evidence = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
-            identity = snapshot.matched_identity
-            if (type(evidence) is not dict or not _KEYS <= evidence.keys() <= _KEYS | _POSE_KEYS | _TABLE_KEYS
-                    or evidence["format"] != _FORMAT or (evidence["project_id"], evidence["revision"],
+def _held_scope(raw, snapshot):
+    identity = snapshot.matched_identity
+    if raw is None or identity is None:
+        raise ValueError("same-cut evidence record required")
+    evidence = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
+    if (type(evidence) is not dict or not _KEYS <= evidence.keys() <= _KEYS | _POSE_KEYS | _TABLE_KEYS
+            or evidence["format"] != _FORMAT or (evidence["project_id"], evidence["revision"],
                     evidence["native_fingerprint"]) !=
                     (identity.project_id, identity.revision, snapshot.observed_fingerprint)):
-                raise ValueError
-            source, wanted = _source(evidence.get("board_outline"))
-            location, data = outline
-            retained = PinnedBoardOutline(source, location, data, wanted, identity.revision,
-                                          snapshot.observed_fingerprint)
+        raise ValueError("evidence does not match independently retained version")
+    return identity, evidence
+
+
+def project_embedded_pads(snapshot, *, raw, outline, compare=(), partial_assignments=False):
+    from .native_file_pads import PinnedBoardOutline, inspect
+
+    retained, blocker = None, None
+    if outline is not None:
+        location, data = outline
+        try:
+            identity, evidence = _held_scope(raw, snapshot)
         except _ERRORS:
-            pass  # The separate shape check explicitly remains unverified.
-    return inspect(snapshot, outline=retained)
+            blocker = dict(state="UNVERIFIED", code="board_outline_evidence_scope_unverified",
+                           input="evidence")
+        else:
+            try:
+                source, wanted = _source(evidence.get("board_outline"))
+                retained = PinnedBoardOutline(source, location, data, wanted, identity.revision,
+                                              snapshot.observed_fingerprint)
+            except _ERRORS:
+                blocker = dict(state="UNVERIFIED", code="independent_board_outline_binding_required",
+                               input="board_outline", file=location)
+    result = inspect(snapshot, outline=retained, compare=compare, partial_assignments=partial_assignments)
+    # Scope errors are not a mismatch in the saved board. Expose the real
+    # failing input on either explicitly selected geometry comparison only.
+    if blocker is not None:
+        for row in result.get("comparisons", {}).values():
+            if row["state"] == "UNVERIFIED":
+                row["issues"] = (blocker, *row.get("issues", ()))
+    return result
+
+
+def project_stackup(snapshot, *, raw):
+    from .native_file_geometry import read_stackup
+
+    try:
+        _, evidence = _held_scope(raw, snapshot)
+        editor = evidence["editor"]
+    except _ERRORS:
+        result = read_stackup(snapshot)
+        if raw is not None:
+            result["issues"] = (dict(code="layer_thickness_evidence_scope_unverified", input="evidence"),
+                                *result.get("issues", ()))
+        return result
+    return read_stackup(snapshot, editor=editor)

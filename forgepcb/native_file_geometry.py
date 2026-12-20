@@ -6,7 +6,9 @@ from hashlib import sha256
 import json
 import re
 
-from . import adapters, jlc_adapter, mechanical, native_poses, nets, project
+from . import adapters, board, jlc_adapter, mechanical, native_poses, nets, project
+from .native_file_endpoints import _matched_file_cut
+from .native_files import NativeFile, NativeFileIdentity, NativeFileSnapshot
 
 
 @dataclass(frozen=True)
@@ -166,6 +168,341 @@ def _gap(code, locator, native_id=None):
 
 def _lane(state="UNVERIFIED", items=()):
     return dict(state=state, items=list(items))
+
+
+_STACK_SCOPE = "active_copper_and_explicit_physical_records"
+_THICKNESS_UNIT = "0.1mm"  # Existing JLC saved LAYER_PHYS contract, not the canvas unit.
+_LAYER_KINDS = {"LAYER", "LAYER_PHYS"}
+
+
+def _stackup_shell():
+    return dict(record_coverage=dict(_lane(), scope=_STACK_SCOPE),
+                independent_constraints=dict(state="UNVERIFIED",
+                    reason="independent_same_version_stackup_specification_missing"),
+                issues=[])
+
+
+def _original_layer_key(kind, key):
+    tag, layer = board.decode(key)
+    if tag != kind or type(layer) is not int:
+        raise ValueError
+    return layer
+
+
+def _board_lines(text, doc):
+    """Locate the selected PCB header/range for diagnostics, not to replay rows."""
+    start = None
+    for line, raw in enumerate(text.split("\n"), 1):
+        head, _, body = raw.partition("||")
+        if "DOCHEAD" not in head:
+            continue
+        try:
+            if jlc_adapter._object(head)["type"] != "DOCHEAD":
+                continue
+            if start is not None:
+                return start, line
+            data = jlc_adapter._object(body.removesuffix("|"))
+            if (data["docType"], data["uuid"]) == ("PCB", doc):
+                start = line
+        except _ERRORS:
+            continue
+    return start, line + 1
+
+
+def _record_replay_issue(text, doc, exc):
+    # The parser deliberately refuses duplicate tickets rather than picking a
+    # row. Locate the failed statement without adopting its contents.
+    match = re.match(r"PCB 第 (\d+) 行：(.*)", str(exc))
+    if not match:
+        return "saved_stackup_rows_unverified", None, None, None
+    line, detail = int(match[1]), match[2]
+    start, end = _board_lines(text, doc)
+    if start is None or not start < line < end:
+        return "saved_stackup_rows_unverified", None, line, None
+    try:
+        head = jlc_adapter._object(text.split("\n")[line - 1].partition("||")[0])
+        kind = head["type"]
+        if kind in _LAYER_KINDS:
+            layer = _original_layer_key(kind, head["id"])
+            code = ("duplicate_layer_ticket" if detail == "同一原生对象和票据重复或冲突"
+                    else "invalid_saved_layer_record")
+            return code, layer, line, kind
+    except _ERRORS:
+        pass
+    return "saved_stackup_rows_unverified", None, line, None
+
+
+class _StackScopeUnverified(ValueError):
+    def __init__(self, line=None):
+        self.line = line
+
+
+def _layers_without_duplicate_tickets(artifact, text, doc):
+    """Read only independently replayable original layer keys after a local duplicate.
+
+    The legacy saved replay is unchanged. The existing composite record
+    parser still validates framing/scope and reads active original rows; the
+    ticket census is stricter for layer duplicates it would otherwise merge.
+    """
+    start, end = _board_lines(text, doc)
+    if start is None:
+        raise _StackScopeUnverified()
+    evidence = jlc_adapter._Evidence()
+    parsed = jlc_adapter._records(artifact, evidence, read_pad_nets=False, composite=True)
+    if parsed is None or parsed[0] != ("PCB", doc):
+        raise _StackScopeUnverified(start)
+    if any(gap.reason in {"duplicate_document_uuid", "multiple_primary_documents", "invalid_record",
+                          "invalid_encoding", "unsupported_edit_state"} for gap in evidence.gaps):
+        raise _StackScopeUnverified(start)
+
+    raw_lines = text.split("\n")
+    seen, kinds, duplicate = {}, {}, {}
+    for line in range(start + 1, end):
+        raw = raw_lines[line - 1]
+        if not raw.strip():
+            continue
+        try:
+            hdr = jlc_adapter._object(raw.partition("||")[0])
+            key, kind, ticket = board.normalized(hdr["id"]), hdr["type"], hdr["ticket"]
+            kinds.setdefault(key, set()).add(kind)
+            ticket_key = key, ticket
+            first = seen.setdefault(ticket_key, line)
+            if first != line:
+                duplicate.setdefault(key, (first, line))
+        except _ERRORS:
+            raise _StackScopeUnverified(line) from None
+    blocked, issues = set(), []
+    for key, (first, second) in duplicate.items():
+        try:
+            kind, = kinds[key]
+            if kind not in _LAYER_KINDS:
+                raise ValueError
+            layer = _original_layer_key(kind, key)
+        except _ERRORS:
+            # This exception is limited to repeat native layer keys, not a
+            # contradictory object lifetime or unrelated replay error.
+            raise _StackScopeUnverified(second) from None
+        blocked.add((kind, layer))
+        issues.append((layer, kind, first, second))
+    if not blocked:
+        raise _StackScopeUnverified(start)
+
+    active = []
+    for src in evidence.records:
+        if src.kind not in _LAYER_KINDS or src.native_id in duplicate:
+            continue
+        path, marker, number = src.locator.rpartition(":")
+        if path != artifact.location or not marker or not number.isdecimal():
+            raise _StackScopeUnverified(start)
+        line = int(number)
+        if not start < line < end:
+            continue  # Only the selected PCB, never the embedded definitions.
+        if kinds.get(src.native_id) != {src.kind} or seen.get((src.native_id, src.ticket)) != line:
+            raise _StackScopeUnverified(line)
+        try:
+            payload = raw_lines[line - 1].partition("||")[2].removesuffix("|")
+            body = jlc_adapter._object(payload) if payload else None
+        except _ERRORS:
+            raise _StackScopeUnverified(line) from None
+        active.append(native_poses._SourceRow(doc, src.native_id, src.kind, src.ticket, line, body))
+    return active, blocked, issues
+
+
+def _layer_records(saved_rows, issue):
+    rows = {kind: {} for kind in _LAYER_KINDS}
+    for record in sorted(saved_rows, key=lambda row: row.line):
+        if record.kind not in rows:
+            continue
+        try:
+            layer = _original_layer_key(record.kind, record.key)
+        except _ERRORS:
+            if record.body is not None:
+                issue("invalid_native_layer_id", None, record.line, "id")
+            continue
+        # Keep active tombstones as honest missing-row locations, not facts.
+        rows[record.kind][layer] = record
+    return rows["LAYER"], rows["LAYER_PHYS"]
+
+
+def _known_layer_role(layer, role):
+    if layer in native_poses._ROLES:
+        return role == native_poses._ROLES[layer]
+    if 15 <= layer <= 46:
+        return role in ("SIGNAL", "PLANE")
+    known = native_poses._OUTER_STACK.get(layer)
+    return known is not None and role == known[0]
+
+
+def _stack_layer(layer, declaration, physical, board_line, issue, blocked):
+    before = len(issue.items)
+    declared_at = None if declaration is None else declaration.line
+    physical_at = None if physical is None else physical.line
+    role = name = order = thickness = raw_value = None
+    identified = False
+    if ("LAYER", layer) in blocked:
+        pass  # Present but ambiguous; its exact originals are reported separately.
+    elif declaration is None or declaration.body is None:
+        issue("missing_layer_declaration", layer, declared_at or physical_at or board_line, "LAYER")
+    else:
+        body = declaration.body
+        role = body.get("layerType")
+        name = body.get("name", body.get("layerName"))
+        if not _identifier(role):
+            role = None
+        if not _identifier(name):
+            name = None
+        matches_id = type(body.get("layerId", layer)) is int and body.get("layerId", layer) == layer
+        known_role = _known_layer_role(layer, role)
+        if not matches_id:
+            issue("layer_id_mismatch", layer, declared_at, "layerId")
+        if not known_role:
+            issue("unsupported_native_layer_or_role", layer, declared_at, "layerType")
+        if body.get("use") is not True:
+            issue("layer_enablement_unverified", layer, declared_at, "use")
+        identified = matches_id and known_role and body.get("use") is True
+    if ("LAYER_PHYS", layer) in blocked:
+        pass  # No active physical record can be chosen for this key.
+    elif physical is None or physical.body is None:
+        issue("missing_physical_layer_record", layer, physical_at or declared_at or board_line, "LAYER_PHYS")
+    else:
+        body = physical.body
+        if type(body.get("layerId", layer)) is not int or body.get("layerId", layer) != layer:
+            identified = False
+            issue("layer_id_mismatch", layer, physical_at, "layerId")
+        order = body.get("zIndex")
+        if type(order) is not int:
+            order = None
+            issue("invalid_physical_layer_order", layer, physical_at, "zIndex")
+        extra = body.keys() - native_poses._LAYER_PHYS_FIELDS
+        if extra:
+            unit = next((key for key in sorted(extra) if "unit" in key.casefold()), None)
+            issue("unsupported_layer_thickness_unit" if unit else "unsupported_physical_layer_fields",
+                  layer, physical_at, unit)
+        if "thickness" not in body:
+            issue("missing_layer_thickness", layer, physical_at, "thickness")
+        else:
+            try:
+                raw = jlc_adapter._quantity(body["thickness"], _THICKNESS_UNIT)
+                raw_value = raw.value
+                converted = adapters.Thickness(str(layer), raw, issue.location(physical_at)).nm
+                if converted <= 0:
+                    raise ValueError
+                if identified and not extra:
+                    thickness = converted
+            except _ERRORS:
+                issue("invalid_layer_thickness_value", layer, physical_at, "thickness")
+    verified = len(issue.items) == before and all((kind, layer) not in blocked for kind in _LAYER_KINDS)
+    return dict(native_layer=str(layer), role=role, name=name, z_index=order, physical_index=None,
+                native_thickness_value=raw_value, native_thickness_unit=_THICKNESS_UNIT if thickness is not None else None,
+                thickness_nm=thickness, state="OBSERVED" if verified else "UNVERIFIED",
+                layer_locator=issue.location(declared_at) if declared_at is not None else None,
+                physical_locator=issue.location(physical_at) if physical_at is not None else None)
+
+
+class _StackIssues:
+    def __init__(self, path, items):
+        self.path, self.items = path, items
+
+    def location(self, line):
+        return f"{self.path}:{line}" if line is not None else self.path
+
+    def __call__(self, code, layer=None, line=None, field=None, *, related=()):
+        item = dict(code=code, native_layer=str(layer) if layer is not None else None,
+                    locator=self.location(line), field=field)
+        if related:
+            item["related"] = list(related)
+        self.items.append(item)
+
+
+def read_stackup(snapshot: NativeFileSnapshot, *, editor: str | None = None) -> dict:
+    """Observe the saved records only. No axis/frame or physical reference is inferred."""
+    result = _stackup_shell()
+    path = getattr(getattr(snapshot, "pcb", None), "relative_path", "PCB")
+    issue = _StackIssues(path, result["issues"])
+    if type(snapshot) is not NativeFileSnapshot or type(snapshot.matched_identity) is not NativeFileIdentity:
+        issue("independent_native_file_identity_unverified")
+        return result
+    try:
+        rows = (snapshot.entry, snapshot.pcb, *snapshot.pages)
+        if (type(snapshot.pages) is not tuple
+                or any(type(row) is not NativeFile or type(row.data) is not bytes for row in rows)
+                or snapshot.project_name != snapshot.matched_identity.project_name
+                or (snapshot.entry.role, snapshot.pcb.role) != ("ENTRY", "PCB")
+                or any(page.role != "SCHEMATIC" for page in snapshot.pages)
+                or not _matched_file_cut(snapshot, rows)):
+            raise ValueError
+    except _ERRORS:
+        issue("saved_stackup_file_cut_unverified")
+        return result
+    if type(editor) is not str or editor != jlc_adapter.CompositeJLC.profile.tool_version:
+        issue("saved_stackup_editor_unverified")
+        return result
+    doc = snapshot.pcb.document_id
+    try:
+        artifact = jlc_adapter.artifact(snapshot.pcb.data, location=path)
+        text = artifact.text()
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    except _ERRORS:
+        issue("saved_stackup_rows_unverified")
+        return result
+    blocked = set()
+    try:
+        saved_rows = native_poses._read_saved(text.encode("utf-8"), doc).board.values()
+    except _ERRORS as exc:
+        diagnostic = _record_replay_issue(text, doc, exc)
+        if diagnostic[0] != "duplicate_layer_ticket":
+            issue(*diagnostic)
+            return result
+        try:
+            saved_rows, blocked, duplicates = _layers_without_duplicate_tickets(artifact, text, doc)
+        except _StackScopeUnverified as unverified:
+            issue("saved_stackup_scope_unverified", line=unverified.line)
+            return result
+        except _ERRORS:
+            issue("saved_stackup_scope_unverified", line=diagnostic[2])
+            return result
+        for layer, kind, first, second in duplicates:
+            issue("duplicate_layer_ticket", layer, second, kind, related=(issue.location(first),))
+
+    board_line, _ = _board_lines(text, doc)
+    declared, physical = _layer_records(saved_rows, issue)
+    # A plain outline/display layer does not imply material or a missing
+    # thickness. Active copper and explicit physical rows do belong here.
+    layers = set(native_poses._ROLES)
+    layers.update(layer for layer, row in declared.items() if row.body is not None
+                  and row.body.get("use") is not False and (
+                      row.body.get("layerType") in (*native_poses._COPPER, "SUBSTRATE") or 15 <= layer <= 46))
+    layers.update(layer for layer, row in physical.items() if row.body is not None)
+    layers.update(layer for _, layer in blocked)
+    items = [_stack_layer(layer, declared.get(layer), physical.get(layer), board_line, issue, blocked)
+             for layer in sorted(layers)]
+    by_index = {}
+    for item in items:
+        if item["z_index"] is not None:
+            by_index.setdefault(item["z_index"], []).append(item)
+    for rows in by_index.values():
+        if len(rows) > 1:
+            for i, item in enumerate(rows):
+                item["state"] = "UNVERIFIED"
+                number = physical[int(item["native_layer"])].line
+                issue("duplicate_physical_layer_order", item["native_layer"], number, "zIndex",
+                      related=(rows[1 if i == 0 else 0]["physical_locator"],))
+    if (not blocked and len(by_index) == len(items)
+            and all(gap["field"] not in {"id", "layerId", "use", "layerType", "LAYER"} for gap in issue.items)):
+        ordered = sorted(items, key=lambda item: item["z_index"])
+        copper = [item for item in ordered if item["role"] in native_poses._COPPER]
+        if (len(copper) >= 2 and copper[0]["native_layer"] == "1" and copper[-1]["native_layer"] == "2"
+                and all(item["role"] in ("PLANE", "SIGNAL") for item in copper[1:-1])):
+            for i, item in enumerate(ordered):
+                item["physical_index"] = i
+            items = ordered
+        else:
+            for item in copper:
+                item["state"] = "UNVERIFIED"
+                issue("unsupported_physical_layer_sequence", item["native_layer"],
+                      physical[int(item["native_layer"])].line, "zIndex")
+    result["record_coverage"].update(state="OBSERVED" if not issue.items else "UNVERIFIED", items=items)
+    return result
 
 
 def _read_artifacts(snapshot, binding):
@@ -449,7 +786,7 @@ def read_geometry(snapshot, *, evidence: GeometryEvidence | None = None) -> dict
     result = dict(state="UNVERIFIED", observed_fingerprint=snapshot.observed_fingerprint,
                   frame=_lane(), outline=_lane(), layers=_lane(), thickness=_lane(),
                   file_placements=_lane(), pose_check=dict(_lane(), observation_state="UNVERIFIED"),
-                  adapter_state="UNVERIFIED", gaps=[])
+                  adapter_state="UNVERIFIED", gaps=[], stackup=_stackup_shell())
     if type(evidence) is not GeometryEvidence:
         result["gaps"].append(_gap("independent_geometry_frame_binding_missing", snapshot.pcb.relative_path))
         return result
@@ -458,6 +795,7 @@ def read_geometry(snapshot, *, evidence: GeometryEvidence | None = None) -> dict
         result["gaps"].append(_gap("independent_geometry_binding_mismatch", snapshot.pcb.relative_path))
         return result
     expected = evidence.binding
+    result["stackup"] = read_stackup(snapshot, editor=expected.editor)
     observation = adapters.read(jlc_adapter.CompositeJLC(expected, artifacts[1:]), artifacts[0],
                                 jlc_adapter.GEOMETRY, project_id=expected.project_id,
                                 revision=expected.revision)

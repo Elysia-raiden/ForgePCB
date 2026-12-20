@@ -11,8 +11,9 @@ from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from hashlib import sha256
 import json
+import re
 
-from . import adapters, assembly_plan, jlc_adapter as jlc, native_assembly_compare, nets, project
+from . import adapters, assembly_plan, board, jlc_adapter as jlc, native_assembly_compare, native_poses, nets, project
 from .native_files import NativeFileIdentity, NativeFileSnapshot
 
 
@@ -340,6 +341,93 @@ def _matched_file_cut(snapshot, files):
     return (len(stamps) == len(files) == len(identity.files) and original == observed
             and all(sha256(r.data).hexdigest() == r.sha256 for r in files)
             and project.digest(stamps) == snapshot.observed_fingerprint)
+
+
+def read_saved_pcb_endpoints(snapshot: NativeFileSnapshot) -> dict:
+    """Read only current literal PCB endpoint rows and separately proved UIDs.
+
+    This lane reuses the saved-board replay, not embedded PAD association
+    or the legacy schematic endpoint projection. It makes no claim about
+    the footprint, schematic connectivity, geometry or electrical behavior.
+    """
+    result = dict(state="UNVERIFIED", observed_fingerprint=None, items=(), issues=())
+    issues = []
+
+    def gap(reason, *, file=None, line=None, owner=None, uid=None, pin=None, native_key=None):
+        issues.append(dict(reason=reason, file=file, line=line, owner_id=owner, object_id=uid,
+                           pin=pin, native_object_id=native_key))
+
+    if type(snapshot) is not NativeFileSnapshot or type(snapshot.matched_identity) is not NativeFileIdentity:
+        gap("independent_saved_endpoint_identity_required")
+        return dict(result, issues=tuple(issues))
+    try:
+        originals = (snapshot.entry, *snapshot.pages, snapshot.pcb)
+        if (snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
+                or snapshot.pcb.role != "PCB" or any(row.role != "SCHEMATIC" for row in snapshot.pages)
+                or not _matched_file_cut(snapshot, originals)):
+            raise ValueError
+    except _ERRORS:
+        gap("saved_endpoint_cut_unverified")
+        return dict(result, issues=tuple(issues))
+    result["observed_fingerprint"] = snapshot.observed_fingerprint
+    path, document = snapshot.pcb.relative_path, snapshot.pcb.document_id
+    try:
+        saved = native_poses._read_saved(snapshot.pcb.data, document)
+        records = saved.project(poses=False)
+    except _ERRORS as error:
+        match = re.match(r"PCB 第 (\d+) 行", str(error))
+        gap("saved_endpoint_native_record_unverified", file=path, line=int(match[1]) if match else None)
+        return dict(result, issues=tuple(issues))
+
+    try:
+        identities = {owner: uid for uid, owner, _ in native_poses._saved_components(records).values()}
+    except _ERRORS:
+        identities = {}  # No partial UID attribution from a conflicted inventory.
+        gap("saved_endpoint_uid_inventory_unverified", file=path)
+
+    def origin(source):
+        return dict(path=path, line=source.line, domain="PCB", document=source.document,
+                    kind=source.kind, object_id=source.key)
+
+    items, keys, locals_ = [], set(), set()
+    owners = records["COMPONENT"]
+    for key, body in records["PAD_NET"].items():
+        source = saved.board[key]
+        try:
+            literal = board.decode(key)
+            if type(literal) is not list or len(literal) != 4:
+                raise ValueError
+            tag, owner, pin, local = literal
+            if (tag != "PAD_NET" or not all(native_poses._text(value) for value in (owner, pin, local))
+                    or owner not in owners or owners[owner].get("pinSwap")
+                    or owners[owner].get("layerIdReplacements") or body.get("partitionId")
+                    or body.keys() - {"padNet", "padLen", "propagationDelay", "partitionId", "attrsMap"}):
+                raise ValueError
+            net = body["padNet"]
+            if type(net) is not str or (net != "" and not native_poses._text(net)):
+                raise ValueError
+        except _ERRORS:
+            gap("saved_endpoint_literal_unverified", file=path, line=source.line, native_key=key)
+            continue
+        uid = identities.get(owner)
+        if (owner, pin) in keys or (owner, local) in locals_:
+            gap("duplicate_saved_endpoint_key", file=path, line=source.line, owner=owner, uid=uid,
+                pin=pin, native_key=key)
+        keys.add((owner, pin))
+        locals_.add((owner, local))
+        # Retain every actual participant for duplicate quarantine; no
+        # winner is inferred from the order of two different live keys.
+        items.append(dict(owner_id=owner, uid=uid, pin=pin, local_pad_id=local, pcb_pad_net=net,
+                          component_source=origin(saved.board[owner]), pad_net_source=origin(source)))
+    if not items:
+        gap("no_saved_endpoints_observed", file=path)
+    for owner in sorted(owners.keys() - {key[0] for key in keys}):
+        gap("saved_endpoint_owner_coverage_missing", file=path, line=saved.board[owner].line,
+            owner=owner, uid=identities.get(owner))
+    return dict(result, state="READ" if items and not issues else "UNVERIFIED",
+                items=tuple(sorted(items, key=lambda row: (
+                    row["owner_id"], row["pin"], row["local_pad_id"], row["pad_net_source"]["line"]))),
+                issues=tuple(issues))
 
 
 def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, assembly_intent=None):

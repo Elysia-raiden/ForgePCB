@@ -286,7 +286,9 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                    help="只核指定域，可重复：dual-netlist 比对两份独立网表；saved-endpoints 核已存端点与独立网表。"
                         "saved-poses 核保存位姿和锁；assembly 核装配声明与已存件，不证明实体装配。"
                         "assembly-tables 对账原始装配表；saved-position-tables 核保存位姿与位置表；"
-                        "embedded-pads 只核保存端点的局部关联。未指定则仅观察；存在矛盾或缺证时返回非零")
+                        "embedded-pads 核局部关联，endpoint-pad-crosscheck 交叉核对保存端点与嵌入焊盘；"
+                        "board-frame 核独立板框，rectangular-copper 核受支持的矩形焊盘铜形，"
+                        "layer-thickness 只核保存逐层记录。缺证或矛盾返回非零；默认仅观察")
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
     p.add_argument("--out", type=Path, required=True)
@@ -360,7 +362,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
         if ({"assembly-tables", "saved-position-tables"}.intersection(args.require or ()) and any(table_args) and
                 (not args.identity or not args.evidence)):
             parser.error("表格核对原件需同版 --identity 及 --evidence")
-        if "embedded-pads" in (args.require or ()) and args.board_outline and (not args.identity or not args.evidence):
+        if ({"embedded-pads", "board-frame", "rectangular-copper"}.intersection(args.require or ())
+                and args.board_outline and (not args.identity or not args.evidence)):
             parser.error("板框原件需同版 --identity 及 --evidence")
         if (any(evidence_args) and not args.identity) or (any(evidence_args[1:]) and not args.evidence):
             parser.error("补充原件需同版 --identity 及 --evidence")

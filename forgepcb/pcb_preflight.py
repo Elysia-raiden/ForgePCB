@@ -1,7 +1,8 @@
 """Read-only preflight for the generated, not yet poured, two-sided PCB stage."""
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
-from decimal import Inexact, localcontext
+from decimal import Decimal, Inexact, localcontext
+from fractions import Fraction
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -351,15 +352,20 @@ def _template(library, layer, uid, origins):
     raise _Unknown("FOOTPRINT_PAD", "封装原点、脚号或同面矩形焊盘不受支持", at)
 
 
+def _placed_rectangle(body, geometry):
+    with localcontext() as context:
+        context.prec = 48
+        context.traps[Inexact] = True
+        x, y, w, h = build_routing._placed(body, geometry)
+        return (x, y, w, h), (x-w/2, y-h/2, x+w/2, y+h/2)
+
+
 def _inside_pad(body, geometry, frame, origins, pcb, owner, footprint, local):
     try:
-        with localcontext() as context:
-            context.prec = 48
-            context.traps[Inexact] = True
-            x, y, w, h = build_routing._placed(body, geometry)
-            if not native_pour._inside((x-w/2, y-h/2, x+w/2, y+h/2), frame):
-                raise ValueError
-            return x, y, w, h
+        placed, bounds = _placed_rectangle(body, geometry)
+        if not native_pour._inside(bounds, frame):
+            raise ValueError
+        return placed
     except _NATIVE_ERRORS:
         raise _Unknown("PAD_BOUNDARY", "按本板实例位姿关联的矩形焊盘不能确认为板框内",
                        origins.on(pcb, owner), (origins.on(footprint, local),)) from None
@@ -386,7 +392,7 @@ def _embedded_pad_roster(library, layer, uid, origins):
     return pins
 
 
-def _associations(records, libraries, origins, pcb, frame, *, captured=None):
+def _associations(records, libraries, origins, pcb, frame, *, captured=None, missing=None):
     components = records["COMPONENT"]
     if not components:
         raise _Unknown("COMPONENT_SCOPE", "没有可核对关联的原生实例", origins.on(pcb))
@@ -475,9 +481,13 @@ def _associations(records, libraries, origins, pcb, frame, *, captured=None):
             if name not in pad_nets or key < pad_nets[name]:
                 pad_nets[name] = key
     for owner, items in owners.items():
-        if any((owner, pin) not in actual for pin in items):
-            raise _Unknown("PAD_NET_COVERAGE", "本板 PAD_NET 未覆盖当前封装的物理端点；不能从设计补齐",
-                           origins.on(pcb, owner))
+        for pin, (local, _) in items.items():
+            if (owner, pin) in actual:
+                continue
+            if missing is None:
+                raise _Unknown("PAD_NET_COVERAGE", "本板 PAD_NET 未覆盖当前封装的物理端点；不能从设计补齐",
+                               origins.on(pcb, owner))
+            missing.append((owner, pin, local, footprints[owner]))
     return len(owners), len(actual), {name: origins.on(pcb, key) for name, key in pad_nets.items()}
 
 
@@ -534,18 +544,171 @@ def _inspect(raw, entry, board_path, entry_path, outline, report):
     report["coverage"] = dict(components=components, linked_pads=pads, library_footprints=len(libraries))
 
 
-def _captured_pads(raw, entry, board_path, entry_path, expected_pcb, outline, report):
+def _format_mil(number):
+    # The existing native and placement readers use exact decimal coordinates.
+    ratio = Fraction(number)
+    with localcontext() as ctx:
+        ctx.prec = 96
+        ctx.traps[Inexact] = True
+        value = Decimal(ratio.numerator) / Decimal(ratio.denominator)
+    return format(value, "f")
+
+
+def _frame_comparison(records, outline, origins, pcb):
+    result = dict(state="UNVERIFIED", scope="independent_native_rectangle_mil", issues=[])
+    if outline is None:
+        return result, None
+    edges = [(key, row) for key, row in records["POLY"].items() if row.get("polyType") == "BOARD_OUTLINE"]
+    related = [origins.on(pcb, key) for key, _ in edges]
+    at = related[0] if len(related) == 1 else origins.on(pcb)
+    try:
+        if len(edges) != 1 or at.line is None or edges[0][1]["path"][0] != "R":
+            raise ValueError
+        frame = native_pour._board_rect(records, outline)
+    except _NATIVE_ERRORS as error:
+        # _board_rect reaches this diagnostic only after validating the native
+        # rectangle and the active outline layer. Its stage contract includes
+        # origin zero, but the held outline JSON provides only width/height.
+        if type(error) is ValueError and str(error) == "保存 PCB 板框与独立板框尺寸不符":
+            native = native_pour._rect([edges[0][1]["path"]])
+            size = native[2] - native[0], native[3] - native[1]
+            expected = tuple(map(native_pour._number, (outline["width"], outline["height"])))
+            result.update(observed_bounds_mil=tuple(map(_format_mil, native)),
+                          observed_size_mil=tuple(map(_format_mil, size)),
+                          expected_size_mil=tuple(map(_format_mil, expected)), location=asdict(at))
+            if size != expected:
+                result["state"] = "MISMATCH"
+                issue = _Unknown("BOARD_OUTLINE_DIMENSIONS_MISMATCH", "保存矩形的宽或高确切不同于独立尺寸", at).issue
+            else:
+                issue = _Unknown("BOARD_OUTLINE_ORIGIN_UNVERIFIED",
+                                 "保存矩形尺寸相同；没有独立来源证明平移后的板框原点", at).issue
+        else:
+            issue = _Unknown("BOARD_OUTLINE", "不能证明有原行支持的唯一原生矩形板框", at, related).issue
+        result["issues"].append(dict(issue, state=result["state"]))
+        return result, None
+    size = tuple(map(_format_mil, (frame[2]-frame[0], frame[3]-frame[1])))
+    result.update(state="MATCH", observed_bounds_mil=tuple(map(_format_mil, frame)),
+                  observed_size_mil=size, expected_size_mil=size, location=asdict(at))
+    return result, frame
+
+
+def _rectangle_comparison(records, libraries, origins, pcb, outline, frame, captured, missing, rows):
+    result = dict(state="UNVERIFIED", scope="saved_axis_aligned_pad_rectangles_inside_board_not_clearance",
+                  issues=[], items=[], coverage=None, worst_known=None)
+    if frame is None:
+        issue = _Unknown("BOUND_BOARD_FRAME_REQUIRED", "需要与独立板框精确匹配；不由本地焊盘反推板框",
+                         origins.on(pcb)).issue
+        result["issues"].append(dict(issue, state="UNVERIFIED"))
+        return result
+    try:
+        _layer_and_frame(records, outline, origins, pcb)
+    except _Unknown as error:
+        result["issues"].append(dict(error.issue, state="UNVERIFIED"))
+        return result
+
+    issues = result["issues"]
+    placements = {(r["owner_id"], r["pin"]): r for r in rows}
+    bounds = tuple(map(Fraction, frame))
+    labels = ("left", "bottom", "right", "top")
+    nearest = []
+    memo = {}
+    canvases = {}
+
+    def located(code, message, state, owner, pin, local, footprint, *, is_pad=False):
+        component, pad = origins.on(pcb, owner), origins.on(footprint, local)
+        where = pad if is_pad else component
+        related = tuple(source for source in (component, pad) if source != where)
+        return dict(_Unknown(code, message, where, related).issue, state=state,
+                    owner_id=owner, pin=pin, local_pad_id=local)
+
+    for owner, pin, local, footprint in sorted(missing):
+        issues.append(located("PAD_NET_COVERAGE", "本版缺该原脚的 PAD_NET；不能从封装或设计代填",
+                              "UNVERIFIED", owner, pin, local, footprint))
+    for owner, pin, local, _, footprint, _ in sorted(captured):
+        body = records["COMPONENT"][owner]
+        try:
+            build_routing._quarter(body["angle"])
+        except _NATIVE_ERRORS:
+            issues.append(located("PAD_PLACEMENT_ROTATION_UNVERIFIED", "实例角度不支持轴对齐矩形铜形",
+                                  "UNVERIFIED", owner, pin, local, footprint))
+            continue
+        key = footprint, body["layerId"], local
+        if key not in memo:
+            library = libraries[footprint]
+            if footprint not in canvases:
+                canvases[footprint] = {name: value for name, value in library.items() if value[0] == "CANVAS"}
+            section = canvases[footprint] | {local: library[local]}
+            try:
+                memo[key] = _template(section, body["layerId"], footprint, origins)[pin][1], None
+            except _Unknown as error:
+                memo[key] = None, error
+        geometry, error = memo[key]
+        if error is not None:
+            issue = error.issue
+            # Missing/unsupported CANVAS affects this pad; retain its known
+            # physical source alongside that actual blocking row.
+            pad = asdict(origins.on(footprint, local))
+            cause = dict(issue, state="UNVERIFIED", owner_id=owner, pin=pin, local_pad_id=local)
+            if cause["location"] != pad:
+                cause["related"] = [*cause.get("related", []), pad]
+            issues.append(cause)
+            continue
+        try:
+            (x, y, w, h), rectangle = _placed_rectangle(body, geometry)
+            lo_x, lo_y, hi_x, hi_y = map(Fraction, rectangle)
+            distances = lo_x - bounds[0], lo_y - bounds[1], bounds[2] - hi_x, bounds[3] - hi_y
+            index = min(range(4), key=distances.__getitem__)
+            margin = distances[index]
+            ok = native_pour._inside(rectangle, frame)
+            row = placements[owner, pin]
+            measured = {key: row[key] for key in ("owner_id", "uid", "designator", "pin", "local_pad_id",
+                                                  "native_layer", "component_source", "pad_net_source", "pad_source")}
+            measured.update(state="MATCH" if ok else "MISMATCH", center_mil=tuple(map(_format_mil, (x, y))),
+                            size_mil=tuple(map(_format_mil, (w, h))), bounds_mil=tuple(map(_format_mil, rectangle)),
+                            minimum_margin_mil=_format_mil(margin), nearest_edge=labels[index])
+        except _NATIVE_ERRORS:
+            issues.append(located("PAD_RECTANGLE_UNVERIFIED", "保存焊盘无可核的精确展开矩形",
+                                  "UNVERIFIED", owner, pin, local, footprint, is_pad=True))
+            continue
+        result["items"].append(measured)
+        nearest.append((margin, measured))
+        if not ok:
+            issues.append(dict(located("PAD_RECTANGLE_OUTSIDE_FRAME", "保存焊盘铜矩形越出独立同版板框",
+                                      "MISMATCH", owner, pin, local, footprint, is_pad=True),
+                               uid=measured["uid"], minimum_margin_mil=measured["minimum_margin_mil"],
+                               nearest_edge=measured["nearest_edge"]))
+    checked = len(result["items"])
+    total = len(captured) + len(missing)
+    outside = sum(row["state"] == "MISMATCH" for row in result["items"])
+    result["coverage"] = dict(total=total, checked=checked, inside=checked-outside,
+                              outside=outside, unverified=total-checked)
+    if nearest:
+        _, result["worst_known"] = min(nearest, key=lambda item: item[0])
+    result["state"] = "MISMATCH" if outside else "MATCH" if checked and checked == total else "UNVERIFIED"
+    return result
+
+
+def _captured_pads(raw, entry, board_path, entry_path, expected_pcb, outline, report, *, compare=(),
+                   partial_assignments=False):
     """Reuse stage validators, without a directory or a mandatory outline."""
     pcb, origins, records = _captured_native_records(raw, entry, board_path, entry_path)
     if pcb != expected_pcb:
         raise _Unknown("PROJECT_ENTRY", "捕获的 PCB 身份与原入口声明不符", _At(entry_path))
+    strict_frame = None
+    if compare:
+        frame_comparison, strict_frame = _frame_comparison(records, outline, origins, pcb)
+        if "board_frame" in compare:
+            report["comparisons"]["board_frame"] = frame_comparison
+        if strict_frame is not None:
+            report["board_frame"] = dict(state="MATCH", scope="independent_native_rectangle_mil")
     libraries = _captured_footprints(raw, pcb, origins)
     _check_records(records, libraries, origins, pcb)
     origins.check_net_lifecycles(pcb)
     origins.check_copper_lifecycles(pcb)
     captured = []
-    _associations(records, libraries, origins, pcb, None, captured=captured)
-    if not captured:
+    missing = [] if partial_assignments or "rectangular_copper" in compare else None
+    _associations(records, libraries, origins, pcb, None, captured=captured, missing=missing)
+    if not captured and not missing:
         raise _Unknown("PAD_NET_COVERAGE", "没有可核对的非空原生焊盘关联", origins.on(pcb))
     # UID/ref are optional disclosures, never inferred from the local owner
     # key or from a view. Unproven global identities do not erase local links.
@@ -568,9 +731,37 @@ def _captured_pads(raw, entry, board_path, entry_path, expected_pcb, outline, re
                          pad_net_source=asdict(origins.on(pcb, key)),
                          footprint_source=asdict(origins.on(footprint)),
                          pad_source=asdict(origins.on(footprint, local))))
-    report["assignments"] = dict(state="OBSERVED", items=rows)
-    report["status"] = "OBSERVED"
-    if outline is None:
+    if missing and not partial_assignments:
+        # A separate geometry request must not alter the published local
+        # all-or-withheld association view. Proven rows stay in this call for
+        # the independent rectangle comparison below.
+        owner, _, _, _ = missing[0]
+        issue = _Unknown("PAD_NET_COVERAGE", "本板 PAD_NET 未覆盖当前封装的物理端点；不能从设计补齐",
+                         origins.on(pcb, owner)).issue
+        report["gaps"].append(dict(issue, scope="assignments"))
+    else:
+        report["assignments"] = dict(state="UNVERIFIED" if missing else "OBSERVED", items=rows)
+        if missing:
+            report["assignments"]["issues"] = [
+                dict(_Unknown("PAD_NET_COVERAGE", "当前原脚缺独立保存的 PAD_NET", origins.on(pcb, owner),
+                              (origins.on(footprint, local),)).issue, state="UNVERIFIED", pin=pin, owner_id=owner)
+                for owner, pin, local, footprint in sorted(missing)
+            ]
+        report["status"] = report["assignments"]["state"]
+    if compare:
+        if "rectangular_copper" in compare:
+            copper = _rectangle_comparison(records, libraries, origins, pcb, outline, strict_frame,
+                                           captured, missing, rows)
+            if strict_frame is None and frame_comparison["issues"]:
+                # An actual nonmatching/unsupported outline identifies the
+                # dependency but does not imply any copper verdict.
+                cause = frame_comparison["issues"][0]
+                copper["issues"][0].update(location=cause["location"], frame_cause=cause["code"])
+            report["comparisons"]["rectangular_copper"] = copper
+            if copper["state"] == "MATCH":
+                report["rectangular_copper"] = dict(state="OBSERVED", items=copper["items"], scope=copper["scope"])
+        return
+    if outline is None or missing:
         return
     frame = _layer_and_frame(records, outline, origins, pcb)
     report["board_frame"] = dict(state="MATCH", scope="independent_native_rectangle_mil")
