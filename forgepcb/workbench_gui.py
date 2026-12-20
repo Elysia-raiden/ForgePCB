@@ -575,8 +575,10 @@ class Workbench:
 
     def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None,
                  si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None,
-                 reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None):
+                 reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None,
+                 si3_navigation_authorize=None):
         self.si3_authorize = si3_authorize
+        self.si3_navigation_authorize = si3_navigation_authorize
         import tkinter as tk
         from tkinter import filedialog, ttk
 
@@ -769,6 +771,17 @@ class Workbench:
                                                  command=self.read_si3_detail, state="disabled")
             self.si3_detail_button.grid(row=1, column=1, sticky="e", padx=(4, 0))
             self.si3_targets = ()
+            if callable(self.si3_navigation_authorize):
+                self.si3_navigation_choices = ()
+                self.si3_navigation_epoch = 0
+                self.si3_navigation_choice = ttk.Combobox(
+                    evidence, name="si3_navigation_choice", state="disabled")
+                self.si3_navigation_choice.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+                self.si3_navigation_choice.bind("<<ComboboxSelected>>", self._si3_navigation_selection_changed)
+                self.si3_navigation_button = ttk.Button(
+                    evidence, name="si3_navigation_button", text="查原作业方向建议",
+                    command=self.read_si3_navigation, state="disabled")
+                self.si3_navigation_button.grid(row=2, column=1, sticky="e", padx=(4, 0), pady=(4, 0))
         listing = ttk.Frame(pane, padding=(6, 4))
         listing.grid(row=1, column=0, sticky="ew")
         listing.columnconfigure(0, weight=1)
@@ -836,9 +849,28 @@ class Workbench:
             self.si3_choice.set("")
             self.si3_detail_button.configure(state="disabled")
             self.si3_read_button.configure(state="normal" if self.snapshot is not None else "disabled")
+        Workbench._clear_si3_navigation(self)
+
+    def _clear_si3_navigation(self):
+        if hasattr(self, "si3_navigation_choice"):
+            self.si3_navigation_epoch += 1
+            self.si3_navigation_choices = ()
+            self.si3_navigation_choice.configure(values=(), state="disabled")
+            self.si3_navigation_choice.set("")
+            self.si3_navigation_button.configure(state="disabled")
+            if self.decision_view is not None:
+                self.decision_view.clear_result_navigation()
 
     def _si3_selection_changed(self, _event=None):
+        self._clear_si3_navigation()
         self._write(self.result_detail, "已切换详情目标；此前结果已清除，请重新读取。")
+
+    def _si3_navigation_selection_changed(self, _event=None):
+        index = self.si3_navigation_choice.current()
+        if self.decision_view is not None:
+            self.decision_view.clear_result_navigation()
+        self.si3_navigation_button.configure(
+            state="normal" if 0 <= index < len(self.si3_navigation_choices) else "disabled")
 
     def read_si3_results(self):
         self._read_si3()
@@ -858,9 +890,11 @@ class Workbench:
         # A detail read only reauthorizes its one scope. Do not retain the
         # old overview choices for other scopes through that read.
         self._clear_si3_choices()
+        epoch = getattr(self, "si3_navigation_epoch", None)
         self._write(self.result_detail, "正在从独立宿主读取；旧结果已清除。")
         reply = read_exact(service, snapshot, authorize=self.si3_authorize, target=target)
-        if service is not self.service or snapshot is not self.snapshot:
+        if (service is not self.service or snapshot is not self.snapshot
+                or epoch != getattr(self, "si3_navigation_epoch", None)):
             return
         if reply.cut is None:
             self._clear_si3_choices()
@@ -871,7 +905,43 @@ class Workbench:
             if self.si3_targets:
                 self.si3_choice.current(0)
                 self.si3_detail_button.configure(state="normal")
+        if reply.cut is not None and hasattr(self, "si3_navigation_choice"):
+            from .workbench_result_navigation import choices_for_navigation, label_for_navigation
+
+            self.si3_navigation_choices = choices_for_navigation(reply)
+            labels = tuple(f"{index}. {label_for_navigation(row)}"
+                           for index, row in enumerate(self.si3_navigation_choices, start=1))
+            self.si3_navigation_choice.configure(values=labels, state="readonly" if labels else "disabled")
+            # Choosing a scope for detail is not selecting an original job.
+            self.si3_navigation_choice.set("")
         self._write(self.result_detail, describe(reply))
+
+    def read_si3_navigation(self):
+        from .workbench_anomaly import AnomalyPresentation
+        from .workbench_result_navigation import read_navigation
+
+        if not hasattr(self, "si3_navigation_choice") or not callable(self.si3_navigation_authorize):
+            return
+        index = self.si3_navigation_choice.current()
+        service, snapshot = self.service, self.snapshot
+        if (service is None or snapshot is None or self.tabs.select() != str(self.result_page)
+                or not 0 <= index < len(self.si3_navigation_choices)):
+            return
+        choice = self.si3_navigation_choices[index]
+        self._clear_si3_choices()
+        epoch = self.si3_navigation_epoch
+        self._write(self.result_detail, "正在核对原作业和方向建议；此前结果已清除。")
+        report = read_navigation(service, snapshot, choice, results_authorize=self.si3_authorize,
+                                 navigation_authorize=self.si3_navigation_authorize)
+        if (service is not self.service or snapshot is not self.snapshot
+                or epoch != self.si3_navigation_epoch or self.tabs.select() != str(self.result_page)):
+            return
+        if type(report) is not AnomalyPresentation or report.state != "VERIFIED":
+            self._write(self.result_detail, "所选原作业的方向建议未核。请显式重读结果后再选。")
+            return
+        self.decision_view.show_result_navigation(report)
+        self._write(self.result_detail, "已定位所选原作业的只读方向建议。请重读结果后再选其他原作业。")
+        self.tabs.select(self.decision_page)
 
     def query_result_object(self):
         row, snapshot = self._selected_result(), self.result_snapshot
@@ -1595,7 +1665,8 @@ class Workbench:
 
 def launch(*, open_service, initial=None, open_initial=None, continuation_reader=None, direction_reader=None,
            si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None,
-           reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None):
+           reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None,
+           si3_navigation_authorize=None):
     """Show the local workbench. A normal close returns zero and emits no JSON."""
     try:
         import tkinter as tk
@@ -1609,8 +1680,8 @@ def launch(*, open_service, initial=None, open_initial=None, continuation_reader
                     direction_reader=direction_reader, si3_authorize=si3_authorize,
                     milestone_processing=milestone_processing, periodic_processing=periodic_processing,
                     periodic_reader=periodic_reader, reason_shelf=reason_shelf, anomaly_reader=anomaly_reader,
-                                          continuation_authorize=continuation_authorize,
-                                          current_request_reader=current_request_reader)
+                    continuation_authorize=continuation_authorize, current_request_reader=current_request_reader,
+                    si3_navigation_authorize=si3_navigation_authorize)
     if initial is not None:
         app.open_workspace(*initial, opener=open_initial)
     root.mainloop()

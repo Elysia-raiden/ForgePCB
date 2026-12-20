@@ -94,7 +94,7 @@ class ContinuationControls:
     def _read(self, selected=None):
         app = self.page.app
         snapshot, service = app.snapshot, app.service
-        app._write(self.page.detail, "任务接续：正在读取当前切点。")
+        self.page._set_detail("任务接续：正在读取当前切点。", kind="continuation")
         if snapshot is None or service is None or not self.page._check_window_pin(service, snapshot):
             self.hide()
             return
@@ -106,7 +106,7 @@ class ContinuationControls:
         if not self.page._window_is(service, snapshot):
             self.hide()
             return
-        app._write(self.page.detail, report.text)
+        self.page._set_detail(report.text, kind="continuation")
         if report.anchor is None or report.state not in ("CURRENT", "REASSESS"):
             self.hide()
             return

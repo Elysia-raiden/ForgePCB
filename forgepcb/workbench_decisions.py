@@ -268,7 +268,23 @@ class DecisionPage:
         if self.continuation_controls is not None:
             self.continuation_controls.hide()
         notice = f"\n\n{_CONSUMPTION}" if kind == "direction" else ""
-        self.app._write(self.detail, f"{_ADVISORY}{notice}\n\n{message}")
+        self._set_detail(f"{_ADVISORY}{notice}\n\n{message}", kind=kind)
+
+    def _set_detail(self, text, *, kind):
+        self._detail_kind = kind
+        self.app._write(self.detail, text)
+
+    def show_result_navigation(self, report):
+        """Display a separately rechecked historical selection, never bind an action."""
+        from .workbench_anomaly import describe
+
+        if self.reason_shelf is not None:
+            self.reason_shelf.leave()
+        self._write("从所选原作业定位的只读建议\n\n" + describe(report), kind="result_navigation")
+
+    def clear_result_navigation(self):
+        if getattr(self, "_detail_kind", None) == "result_navigation":
+            self._write("原作业的定位已清除。请在检查结果页重新显式选择。")
 
     def _reader_configured(self, kind):
         return callable(self.readers[kind]) or (kind == "continuation" and self.continuation_controls is not None)

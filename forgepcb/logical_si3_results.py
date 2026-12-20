@@ -439,9 +439,36 @@ def _observation(key, cut, plan, proofs):
                        proof.verdict, proof.evidence_record, proof.gap, next_action)
 
 
+def _history_at_current_seal(frontier, cut):
+    # This binding can only be emitted by the real full-check read of typed
+    # issuer-owned history. A nested diagnostic alone is not source evidence.
+    binding = dict(origin=cut.origin, workspace_pin=cut.pin, event_checkpoint=cut.event_checkpoint,
+                   purpose="HISTORICAL_ONLY")
+    if (frontier.get("status") != "HOLD" or frontier.get("reason") != circuit_full_check._MISSING_CURRENT_TIMING
+            or frontier.get("history_at_seal_binding") != binding):
+        return None
+    archive = frontier["history_at_seal"]
+    report = archive["review_inventory"]
+    position = report["cut"]
+    gap = archive.get("first_evidence_gap") or {}
+    if (report["state"] != "VERIFIED"
+            or (position["workspace_pin"], position["generation"], position["revision"], position["domain"]) !=
+               (cut.pin, cut.generation, cut.revision, "logical")
+            or (gap.get("generation"), gap.get("sequence"), gap.get("reason")) !=
+               (cut.generation, position["sequence"], "positive_coverage_missing_or_failed")):
+        return None
+    # Use only fully verified earlier cuts, not a partially prepared current
+    # report. Keep previously verified rechecks historical as well.
+    def identity(row):
+        return row["workspace_pin"], row["generation"]
+
+    complete = {identity(row) for row in archive["cuts"] if row["generation"] < cut.generation
+                and row["evidence_status"] in ("VERIFIED_FAILURE", "VERIFIED_PASS")}
+    return dict(verified_failures=[row for row in archive["verified_failures"] if identity(row) in complete],
+                verified_rechecks=[row for row in archive["verified_rechecks"] if identity(row) in complete])
+
+
 def _history(frontier, visible):
-    if frontier.get("frontier_provenance") != "INDEPENDENT_ISSUER_SEAL":
-        return (), 0
     failures = []
     links = frontier.get("verified_rechecks", ())
     for row in frontier.get("verified_failures", ()):
@@ -475,7 +502,15 @@ def _project(cut, plan, report, visible, overview, proofs, timing_gap):
     rows = tuple(_observation(key, cut, plan, proofs) for key in sorted(visible))
     # A previously green combined view is not evidence across an independent
     # timing-store change. Only independently verified scoped RC rows survive.
-    failures, omitted = _history(frontier, visible) if timing_gap is None else ((), 0)
+    historical_only = None
+    failures, omitted = (), 0
+    if timing_gap is None:
+        if frontier.get("frontier_provenance") == "INDEPENDENT_ISSUER_SEAL":
+            failures, omitted = _history(frontier, visible)
+        elif current.get("state") == review.get("state") == "HOLD":
+            historical_only = _history_at_current_seal(frontier, cut)
+            if historical_only is not None:
+                failures, omitted = _history(historical_only, visible)
     gaps = {row.gap for row in rows if row.gap}
     if timing_gap is not None and overview:
         gaps.add(timing_gap)
@@ -484,7 +519,8 @@ def _project(cut, plan, report, visible, overview, proofs, timing_gap):
     hidden = Panel("WITHHELD", "project_summary_not_authorized")
     plan_panel = Panel(_code(plan.get("status")) or "UNKNOWN", _code(plan.get("reason")), _code(plan.get("gate")))
     history_panel = Panel(_code(frontier.get("status")) or "UNKNOWN", _code(frontier.get("reason")),
-                          evidence_state=_code(frontier.get("history_evidence_status")))
+                          evidence_state="VERIFIED_HISTORICAL_FAILURES" if historical_only is not None and failures
+                          else _code(frontier.get("history_evidence_status")))
     current_panel = Panel(_code(current.get("state")) or "UNKNOWN", _code(current.get("reason")),
                           _code(current.get("gate")))
     review_panel = Panel(_code(review.get("state")) or "UNKNOWN", _code(review.get("reason")))

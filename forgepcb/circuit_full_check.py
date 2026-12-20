@@ -14,6 +14,7 @@ from .transactions import Workspace, WorkspacePinMismatch
 _INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError,
                  sqlite3.Error, RecursionError, ImportError)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MISSING_CURRENT_TIMING = "frontier_manual_required_receipt_missing"
 
 
 def add_frontier_reader_args(p):
@@ -67,7 +68,7 @@ def _frontier(args, workspace, origin, *, recheck_cut=None):
         return _blocked("frontier_archive_missing")
     if not all(required):
         return _blocked("frontier_external_seal_required")
-    from .circuit_frontier_audit import audit_workspace
+    from .circuit_frontier_audit import Evidence, audit_workspace
     from .circuit_frontier_binding import _read_input, read_timing_input
     from .circuit_frontier_issuer import FrontierIssuer, Owner, Seal
     from .circuit_session import _open_ledger, load_local
@@ -109,9 +110,17 @@ def _frontier(args, workspace, origin, *, recheck_cut=None):
             manual_required=requires_manual, manual_gaps=issued.get("manual_gaps", ()))
         historical = issued.get("historical_evidence")
         if historical is not None:
-            # This is a diagnostic projection of an older seal, never a
-            # current timing admission or a raw archival byte payload.
+            # Keep the diagnostic distinct from current evidence. Only an
+            # ordinary missing receipt on a live timing source can also expose
+            # independently verified historical rows on this exact new seal.
             blocked["history_at_seal"] = audit_workspace(workspace, expected_pin=args.pin, evidence=historical, **recheck)
+            if (requires_manual and timing is not None and type(historical) is Evidence
+                    and historical.authority == seal.authority and blocked["reason"] == _MISSING_CURRENT_TIMING
+                    and blocked["manual_gaps"] and all(gap["reason"] == _MISSING_CURRENT_TIMING
+                                                       for gap in blocked["manual_gaps"])):
+                blocked["history_at_seal_binding"] = dict(
+                    origin=seal.authority.origin, workspace_pin=seal.authority.workspace_pin,
+                    event_checkpoint=seal.event_checkpoint, purpose="HISTORICAL_ONLY")
         return blocked
     result = audit_workspace(workspace, expected_pin=args.pin, evidence=issued["evidence"], **recheck)
     return result | dict(frontier_provenance="INDEPENDENT_ISSUER_SEAL",
