@@ -213,10 +213,13 @@ class DecisionPage:
 
     milestone_actions = None
     periodic_actions = None
+    reason_shelf = None
 
     def __init__(self, app, pane, *, continuation_reader, direction_reader,
-                 milestone_processing=None, periodic_processing=None, periodic_reader=None):
+                 milestone_processing=None, periodic_processing=None, periodic_reader=None,
+                 reason_shelf=False, anomaly_reader=None):
         self.app = app
+        self.anomaly_reader = anomaly_reader
         self.readers = {"continuation": continuation_reader, "direction": direction_reader}
         pane.rowconfigure(0, weight=0)
         pane.rowconfigure(1, weight=1)
@@ -239,6 +242,17 @@ class DecisionPage:
             from .workbench_periodic import PeriodicActions
 
             self.periodic_actions = PeriodicActions(self, pane, periodic_processing, reader=periodic_reader)
+        if reason_shelf or callable(anomaly_reader):
+            from .workbench_reasons import ReasonShelf
+
+            processing = {kind: actions for kind, actions in (
+                ("milestone", self.milestone_actions), ("periodic", self.periodic_actions))
+                if actions is not None}
+            readers = {k: actions.read for k, actions in processing.items()}
+            read_only = {}
+            if callable(anomaly_reader):
+                readers["anomaly"] = read_only["anomaly"] = self.read_anomaly
+            self.reason_shelf = ReasonShelf(self, pane, readers=readers, processing=processing, read_only=read_only)
         self.reset()
 
     def _write(self, message, *, kind=None):
@@ -250,6 +264,8 @@ class DecisionPage:
             self.milestone_actions.reset()
         if self.periodic_actions is not None:
             self.periodic_actions.reset()
+        if self.reason_shelf is not None:
+            self.reason_shelf.reset()
         snapshot = self.app.snapshot
         for key, button in self.buttons.items():
             button.configure(state="normal" if snapshot is not None and self.app.service is not None
@@ -320,3 +336,18 @@ class DecisionPage:
             # even when a fail-closed provider returned no cut or raised.
             return
         self._write(text, kind=kind)
+
+    def read_anomaly(self):
+        from .workbench_anomaly_entry import direct, render
+
+        snapshot, service = self.app.snapshot, self.app.service
+        self._write("异常复核：读取中 · 尚未核。")
+        if snapshot is None or service is None or not self._check_window_pin(service, snapshot):
+            return False
+        view = direct(service, snapshot, reader=self.anomaly_reader)
+        if not self._window_is(service, snapshot):
+            return False
+        if view.state != "VERIFIED" and not self._check_window_pin(service, snapshot):
+            return False
+        self._write(render(view))
+        return view.state == "VERIFIED"

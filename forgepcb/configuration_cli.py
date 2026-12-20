@@ -18,6 +18,7 @@ def add_parser(commands):
                           ("query", "按稳定目标查询同版事实与已提交差异"),
                           ("facts", "按同一切点查询有范围的最小证据链"),
                           ("results", "在可信宿主许可下只读 SI3 结果"),
+                          ("anomaly", "在可信宿主许可下只读异常复核"),
                           ("changes", "按独立尾针和范围拉取已提交的配置变化"),
                           ("replace-task", "按父针登记独立任务包的新代次"),
                           ("commit-logical", "提交经独立审批的完整逻辑目标")):
@@ -28,7 +29,7 @@ def add_parser(commands):
             parser.add_argument("--bundle", type=Path, required=True, help="{task, logical} JSON")
         if action in ("preview", "confirm"):
             parser.add_argument("--draft", type=Path, required=True, help="候选配置 JSON")
-        if action in ("seed", "preview", "confirm", "show", "query", "facts", "results", "changes",
+        if action in ("seed", "preview", "confirm", "show", "query", "facts", "results", "anomaly", "changes",
                       "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action not in ("show", "preview"), help="可信工作区尾针")
         if action == "show":
@@ -82,7 +83,7 @@ def _init(args):
     return ConfigurationService.initialize(args.db, args.origin, _read_json(args.bundle))
 
 
-def command(args, *, si3_authorize=None):
+def command(args, *, si3_authorize=None, anomaly_authorize=None):
     from .event_inputs import LogicalDesign
     from .transaction_inputs import Approval, TaskPackage, decode
 
@@ -92,6 +93,9 @@ def command(args, *, si3_authorize=None):
     if action == "results":
         from .workbench_si3 import command
         return command(args, authorize=si3_authorize)
+    if action == "anomaly":
+        from .workbench_anomaly_entry import command
+        return command(args, authorize=anomaly_authorize)
     if action == "facts":
         from .logical_object_facts_cli import run_facts
         return run_facts(args)

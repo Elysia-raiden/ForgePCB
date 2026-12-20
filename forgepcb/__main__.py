@@ -119,7 +119,7 @@ def export(args):
         return report | evidence
 
 
-def _workbench(args, *, si3_authorize=None):
+def _workbench(args, *, si3_authorize=None, anomaly_authorize=None):
     from .configuration_service import ConfigurationService
     from .workbench_gui import launch
 
@@ -136,11 +136,14 @@ def _workbench(args, *, si3_authorize=None):
         return service, service.show(expected_pin=args.pin)
 
     options = {"si3_authorize": si3_authorize} if si3_authorize is not None else {}
+    if anomaly_authorize is not None:
+        from .workbench_anomaly import hosted_anomaly_reader
+        options["anomaly_reader"] = hosted_anomaly_reader(authorize=anomaly_authorize)
     launch(open_service=open_service, initial=initial, open_initial=open_initial, **options)
     return {"status": "OK"}
 
 
-def execute(args, *, si3_authorize=None):
+def execute(args, *, si3_authorize=None, anomaly_authorize=None):
     if args.command == "control":
         from . import control
         return control.build(args,export)
@@ -148,12 +151,14 @@ def execute(args, *, si3_authorize=None):
         from . import resources
         return resources.command(args)
     if args.command == "workbench":
-        return _workbench(args, si3_authorize=si3_authorize) if si3_authorize is not None else _workbench(args)
+        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize))
+                  if v is not None}
+        return _workbench(args, **grants)
     if args.command == "config":
         from . import configuration_cli
-        if si3_authorize is not None:
-            return configuration_cli.command(args, si3_authorize=si3_authorize)
-        return configuration_cli.command(args)
+        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize))
+                  if v is not None}
+        return configuration_cli.command(args, **grants)
     if args.command == "circuit":
         from . import circuit_cli
         return circuit_cli.command(args)
@@ -203,7 +208,7 @@ def execute(args, *, si3_authorize=None):
     raise ValueError("未知命令")
 
 
-def main(argv=None, *, si3_authorize=None):
+def main(argv=None, *, si3_authorize=None, anomaly_authorize=None):
     from . import circuit_cli, configuration_cli
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -303,7 +308,9 @@ def main(argv=None, *, si3_authorize=None):
                 if measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
         if hasattr(args, "state") and args.state.suffix != ".forgepcb":
             raise ValueError("本地检查点文件必须使用 .forgepcb 扩展名")
-        data = execute(args) if si3_authorize is None else execute(args, si3_authorize=si3_authorize)
+        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize))
+                  if v is not None}
+        data = execute(args, **grants)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error,
             sqlite3.Error, subprocess.TimeoutExpired) as exc:
         data = {"status": "ERROR", "reason": str(exc)}

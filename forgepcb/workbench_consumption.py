@@ -28,7 +28,7 @@ class MilestoneActions:
             raise TypeError("must use the independent host milestone processing controller")
         self.page, self.controller = page, controller
         app = page.app
-        panel = app.ttk.Frame(pane, padding=(8, 2))
+        panel = self.panel = app.ttk.Frame(pane, padding=(8, 2))
         panel.grid(row=2, column=0, sticky="ew")
         panel.columnconfigure(0, weight=1)
         self.label = app.tk.StringVar(value="")
