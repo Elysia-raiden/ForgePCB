@@ -14,7 +14,7 @@ import sqlite3
 import stat
 from uuid import uuid4
 
-from .configuration_service import ConfigurationService
+from .configuration_service import ConfigurationService, _anchor
 from .logical_continuation import Cut
 from .logical_direction_followup import _delivery_identity, read_milestone
 from .logical_direction_review import Access, Reason, Review
@@ -113,6 +113,46 @@ class Receipt:
     version: int
     state: str
     reason: str
+
+
+@dataclass(frozen=True, repr=False)
+class MilestoneReceiptClue:
+    """In-process selector only; never a milestone ticket or permission."""
+
+    ledger_id: str
+    item_sha: str
+    cut: Cut
+    version: int
+    ticket_sha: str
+    action: str
+    operation_id: str
+    _controller: object
+
+
+@dataclass(frozen=True, repr=False)
+class MilestoneReceiptRequest:
+    binding: Binding
+    clue: MilestoneReceiptClue
+    direction_source_sha: str
+
+
+@dataclass(frozen=True, repr=False)
+class MilestoneReceiptDisclosure:
+    request: MilestoneReceiptRequest
+    direction: Access  # Fresh raw P05 access on the same verified Workspace.
+    receipt_permitted: bool
+
+
+@dataclass(frozen=True)
+class MilestoneReceiptRead:
+    state: str
+    reason: str
+    receipt: Receipt | None = None
+    clue: MilestoneReceiptClue | None = None
+    read_only: bool = True
+
+
+_RECEIPT_UNVERIFIED = MilestoneReceiptRead("UNVERIFIED", "milestone_original_receipt_unverified")
 
 
 @dataclass(frozen=True)
@@ -303,12 +343,14 @@ class Consumption:
     Do not combine cached or separately ordered results into this snapshot;
     without a paired provider no processing information is authorized. This
     does not make the Workspace and adjunct one transactional store.
-    Neither the LedgerRef nor a Ticket authorizes anything. The host must
+    A separate disclose_receipt callback must observe both the genuine current
+    direction grant and specific permission to disclose the original operation.
+    Neither a LedgerRef nor a Ticket or clue authorizes anything. The host must
     protect the adjunct directory and retain the original LedgerRef separately.
     """
 
     def __init__(self, ref: LedgerRef | None, *, binding: Binding, originals: tuple[Path, ...],
-                 direction_authorize, permits, deliver=None):
+                 direction_authorize, permits, deliver=None, disclose_receipt=None):
         if type(binding) is not Binding or not callable(direction_authorize) or not callable(permits):
             raise ValueError("independent direction and processing hosts required")
         if ref is not None and (type(ref) is not LedgerRef or not isinstance(ref.path, Path)
@@ -318,6 +360,8 @@ class Consumption:
         self.ref, self.binding = ref, binding
         self._originals = originals
         self._direction_authorize, self._permits, self._deliver = direction_authorize, permits, deliver
+        self._disclose_receipt = disclose_receipt
+        self._receipt_controller = object()
 
     def _custody(self, service):
         _independent_path(self.ref.path, _locators(service, self.binding, self._originals))
@@ -330,6 +374,118 @@ class Consumption:
         if prior is not None and not _ticket(prior):
             return View("HOLD", "invalid_prior_processing_ticket")
         return self._operate(service, None, "READ", None, prior=prior)
+
+    def receipt_clue(self, ticket: Ticket, *, action: str, operation_id: str) -> MilestoneReceiptClue | None:
+        """Copy the attempted operation's match without querying or authorizing."""
+        if (self.ref is None or not _ticket(ticket) or not _text(ticket.cut.revision)
+                or not all(map(_sha, (ticket.cut.pin, ticket.cut.event_checkpoint, ticket.cut.scope_sha256)))
+                or not self._prior_scope(ticket) or type(action) is not str or action not in _TRANSITIONS
+                or type(operation_id) is not str or _LABEL.fullmatch(operation_id) is None):
+            return None
+        return MilestoneReceiptClue(ticket.ledger_id, ticket.item_sha, ticket.cut, ticket.version,
+                                    digest(asdict(ticket)), action, operation_id, self._receipt_controller)
+
+    def read_receipt(self, service: ConfigurationService, *, clue: MilestoneReceiptClue) -> MilestoneReceiptRead:
+        """Read one original on this controller and current cut; never retry an action.
+
+        This uses a dedicated host snapshot with fresh direction and exact
+        disclosure permission. The host sees the request, not whether the
+        operation exists. Missing rows, refusal or drift all stay unverified.
+        """
+        ref, binding = self.ref, self.binding
+        if (not callable(self._disclose_receipt) or type(clue) is not MilestoneReceiptClue
+                or clue._controller is not self._receipt_controller or ref is None
+                or type(service) is not ConfigurationService or service.workspace_origin != binding.workspace_origin
+                or clue.ledger_id != ref.ledger_id or type(clue.cut) is not Cut
+                or type(clue.version) is not int or not 0 <= clue.version <= _BOUND
+                or type(clue.action) is not str or clue.action not in _TRANSITIONS
+                or type(clue.operation_id) is not str or _LABEL.fullmatch(clue.operation_id) is None):
+            return _RECEIPT_UNVERIFIED
+        try:
+            def custody():
+                if (self.ref, self.binding) != (ref, binding):
+                    raise ValueError("milestone receipt host binding changed")
+                self._custody(service)
+
+            custody()
+            with closing(_connect(ref.path, "ro")) as db:
+                db.execute("BEGIN")
+                tail, seal, _, operations = _replay(db, ref, binding)
+
+            def ledger_head():
+                custody()
+                with closing(_connect(ref.path, "ro")) as db:
+                    db.execute("BEGIN")
+                    head = _meta(db, ref, binding)
+                custody()
+                return head
+
+            source = None
+
+            def current(store):
+                nonlocal source
+                custody()
+                grant = self._direction_authorize(store)
+                identity = _delivery_identity(store, grant)
+                if identity is None or (source is not None and identity != source):
+                    return None
+                source = identity
+                return grant
+
+            first = read_milestone(service, authorize=current)
+            review = first.review
+            item = _item(ref, binding, review) if first.state == "CURRENT" else None
+            if item is None or source is None:
+                return _RECEIPT_UNVERIFIED
+
+            # The historical schema has no ticket-digest column. Independently
+            # reconstruct the original Ticket from the genuine real current P05
+            # cut, round and facts, using the claimed original pre-version.
+            key, facts = item
+            original = Ticket(ref.ledger_id, key, review.cut, review.round_id, facts, clue.version)
+            if self.receipt_clue(original, action=clue.action, operation_id=clue.operation_id) != clue:
+                return _RECEIPT_UNVERIFIED
+
+            request = MilestoneReceiptRequest(binding, clue, digest(source))
+            observations = 0
+
+            def paired(store):
+                nonlocal observations
+                observations += 1
+                if observations != 1 or ledger_head() != (tail, seal):
+                    return None
+                allowed = self._disclose_receipt(store, request)
+                if (type(allowed) is not MilestoneReceiptDisclosure or allowed.request != request
+                        or allowed.receipt_permitted is not True
+                        or _delivery_identity(store, allowed.direction) != source):
+                    return None
+                # Do not deliver the previously prepared receipt if an actual
+                # Workspace commit or ledger write moved either source while
+                # the host was deciding. This is not cross-store atomicity.
+                restored = store.recover(expected=clue.cut.pin)
+                task = restored["task"]
+                if (restored["blockers"] or restored["active_operation"] is not None
+                        or set(restored["inputs"]) != {"logical"}
+                        or (restored["origin"], restored["pin"], restored["checkpoint"],
+                            task.project_id, task.generation, restored["inputs"]["logical"].revision) != (
+                            binding.workspace_origin, clue.cut.pin, clue.cut.event_checkpoint,
+                            clue.cut.project_id, clue.cut.generation, clue.cut.revision)
+                        or ledger_head() != (tail, seal) or _anchor(service.origin_path) != restored["origin"]):
+                    return None
+                return allowed.direction
+
+            latest = read_milestone(service, authorize=current, final_authorize=paired)
+            if observations != 1 or latest != first:
+                return _RECEIPT_UNVERIFIED
+            row = operations.get(clue.operation_id)
+            if row is None:
+                return _RECEIPT_UNVERIFIED
+            previous, action, receipt = row
+            if (previous, action, receipt.item_sha) != (original.version, clue.action, original.item_sha):
+                return _RECEIPT_UNVERIFIED
+            return MilestoneReceiptRead("VERIFIED", "milestone_original_receipt_verified", receipt, clue)
+        except Exception:
+            return _RECEIPT_UNVERIFIED
 
     def act(self, service: ConfigurationService, *, expected: Ticket, action: str,
             operation_id: str) -> ActionResult:
