@@ -171,8 +171,12 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         files = native_files.NativeFileSet(args.entry[0], tuple(args.page), args.pcb[0])
         paths = {name + "_path": (getattr(args, name) or [None])[0]
                  for name in ("evidence", "pin_inventory", "schematic_netlist", "pcb_netlist", "assembly_intent")}
-        report = (native_files.inspect(files) if args.identity is None else
-                  native_files.inspect_retained(files, identity_path=args.identity[0], **paths))
+        identity_path = None if args.identity is None else args.identity[0]
+        if getattr(args, "require", None):
+            from . import native_file_strict
+            return native_file_strict.inspect(files, required=args.require, identity_path=identity_path, **paths)
+        report = (native_files.inspect(files) if identity_path is None else
+                  native_files.inspect_retained(files, identity_path=identity_path, **paths))
         return report.record()
     if args.command == "fabrication":
         from . import fabrication
@@ -252,7 +256,11 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     circuit_cli.add_parser(commands)
     native = commands.add_parser("native-files", help="离线观察明确指定的嘉立创工程文件，不调用客户端")
     native_actions = native.add_subparsers(dest="native_files_action", required=True)
-    n = native_actions.add_parser("inspect", help="只读列出文件、声明文档身份及未核领域")
+    n = native_actions.add_parser("inspect", help="只读列出文件、声明文档身份及未核领域",
+        epilog=("示例：python -m forgepcb native-files inspect --entry board/project.eprj3 "
+                "--page board/page1.esch2 --page board/page2.esch2 --pcb board/layout.epcb2 "
+                "--identity retained.json --evidence evidence.json --schematic-netlist sch.json "
+                "--pcb-netlist pcb.json --require dual-netlist"))
     n.add_argument("--entry", required=True, action="append", type=Path, help="工程根目录下唯一的 .eprj3")
     n.add_argument("--page", required=True, action="append", type=Path, help="明确提供每一已声明 .esch2 页，可重复")
     n.add_argument("--pcb", required=True, action="append", type=Path, help="明确提供唯一的 .epcb2")
@@ -262,6 +270,10 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     n.add_argument("--schematic-netlist", action="append", type=Path, help="显式指定原理图网表原件 JSON")
     n.add_argument("--pcb-netlist", action="append", type=Path, help="显式指定 PCB 网表原件 JSON")
     n.add_argument("--assembly-intent", action="append", type=Path, help="显式指定装配意向原件 JSON，不核实际装配")
+    from .native_file_strict import DOMAINS
+    n.add_argument("--require", action="append", choices=DOMAINS,
+                   help="只核指定域，可重复：dual-netlist 比对两份独立网表；saved-endpoints 核已存端点与独立网表。"
+                        "不指定则仅观察；存在矛盾或缺证时返回非零")
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
     p.add_argument("--out", type=Path, required=True)
@@ -371,7 +383,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
         if args.command == "circuit":
             code = circuit_cli.exit_code(args, data)
         elif args.command == "native-files":
-            code = int(data["state"] != "OBSERVED")
+            code = (int(data["strict"]["state"] != "MATCH") if "strict" in data
+                    else int(data["state"] != "OBSERVED"))
         else:
             code = int(config_refused or data.get("status") in {"STALE", "FAIL", "UNKNOWN"}
                        or data.get("connectivity") == "FAIL" or "FAIL" in data.get("cross_checks", []))
