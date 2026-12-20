@@ -440,6 +440,67 @@ def _verify_page(doc, landing, declared):
         raise ValueError(f"页内缺少清单器件：{sorted(expected)}")
 
 
+def _verify_device_hosts(documents, landings):
+    """Check only effective managed DEVICE identities after local ownership proof."""
+    managed = {}
+    for landing in landings:
+        for binding, sch, pcb in landing.devices:
+            uuid = sch.uuid
+            if uuid != pcb.uuid or uuid in managed:
+                raise ValueError(f"DEVICE 保全 UNKNOWN：受管 UUID {uuid} 的生成落点不唯一（{landing.path}）")
+            managed[uuid] = landing.path, binding
+    if not managed:
+        return
+
+    documents = tuple(sorted(documents, key=lambda row: row[0]))
+    pcb_path, = (path for path, domain, _ in documents if domain == "PCB")
+
+    def rejected(uuid, host, cause):
+        page, _ = managed[uuid]
+        raise ValueError(f"DEVICE 保全 UNKNOWN：受管 UUID {uuid} 应属页 {page} 和 PCB {pcb_path}；"
+                         f"实际冲突宿主 {host}（{cause}）")
+
+    for path, domain, docs in documents:
+        for doc in docs:
+            head = doc[0][1]
+            uuid = head.get("uuid")
+            if (head["docType"] == "DEVICE" and type(uuid) is str and uuid in managed
+                    and path not in (managed[uuid][0], pcb_path)):
+                rejected(uuid, path, "额外 DEVICE 文档")
+
+        # A no-Designator instance can still make an explicit DEVICE claim.
+        # Do not treat arbitrary fields, plain display text, or old local
+        # library UUIDs as final claims. The intended instances were checked
+        # against their own references and library contents before this scan.
+        primary = next(doc for doc in docs if doc[0][1]["docType"] == domain)
+        properties_by_parent = properties(primary)
+        for header, body in primary:
+            if header["type"] != "COMPONENT" or type(body) is not dict:
+                continue
+            local = header["id"]
+            attrs = properties_by_parent.get(local, {})
+            native = body.get("attrs")
+            claims = (attrs.get("Device", {}).get("value"), *_device_preserve.other_instance_claims(native))
+            if domain == "PCB":
+                identity = tuple(native.get(key) if type(native) is dict else None
+                                 for key in ("Unique ID", "Channel ID"))
+            else:
+                identity = tuple(attrs.get(key, {}).get("value") for key in ("Unique ID", "Channel ID"))
+            for uuid in claims:
+                if type(uuid) is not str or uuid not in managed:
+                    continue
+                page, binding = managed[uuid]
+                if (path not in (page, pcb_path) or attrs.get("Designator", {}).get("value") != binding.ref
+                        or identity != (binding.uid, binding.channel)):
+                    rejected(uuid, path, f"实例 {local} 不属于该受管落点")
+                if domain == "PCB":
+                    # A PCB's actual inner identity is mandatory. An optional
+                    # outer cue may repeat it, but must never contradict it.
+                    for key, want in (("Unique ID", binding.uid), ("Channel ID", binding.channel)):
+                        if key in attrs and attrs[key].get("value") != want:
+                            rejected(uuid, path, f"实例 {local} 外置 {key} 与该受管落点不符")
+
+
 def verify_pages(root, landings):
     """Read actual saved pages against the pre-save placement, never rematching their members."""
     paths = {path.relative_to(root).as_posix(): path for path in native_files(root)
@@ -447,10 +508,11 @@ def verify_pages(root, landings):
     if paths.keys() != {page.path for page in landings}:
         raise ValueError("原理图交付页路径覆盖与生成落点不符")
     declared = _page_members(landings)
-    pcb = {}
+    pcb, documents = {}, []
     for landing in landings:
         try:
             docs = sections(paths[landing.path], "SCH_PAGE", saved=True, _exact_devices=bool(landing.devices))
+            documents.append((landing.path, "SCH_PAGE", docs))
             _verify_page(_sch_page(docs), landing, declared)
             if landing.devices:
                 _verify_devices(docs, "SCH_PAGE", {b.ref: (b, sch) for b, sch, _ in landing.devices})
@@ -461,7 +523,11 @@ def verify_pages(root, landings):
         boards = [path for path in native_files(root) if path.suffix.lower() == ".epcb2"]
         if len(boards) != 1:
             raise ValueError("DEVICE 保全 UNKNOWN（PCB）：交付缺少唯一 PCB 文档")
-        _verify_devices(sections(boards[0], "PCB", saved=True, _exact_devices=True), "PCB", pcb)
+        board, = boards
+        docs = sections(board, "PCB", saved=True, _exact_devices=True)
+        _verify_devices(docs, "PCB", pcb)
+        documents.append((board.relative_to(root).as_posix(), "PCB", docs))
+        _verify_device_hosts(documents, landings)
 
 
 _DEVICE_ESCAPES = str.maketrans({"|": r"\u007c", "\u0085": r"\u0085",
@@ -520,6 +586,8 @@ def materialize_with_pages(stage: Path, dest: Path, circuit, *, plan=None):
             raise ValueError("生成器文档包含无法写入的 Unicode 字符") from None
     landings = tuple(PageLanding(p.sheet, p.path, p.uuid, p.bindings, tuple(
         (b, sch_devices[b.ref][1], pcb_devices[b.ref][1]) for b in p.bindings)) for p in landings)
+    _verify_device_hosts(((relative.as_posix(), domain, docs)
+                          for relative, domain, docs, _, _ in documents), landings)
     shutil.copytree(stage, dest)
     for relative, content in outputs.items():
         (dest / relative).write_bytes(content)
