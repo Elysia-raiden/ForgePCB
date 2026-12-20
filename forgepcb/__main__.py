@@ -166,6 +166,12 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     if args.command == "circuit":
         from . import circuit_cli
         return circuit_cli.command(args)
+    if args.command == "native-files":
+        from . import native_files
+        files = native_files.NativeFileSet(args.entry[0], tuple(args.page), args.pcb[0])
+        report = (native_files.inspect(files) if args.identity is None
+                  else native_files.inspect_retained(files, identity_path=args.identity[0]))
+        return report.record()
     if args.command == "fabrication":
         from . import fabrication
         return fabrication.build(args)
@@ -242,6 +248,13 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     p.add_argument("--origin", type=Path, help="单独保存的工程锚点文件")
     p.add_argument("--pin", help="独立保存的可信工作区尾针，可用于拒绝历史回退")
     circuit_cli.add_parser(commands)
+    native = commands.add_parser("native-files", help="离线观察明确指定的嘉立创工程文件，不调用客户端")
+    native_actions = native.add_subparsers(dest="native_files_action", required=True)
+    n = native_actions.add_parser("inspect", help="只读列出文件、声明文档身份及未核领域")
+    n.add_argument("--entry", required=True, action="append", type=Path, help="工程根目录下唯一的 .eprj3")
+    n.add_argument("--page", required=True, action="append", type=Path, help="明确提供每一已声明 .esch2 页，可重复")
+    n.add_argument("--pcb", required=True, action="append", type=Path, help="明确提供唯一的 .epcb2")
+    n.add_argument("--identity", action="append", type=Path, help="独立留存的比对 JSON，不是授权")
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
     p.add_argument("--out", type=Path, required=True)
@@ -302,6 +315,9 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
         if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.command == "native-files" and (len(args.entry) != 1 or len(args.pcb) != 1
+                                             or len(args.identity or ()) > 1):
+        parser.error("native-files inspect 需要恰好一个 --entry 和 --pcb，以及至多一个 --identity")
     if args.command == "config" and args.config_action == "seed" and args.draft_only:
         return configuration_cli.run_seed_draft_only(args)
     if args.command == "workbench" and ((args.db is None) != (args.origin is None)
@@ -340,13 +356,15 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                               and data.get("status") in {"HOLD", "UNVERIFIED"}))
         if args.command == "circuit":
             code = circuit_cli.exit_code(args, data)
+        elif args.command == "native-files":
+            code = int(data["state"] != "OBSERVED")
         else:
             code = int(config_refused or data.get("status") in {"STALE", "FAIL", "UNKNOWN"}
                        or data.get("connectivity") == "FAIL" or "FAIL" in data.get("cross_checks", []))
     if args.command == "workbench" and code == 0:
         return 0
     # Machine-facing commands also work when redirected to a legacy Windows codepage.
-    line = json.dumps(data, ensure_ascii=args.command in ("config", "circuit", "workbench"), separators=(",", ":"))
+    line = json.dumps(data, ensure_ascii=args.command in ("config", "circuit", "workbench", "native-files"), separators=(",", ":"))
     print(line)
     if measure:
         print(json.dumps({"command": args.command, "exit": code, "input_file_bytes": size,
