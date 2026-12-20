@@ -119,7 +119,7 @@ def export(args):
         return report | evidence
 
 
-def _workbench(args):
+def _workbench(args, *, si3_authorize=None):
     from .configuration_service import ConfigurationService
     from .workbench_gui import launch
 
@@ -135,11 +135,12 @@ def _workbench(args):
         # Render the same independently pinned snapshot; do not reread it unpinned.
         return service, service.show(expected_pin=args.pin)
 
-    launch(open_service=open_service, initial=initial, open_initial=open_initial)
+    options = {"si3_authorize": si3_authorize} if si3_authorize is not None else {}
+    launch(open_service=open_service, initial=initial, open_initial=open_initial, **options)
     return {"status": "OK"}
 
 
-def execute(args):
+def execute(args, *, si3_authorize=None):
     if args.command == "control":
         from . import control
         return control.build(args,export)
@@ -147,9 +148,11 @@ def execute(args):
         from . import resources
         return resources.command(args)
     if args.command == "workbench":
-        return _workbench(args)
+        return _workbench(args, si3_authorize=si3_authorize) if si3_authorize is not None else _workbench(args)
     if args.command == "config":
         from . import configuration_cli
+        if si3_authorize is not None:
+            return configuration_cli.command(args, si3_authorize=si3_authorize)
         return configuration_cli.command(args)
     if args.command == "circuit":
         from . import circuit_cli
@@ -200,7 +203,7 @@ def execute(args):
     raise ValueError("未知命令")
 
 
-def main():
+def main(argv=None, *, si3_authorize=None):
     from . import circuit_cli, configuration_cli
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -285,7 +288,7 @@ def main():
             p.add_argument("--index", type=Path, help="可复用的本地 .forgeidx 文件")
         if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command == "workbench" and ((args.db is None) != (args.origin is None)
                                         or (args.pin is not None and args.db is None)):
         parser.error("工作台需一并指定 --db 和 --origin；--pin 只能用于显式打开工作区")
@@ -300,7 +303,7 @@ def main():
                 if measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
         if hasattr(args, "state") and args.state.suffix != ".forgepcb":
             raise ValueError("本地检查点文件必须使用 .forgepcb 扩展名")
-        data = execute(args)
+        data = execute(args) if si3_authorize is None else execute(args, si3_authorize=si3_authorize)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error,
             sqlite3.Error, subprocess.TimeoutExpired) as exc:
         data = {"status": "ERROR", "reason": str(exc)}
@@ -312,7 +315,9 @@ def main():
         code = 2
     else:
         config_refused = args.command == "config" and (data.get("can_confirm") is False
-                          or (args.config_action == "facts" and data.get("status") == "HOLD"))
+                          or (args.config_action == "facts" and data.get("status") == "HOLD")
+                          or (args.config_action == "results"
+                              and data.get("status") in {"HOLD", "UNVERIFIED"}))
         if args.command == "circuit":
             code = circuit_cli.exit_code(args, data)
         else:

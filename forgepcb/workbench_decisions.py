@@ -99,6 +99,62 @@ def milestone_direction_reader(*, authorize):
     return read
 
 
+def hosted_trigger_direction_reader(*, authorize):
+    """Read registered trigger originals through the same trusted direction service."""
+    from .logical_direction_triggers import read_triggers
+
+    if not callable(authorize):
+        raise TypeError("triggered direction reader requires an independent host callback")
+    return lambda service: read_triggers(service, authorize=authorize)
+
+
+def _trigger_projection(report, snapshot):
+    # Import locally so using the basic workbench does not require a trigger host.
+    try:
+        from .logical_direction_triggers import PeriodicProgress, TriggerFollowup
+    except ImportError:
+        return None
+    from .logical_continuation import Cut
+    from .logical_direction_review import Review
+
+    if type(report) is not TriggerFollowup:
+        return None
+    unknown = ("方向建议：未核 · 触发来源或当前授权未核。", False)
+    if (report.consumption_state != "UNVERIFIED_NO_CONSUMER_LEDGER"
+            or type(report.review) is not Review):
+        return unknown
+    progress, cut = report.periodic, report.progress_cut
+    review = report.review
+    progress_text = None
+    if progress is not None or cut is not None:
+        if (type(progress) is not PeriodicProgress or type(cut) is not Cut
+                or type(cut.generation) is not int
+                or (cut.project_id, cut.pin, cut.revision, cut.generation, cut.event_checkpoint) != _stamp(snapshot)
+                or progress.state not in ("WAITING", "DUE")
+                or any(type(x) is not int or x < 0 for x in
+                       (progress.effective_commits, progress.threshold, progress.completed_windows))
+                or progress.threshold == 0
+                or progress.completed_windows != progress.effective_commits // progress.threshold
+                or (progress.state == "DUE") != (progress.completed_windows > 0)):
+            return unknown
+        progress_text = (f"周期依据：同范围已核提交 {progress.effective_commits}，"
+                         f"阈值 {progress.threshold}，已达轮数 {progress.completed_windows}。")
+    if (report.state == "CURRENT" and report.reason == "verified_direction_triggers_recomputed"
+            and review.state in ("RECONSIDER", "RETAIN") and review.cut is not None):
+        rendered, scoped = _decision_projection("direction", review, snapshot)
+        if not scoped or cut is not None and cut != review.cut:
+            return unknown
+        return (rendered + "\n\n" + progress_text if progress_text else rendered, True)
+    if (report.state == "HOLD" and review.state == "HOLD" and review.cut is None
+            and progress_text and progress.state == "WAITING"
+            and report.reason == review.reason == "periodic_threshold_not_reached"
+            and all(flag is False for flag in (review.authorizes_adoption, review.authorizes_dispatch,
+                                                review.authorizes_release))
+            and not (review.goal_id or review.round_id or review.causes or review.options)):
+        return "方向建议：本轮尚未达到周期触发条件。\n" + progress_text, True
+    return unknown
+
+
 def _direction_review(report):
     from .logical_direction_review import Review
 
@@ -130,6 +186,9 @@ def _decision_projection(kind, report, snapshot):
             return f"{name}：未核 · 宿主未返回有效的接续结果。", False
         formatter, reasons = _format_continuation, report.reasons
     else:
+        trigger = _trigger_projection(report, snapshot)
+        if trigger is not None:
+            return trigger
         report = _direction_review(report)
         if (report is None or report.state not in ("RECONSIDER", "RETAIN", "REASSESS", "HOLD")
                 or any(flag is not False for flag in (report.authorizes_adoption, report.authorizes_dispatch,
@@ -152,7 +211,9 @@ def _decision_projection(kind, report, snapshot):
 class DecisionPage:
     """Scoped optional host readers. Opening or changing a tab never calls one."""
 
-    def __init__(self, app, pane, *, continuation_reader, direction_reader):
+    milestone_actions = None
+
+    def __init__(self, app, pane, *, continuation_reader, direction_reader, milestone_processing=None):
         self.app = app
         self.readers = {"continuation": continuation_reader, "direction": direction_reader}
         pane.rowconfigure(0, weight=0)
@@ -166,6 +227,11 @@ class DecisionPage:
             button.pack(side="left", padx=(0, 6))
             self.buttons[key] = button
         self.detail = app._text(pane, "decision_detail", row=1)
+        self.milestone_actions = None
+        if milestone_processing is not None:
+            from .workbench_consumption import MilestoneActions
+
+            self.milestone_actions = MilestoneActions(self, pane, milestone_processing)
         self.reset()
 
     def _write(self, message, *, kind=None):
@@ -173,6 +239,8 @@ class DecisionPage:
         self.app._write(self.detail, f"{_ADVISORY}{notice}\n\n{message}")
 
     def reset(self):
+        if self.milestone_actions is not None:
+            self.milestone_actions.reset()
         snapshot = self.app.snapshot
         for key, button in self.buttons.items():
             button.configure(state="normal" if snapshot is not None and self.app.service is not None

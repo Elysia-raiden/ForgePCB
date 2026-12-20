@@ -573,7 +573,9 @@ class Workbench:
     seed_started = False
     pending_seen_advance = False
 
-    def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None):
+    def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None,
+                 si3_authorize=None, milestone_processing=None):
+        self.si3_authorize = si3_authorize
         import tkinter as tk
         from tkinter import filedialog, ttk
 
@@ -614,7 +616,8 @@ class Workbench:
         self._build_results()
         self.decision_page = self._page("设计决策")
         self.decision_view = DecisionPage(self, self.decision_page, continuation_reader=continuation_reader,
-                                          direction_reader=direction_reader)
+                                          direction_reader=direction_reader,
+                                          milestone_processing=milestone_processing)
         self.status = tk.StringVar(value="请分别选择逻辑工程数据库和独立来源锚文件。")
         status_bar = ttk.Label(root, textvariable=self.status, wraplength=600, padding=(12, 8),
                                name="workbench_status")
@@ -744,8 +747,23 @@ class Workbench:
         ttk, tk, pane = self.ttk, self.tk, self.result_page
         pane.rowconfigure(0, weight=0)
         pane.rowconfigure(3, weight=1)
-        ttk.Label(pane, text="只读 · 独立历史与正式送审：未核").grid(
-            row=0, column=0, sticky="w", padx=8, pady=(6, 0))
+        evidence = ttk.Frame(pane, padding=(8, 5))
+        evidence.grid(row=0, column=0, sticky="ew")
+        evidence.columnconfigure(0, weight=1)
+        caption = ("只读 · SI3 独立来源待显式读取" if callable(self.si3_authorize)
+                   else "只读 · 独立历史与正式送审：未核")
+        ttk.Label(evidence, text=caption).grid(row=0, column=0, sticky="w")
+        if callable(self.si3_authorize):
+            self.si3_read_button = ttk.Button(evidence, name="read_si3", text="读取 SI3",
+                                               command=self.read_si3_results, state="disabled")
+            self.si3_read_button.grid(row=0, column=1, sticky="e", padx=(4, 0))
+            self.si3_choice = ttk.Combobox(evidence, name="si3_choice", state="disabled")
+            self.si3_choice.grid(row=1, column=0, sticky="ew")
+            self.si3_choice.bind("<<ComboboxSelected>>", self._si3_selection_changed)
+            self.si3_detail_button = ttk.Button(evidence, name="read_si3_detail", text="查所选详情",
+                                                 command=self.read_si3_detail, state="disabled")
+            self.si3_detail_button.grid(row=1, column=1, sticky="e", padx=(4, 0))
+            self.si3_targets = ()
         listing = ttk.Frame(pane, padding=(6, 4))
         listing.grid(row=1, column=0, sticky="ew")
         listing.columnconfigure(0, weight=1)
@@ -780,6 +798,7 @@ class Workbench:
         self.show_result_summary()
 
     def show_result_summary(self):
+        Workbench._clear_si3_choices(self)
         self.result_list.selection_clear(0, "end")
         self.result_object_button.configure(state="disabled")
         if hasattr(self, "result_facts_button"):
@@ -794,6 +813,7 @@ class Workbench:
         return None
 
     def select_result(self, _event=None):
+        Workbench._clear_si3_choices(self)
         row = self._selected_result()
         self.result_object_button.configure(state="normal" if row and row.target else "disabled")
         if hasattr(self, "result_facts_button"):
@@ -803,6 +823,50 @@ class Workbench:
             self._write(self.result_detail, self.result_summary)
         else:
             self._write(self.result_detail, f"{_result_scope(self.result_snapshot)}\n\n{row.detail}")
+
+    def _clear_si3_choices(self):
+        if hasattr(self, "si3_choice"):
+            self.si3_targets = ()
+            self.si3_choice.configure(values=(), state="disabled")
+            self.si3_choice.set("")
+            self.si3_detail_button.configure(state="disabled")
+            self.si3_read_button.configure(state="normal" if self.snapshot is not None else "disabled")
+
+    def _si3_selection_changed(self, _event=None):
+        self._write(self.result_detail, "已切换详情目标；此前结果已清除，请重新读取。")
+
+    def read_si3_results(self):
+        self._read_si3()
+
+    def read_si3_detail(self):
+        if hasattr(self, "si3_choice"):
+            index = self.si3_choice.current()
+            if 0 <= index < len(self.si3_targets):
+                self._read_si3(target=self.si3_targets[index])
+
+    def _read_si3(self, *, target=None):
+        from .workbench_si3 import choices, describe, label_for, read_exact
+
+        snapshot, service = self.snapshot, self.service
+        if snapshot is None or service is None or not callable(self.si3_authorize):
+            return
+        # A detail read only reauthorizes its one scope. Do not retain the
+        # old overview choices for other scopes through that read.
+        self._clear_si3_choices()
+        self._write(self.result_detail, "正在从独立宿主读取；旧结果已清除。")
+        reply = read_exact(service, snapshot, authorize=self.si3_authorize, target=target)
+        if service is not self.service or snapshot is not self.snapshot:
+            return
+        if reply.cut is None:
+            self._clear_si3_choices()
+        elif target is None:
+            self.si3_targets = choices(reply)
+            self.si3_choice.configure(values=tuple(map(label_for, self.si3_targets)),
+                                      state="readonly" if self.si3_targets else "disabled")
+            if self.si3_targets:
+                self.si3_choice.current(0)
+                self.si3_detail_button.configure(state="normal")
+        self._write(self.result_detail, describe(reply))
 
     def query_result_object(self):
         row, snapshot = self._selected_result(), self.result_snapshot
@@ -1524,7 +1588,8 @@ class Workbench:
             self._say("没有采用旧版或未核对的资料结果。")
 
 
-def launch(*, open_service, initial=None, open_initial=None, continuation_reader=None, direction_reader=None):
+def launch(*, open_service, initial=None, open_initial=None, continuation_reader=None, direction_reader=None,
+           si3_authorize=None, milestone_processing=None):
     """Show the local workbench. A normal close returns zero and emits no JSON."""
     try:
         import tkinter as tk
@@ -1534,7 +1599,9 @@ def launch(*, open_service, initial=None, open_initial=None, continuation_reader
         root = tk.Tk()
     except tk.TclError as error:
         raise RuntimeError("本机没有可用的 Tk 显示环境，无法打开工作台。") from error
-    app = Workbench(root, open_service, continuation_reader=continuation_reader, direction_reader=direction_reader)
+    app = Workbench(root, open_service, continuation_reader=continuation_reader,
+                    direction_reader=direction_reader, si3_authorize=si3_authorize,
+                    milestone_processing=milestone_processing)
     if initial is not None:
         app.open_workspace(*initial, opener=open_initial)
     root.mainloop()

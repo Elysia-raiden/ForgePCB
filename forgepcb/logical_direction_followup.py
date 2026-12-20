@@ -72,7 +72,7 @@ def _delivery_identity(store, grant):
              access.targets, access.protected_objects), canonical(asdict(grant.basis)), causes)
 
 
-def read_milestone(service: ConfigurationService, *, authorize) -> Followup:
+def read_milestone(service: ConfigurationService, *, authorize, final_authorize=None) -> Followup:
     """Recompute a current milestone at the genuine ConfigurationService.
 
     The existing trusted local host callback must return a P05 Access for the
@@ -83,8 +83,12 @@ def read_milestone(service: ConfigurationService, *, authorize) -> Followup:
     Seen, outstanding, acknowledged and resolved are all unverified.
     The host's final permission observation must be side-effect-free; after
     the shared storage/custody checks it may withhold, never grant new content.
+    A trusted composition may supply final_authorize to compare an additional
+    independent consent in the same terminal observation. It must still
+    return exactly the originally authorized raw P05 grant on this handle.
     """
-    if type(service) is not ConfigurationService or not callable(authorize):
+    if (type(service) is not ConfigurationService or not callable(authorize)
+            or (final_authorize is not None and not callable(final_authorize))):
         return _withheld("current_review_authority_unavailable")
     denied = None
     approved = None
@@ -147,7 +151,8 @@ def read_milestone(service: ConfigurationService, *, authorize) -> Followup:
             # This is the last external read: P05 terminal recovery and the
             # service custody checks already completed on this same handle.
             # Never call current() here: it rereads storage after authorize().
-            observed = _delivery_identity(store, authorize(store))
+            observe = authorize if final_authorize is None else final_authorize
+            observed = _delivery_identity(store, observe(store))
         except Exception:
             observed = None
         if approved is None or observed != approved:
