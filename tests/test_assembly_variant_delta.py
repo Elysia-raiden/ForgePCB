@@ -352,6 +352,136 @@ class AssemblyVariantDeltaTests(TestCase):
                 self.assertEqual(result["issues"], ({"side": "after", "reason": reason},))
                 self.assertEqual(result["changes"], ())
 
+    def test_same_candidate_direct_mpn_conflict_preserves_other_verified_deltas(self):
+        field = "Manufacturer Part"
+        roles = BASE_ROLES | {U: ("FIT", "hand", "T"), V: ("DNP", None, "B")}
+        old = self.fixture()
+        without_bottom = {uid: material for uid, material in MPNS.items() if uid != V}
+        for reversed_rows, single_export in product((False, True), repeat=2):
+            with self.subTest(reversed_rows=reversed_rows, single_export=single_export):
+                # The source values are ordinary native instance declarations,
+                # not attributed to the independently pinned dual export.
+                scene = self.fixture(name="later", reversed_rows=reversed_rows,
+                                     native_claims={("SCH_PAGE", V): ({}, {field: "LEFT"}, {}),
+                                                    ("PCB", V): ({field: "RIGHT"}, {}, {})},
+                                     native_poses=NATIVE_POSES | {V: (215, 50, 90, 2)},
+                                     intent={"roles": roles, "places": DESIGN_PLACES | {V: [215, 50, 90]}},
+                                     mpns={"sch": without_bottom | ({V: "LEFT"} if single_export else {}),
+                                           "pcb": without_bottom})
+                for first, last, side in ((old, scene, "after"), (scene, old, "before")):
+                    result = self.compare(first, last)
+                    self.assertEqual(result["status"], "MISMATCH")
+                    self.assertEqual(result["material_unknown"], (V,))
+                    self.assertEqual(result["engineering_changes"], ())
+                    self.assertEqual(result[side]["fingerprint"], scene[1].fingerprint)
+                    issues, = result["issues"]
+                    self.assertEqual({key: value for key, value in issues.items() if key != "sources"},
+                                     {"side": side, "reason": "saved_instance_material_cross_domain_mismatch",
+                                      "object_id": V, "field": field})
+                    owner = "record/" + V
+                    srcs = (
+                        ("SCH_PAGE", "s.esch2", owner + "/" + field, "ATTR", "instance_attr", "value", "LEFT"),
+                        ("PCB", "b.epcb2", owner, "COMPONENT", "inline_component", "attrs." + field, "RIGHT"),
+                    )
+                    for observed, (domain, path, record_id, kind, source, field_path, want) in zip(
+                            issues["sources"], srcs, strict=True):
+                        rows = (scene[0].root / path).read_text(encoding="utf-8").splitlines()
+                        line, payload = next((i, json.loads(body.removesuffix("|")))
+                                             for i, row in enumerate(rows, 1)
+                                             for hdr, body in (row.split("||", 1),)
+                                             if (json.loads(hdr)["type"], json.loads(hdr)["id"]) == (kind, record_id))
+                        self.assertEqual(payload["value"] if kind == "ATTR" else payload["attrs"][field], want)
+                        self.assertEqual(observed, dict(domain=domain, path=path, line=line, instance_id=owner,
+                                                       record_id=record_id, source=source, field_path=field_path,
+                                                       value=want))
+                    rows = {row["object_id"]: row for row in result["changes"]}
+                    was, now = ("before", "after") if side == "after" else ("after", "before")
+                    self.assertEqual(rows[U]["assembly"][now], {"state": "FIT", "installation": "hand"})
+                    self.assertEqual(rows[V]["assembly"][was], {"state": "FIT", "installation": "hand"})
+                    self.assertEqual(rows[V]["assembly"][now], {"state": "DNP", "installation": None})
+                    self.assertEqual((rows[V]["pose"][was]["rotation_mdeg"], rows[V]["pose"][now]["rotation_mdeg"]),
+                                     (270000, 90000))
+                    self.assertTrue(all(row["layer"] == "B" for row in rows[V]["pose"].values()))
+                    self.assertEqual(tuple(row["pin"] for row in rows[V]["physical_pads"]), ("01", "1"))
+
+    def test_missing_equal_unsupported_and_unrelated_native_material_do_not_create_comparability(self):
+        field = "Manufacturer Part"
+        left = {field: "LEFT"}
+        right = {field: "RIGHT"}
+        unreported = {W: MPNS[W]}
+        mpns = {"sch": unreported, "pcb": unreported}
+        roles = {"roles": BASE_ROLES | {V: ("DNP", None, "B")}}
+        left_only = {("SCH_PAGE", V): ({}, left, {})}
+        empty = self.fixture(mpns=mpns)
+        left_before = self.fixture(mpns=mpns, native_claims=left_only)
+        for label, old, claims in (
+                ("equal", empty, left_only | {("PCB", V): (left, {}, {})}),
+                ("one side missing", empty, left_only),
+                ("null", empty, left_only | {("PCB", V): ({field: None}, {}, {})}),
+                ("empty", empty, left_only | {("PCB", V): ({}, {field: ""}, {})}),
+                ("whitespace", empty, left_only | {("PCB", V): ({field: "  "}, {}, {})}),
+                ("padded", empty, left_only | {("PCB", V): ({field: " RIGHT "}, {}, {})}),
+                ("library-only", empty, left_only | {("PCB", V): ({}, {}, right)}),
+                ("different UID same candidate", empty, left_only | {("PCB", U): (right, {}, {})}),
+                ("same UID two candidates", left_before, {("PCB", V): (right, {}, {})})):
+            with self.subTest(label=label):
+                scene = self.fixture(name="later", native_claims=claims, mpns=mpns, intent=roles)
+                out = self.compare(old, scene)
+                self.assertEqual((out["status"], out["material_unknown"], out["issues"], out["engineering_changes"]),
+                                 ("UNKNOWN", tuple(sorted((U, V))), (), ()))
+                self.assertEqual(out["changes"][0]["assembly"]["after"]["state"], "DNP")
+
+    def test_direct_mpn_conflict_coexists_with_separate_proven_change_and_missing_coverage(self):
+        field = "Manufacturer Part"
+        old = self.fixture()
+        newer = self.fixture(name="later", refs={U: "R2", V: "R1", W: "TP1"},
+                             native_claims={("SCH_PAGE", V): ({}, {field: "LEFT"}, {}),
+                                            ("PCB", V): ({field: "RIGHT"}, {}, {})},
+                             mpns={"sch": {U: "verified replacement"}, "pcb": {U: "verified replacement"}})
+        report = self.compare(old, newer)
+        self.assertEqual(report["status"], "MISMATCH")
+        self.assertEqual(report["material_unknown"], tuple(sorted((V, W))))
+        self.assertEqual(report["engineering_changes"], ({"object_id": U, "kind": "manufacturer_part_changed"},))
+        issue, = report["issues"]
+        self.assertEqual((issue["object_id"], issue["side"]), (V, "after"))
+        self.assertEqual(report["changes"], (
+            {"object_id": V, "designator": {"before": "R2", "after": "R1"}},
+            {"object_id": U, "designator": {"before": "R1", "after": "R2"}},
+        ))
+
+    def test_material_rows_use_pinned_bytes_at_the_actual_parse(self):
+        field = "Manufacturer Part"
+        claims = {("SCH_PAGE", V): ({}, {field: "LEFT"}, {}), ("PCB", V): ({field: "LEFT"}, {}, {})}
+        mpns = {"sch": {}, "pcb": {}}
+        old, new = self.fixture(mpns=mpns), self.fixture(name="later", mpns=mpns, native_claims=claims)
+        path = new[0].root / "s.esch2"
+        original = path.read_bytes()
+        drifted = original.replace(b'"LEFT"', b'"DRFT"', 1)
+        self.assertEqual(len(drifted), len(original))
+        self.assertNotEqual(drifted, original)
+        read_bytes = Path.read_bytes
+        verify_delivery = variant.build_binding.verify_delivery
+        ready = False
+        substitutions = []
+
+        def verified(root, *args):
+            nonlocal ready
+            verify_delivery(root, *args)
+            ready = root == new[0].root
+
+        def read_file(chosen):
+            if ready and chosen == path and not substitutions:
+                substitutions.append(chosen)
+                return drifted
+            return read_bytes(chosen)
+
+        with patch.object(Path, "read_bytes", read_file), patch.object(variant.build_binding, "verify_delivery", verified):
+            report = self.compare(old, new)
+        self.assertEqual(substitutions, [path])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual((report["status"], report["issues"], report["changes"]),
+                         ("UNKNOWN", ({"side": "after", "reason": "saved_delivery_or_pad_evidence_unverified"},), ()))
+
     def test_explicit_empty_and_null_do_not_resurrect_old_material_from_a_current_seal(self):
         material = {"Manufacturer Part": MPNS[V]}
         before = self.fixture(native_claims={(side, V): (material, {}, {}) for side in ("SCH_PAGE", "PCB")})

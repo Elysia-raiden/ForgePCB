@@ -49,6 +49,15 @@ class _Owner:
     uid: str
 
 
+@dataclass(frozen=True)
+class _SavedMaterialBytes:
+    raw: bytes
+
+    def read_text(self, *, encoding):
+        # Reuse the saved-record parser on the bytes checked against the capture.
+        return self.raw.decode(encoding)
+
+
 class _Gap(ValueError):
     def __init__(self, reason, status="UNKNOWN"):
         self.reason, self.status = reason, status
@@ -150,7 +159,9 @@ def _declared_parts(design, netlists, footprints):
 def _check_instance_material(root, files, netlists):
     # Only actual instance declarations and material IDs in their bound
     # DEVICE matter. Library display/default Value and names are not identity.
-    cleared_material = {"Value": set(), "Manufacturer Part": set()}
+    field_mpn = "Manufacturer Part"
+    cleared_material = {"Value": set(), field_mpn: set()}
+    direct = {"SCH_PAGE": {}, "PCB": {}}
     scopes = {".esch2": ("SCH_PAGE", netlists[0]), ".epcb2": ("PCB", netlists[1])}
     for key in files:
         scope = scopes.get(Path(key).suffix.lower())
@@ -158,15 +169,31 @@ def _check_instance_material(root, files, netlists):
             continue
         domain, parts = scope
         by_ref = {p.ref: (uid, p) for uid, p in parts.items()}
-        docs = emit.sections(root / key, domain, saved=True)
-        page = next(doc for doc in docs if doc[0][1]["docType"] == domain)
-        instances = {head["id"]: body["attrs"] for head, body in page if head["type"] == "COMPONENT"}
+        raw = native_poses._saved_bytes(root, files, key)
+        docs = emit.sections(_SavedMaterialBytes(raw), domain, saved=True)
+        offset = 0
+        for page in docs:
+            if page[0][1]["docType"] == domain:
+                break
+            offset += len(page)
+        instances, external_mpn = {}, {}
+        for line, (head, body) in enumerate(page, offset + 1):
+            if head["type"] == "COMPONENT":
+                instances[head["id"]] = (line, body["attrs"])
+            elif head["type"] == "ATTR" and body and body.get("key") == field_mpn and body.get("parentId"):
+                external_mpn[body["parentId"]] = (line, head["id"])
         devices = {doc[0][1]["uuid"]: doc for doc in docs if doc[0][1]["docType"] == "DEVICE"}
         for owner, attrs in emit.properties(page).items():
             if "Designator" not in attrs:
                 continue
-            native = instances[owner]
+            line, native = instances[owner]
             uid, part = by_ref[attrs["Designator"]["value"]]
+            # Keep the delivery binding on this exact read. A display ref is
+            # only a locator; the original instance must have the same UID.
+            saved_uid = attrs["Unique ID"]["value"] if domain == "SCH_PAGE" else native["Unique ID"]
+            _require(saved_uid == uid and ("Unique ID" not in attrs or attrs["Unique ID"]["value"] == uid)
+                     and ("Unique ID" not in native or native["Unique ID"] == uid),
+                     "saved_delivery_or_pad_evidence_unverified")
             observed = part.attrs
             library, = (body["attributes"] for head, body in devices[attrs["Device"]["value"]]
                         if head["type"] == "META")
@@ -191,7 +218,26 @@ def _check_instance_material(root, files, netlists):
                     # concrete same-domain source for this field can resolve
                     # it; neither the export nor a library default Value can.
                     cleared_material[field].add(uid)
-    return cleared_material
+            # The same-domain guards above already assert that concrete
+            # declarations agree. The comparison uses only a direct source,
+            # never a library default or a value backfilled from the export.
+            inline = native.get(field_mpn)
+            outer = attrs.get(field_mpn, {}).get("value")
+            if _label(inline):
+                location = dict(line=line, record_id=owner, source="inline_component",
+                                field_path="attrs." + field_mpn, value=inline)
+            elif _label(outer):
+                attr_line, attr_id = external_mpn[owner]
+                location = dict(line=attr_line, record_id=attr_id, source="instance_attr",
+                                field_path="value", value=outer)
+            else:
+                continue
+            direct[domain][uid] = dict(domain=domain, path=key, instance_id=owner, **location)
+    sch, pcb = direct["SCH_PAGE"], direct["PCB"]
+    conflicts = tuple({"reason": "saved_instance_material_cross_domain_mismatch", "object_id": uid,
+                       "field": field_mpn, "sources": (sch[uid], pcb[uid])}
+                      for uid in sorted(sch.keys() & pcb.keys()) if sch[uid]["value"] != pcb[uid]["value"])
+    return cleared_material, conflicts
 
 
 def _native(candidate, anchors, export, netlists, plan, footprints):
@@ -209,7 +255,7 @@ def _native(candidate, anchors, export, netlists, plan, footprints):
     _require(pcb_id == anchors.pcb_id, "saved_board_identity_mismatch", "MISMATCH")
     indexed = {item["designator"]: _Owner(item["designator"], item["object_id"]) for item in plan["items"]}
     build_binding.verify_delivery(root, indexed, footprints)
-    cleared_material = _check_instance_material(root, files, netlists)
+    cleared_material, conflicts = _check_instance_material(root, files, netlists)
     try:
         fabrication._verify_saved_assembly(root, files, root / saved_board, export, plan, *netlists)
     except _ERROR:
@@ -218,12 +264,12 @@ def _native(candidate, anchors, export, netlists, plan, footprints):
     records = native_poses._read_saved(raw, pcb_id).project(poses=False)
     poses = {uid: pose for uid, pose in native_poses._saved(records).values()}
     pads = pour_evidence._native_pads(records, raw, netlists)
-    return files, poses, pads, cleared_material
+    return files, poses, pads, cleared_material, conflicts
 
 
 def _capture(candidate, anchors, bound):
     export, netlists, plan, footprints, parts = bound
-    files, poses, pads, cleared_material = _native(candidate, anchors, export, netlists, plan, footprints)
+    files, poses, pads, cleared_material, conflicts = _native(candidate, anchors, export, netlists, plan, footprints)
     items = {item["object_id"]: item for item in plan["items"]}
     with localcontext() as ctx:
         ctx.prec = 48
@@ -235,7 +281,7 @@ def _capture(candidate, anchors, bound):
                 expected = (pins[pin], layer, *build_routing._placed(component, shape))
                 _require(pads.get((uid, pin)) == expected, "saved_pad_vs_independent_design_mismatch", "MISMATCH")
     _require(project.snapshot(Path(candidate.root)) == files, "original_changed_during_read")
-    return items, parts, poses, pads, cleared_material, files
+    return items, parts, poses, pads, cleared_material, conflicts, files
 
 
 def _mil(value):
@@ -271,8 +317,8 @@ def _state(item):
 
 
 def _changes(before, after):
-    old_items, old_parts, old_poses, old_pads, old_cleared, _ = before
-    new_items, new_parts, new_poses, new_pads, new_cleared, _ = after
+    old_items, old_parts, old_poses, old_pads, old_cleared, _, _ = before
+    new_items, new_parts, new_poses, new_pads, new_cleared, _, _ = after
     cleared_value = old_cleared["Value"] | new_cleared["Value"]
     cleared_mpn = old_cleared["Manufacturer Part"] | new_cleared["Manufacturer Part"]
     changes, engineering, material_unknown = [], [], []
@@ -333,7 +379,9 @@ def compare(before: Candidate, after: Candidate, *, before_anchors: Anchors | No
     Omitted optional native MPN/Value fields permit the legacy export-level
     comparison only. An explicit unresolved native clear does not get that
     fallback and places the affected UID in material_unknown, independently
-    of its assembly, pose and pad changes.
+    of its assembly, pose and pad changes. Different explicit saved SCH and
+    PCB MPNs on one admitted UID/candidate are reported without selecting a
+    material or converting that conflict into a replacement between variants.
     """
     report = dict(status="UNKNOWN", scope="assembly_variant_delta", coordinates=None, changes=(),
                   engineering_changes=(), material_unknown=(), issues=(), authorizes_manufacturing=False,
@@ -368,10 +416,12 @@ def compare(before: Candidate, after: Candidate, *, before_anchors: Anchors | No
         if not unchanged:
             return report | {"issues": ({"side": side, "reason": "original_changed_during_read"},)}
     changes, engineering, material_unknown = _changes(*captured)
-    status = ("ENGINEERING_CHANGE" if engineering else "UNKNOWN" if material_unknown else
+    issues = tuple({"side": side, **issue} for (side, _, _), capture in zip(versions, captured, strict=True)
+                   for issue in capture[-2])
+    status = ("MISMATCH" if issues else "ENGINEERING_CHANGE" if engineering else "UNKNOWN" if material_unknown else
               "CHANGED" if any(set(row) - {"object_id", "designator"} for row in changes) else "MATCH")
     return report | dict(status=status, before={"fingerprint": before_anchors.fingerprint,
                                                "variant": before_anchors.variant},
                          after={"fingerprint": after_anchors.fingerprint, "variant": after_anchors.variant},
                          coordinates=dict(_COORDINATES), changes=changes, engineering_changes=engineering,
-                         material_unknown=material_unknown)
+                         material_unknown=material_unknown, issues=issues)

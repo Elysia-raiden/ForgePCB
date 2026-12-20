@@ -67,14 +67,16 @@ class VariantTableImpactTests(unittest.TestCase):
         self.count = 0
 
     def make(self, *, name="before", roles=MACHINE, rotate=None, reorder=False, native_reorder=False,
-             mpns=None, claims=None, project_id="independent engineering project"):
+             mpns=None, side_mpns=None, claims=None, refs=native.REFS,
+             project_id="independent engineering project"):
         source_pos = native.NATIVE_POSES.copy()
         places = native.DESIGN_PLACES.copy()
         if rotate is not None:
             x,y,_,layer = source_pos[V]
             source_pos[V], places[V] = (x,y,rotate,layer), [x,y,rotate]
-        scoped_material = None if mpns is None else dict.fromkeys(("sch","pcb"), mpns)
-        candidate, anchors = self.fixture.fixture(name=name, intent={"roles":roles, "places":places},
+        scoped_material = side_mpns if side_mpns is not None else (
+            None if mpns is None else dict.fromkeys(("sch","pcb"), mpns))
+        candidate, anchors = self.fixture.fixture(name=name, refs=refs, intent={"roles":roles, "places":places},
             native_poses=source_pos, reversed_rows=native_reorder, mpns=scoped_material, native_claims=claims,
             project_id=project_id)
         design = json.loads(candidate.design)
@@ -321,3 +323,105 @@ class VariantTableImpactTests(unittest.TestCase):
         result, rows = self.audit(left,(swapped,right[1]))
         self.assertEqual(result.status,"MISMATCH")
         self.assertTrue(all(row.after.reason=="intent_digest_mismatch" for row in rows.values()))
+
+    @staticmethod
+    def direct_claims(sch, pcb, *, uid=V):
+        return ({("SCH_PAGE",uid): ({},{"Manufacturer Part":sch},{})} if sch is not None else {}) | (
+                 {("PCB",uid): ({"Manufacturer Part":pcb},{},{})} if pcb is not None else {})
+
+    def test_same_bound_bom_bytes_do_not_hide_direct_same_save_conflict(self):
+        stable = native.MPNS | {V:None}
+        left = self.make(roles=native.BASE_ROLES, mpns=stable)
+        for sch, pcb, only_sch in (("LEFT","RIGHT",False), ("LEFT","RIGHT",True),
+                                    ("LEFT","LEFT",False), ("LEFT",None,False)):
+            with self.subTest(sch=sch, pcb=pcb, only_sch=only_sch):
+                right = self.make(name="dnp", roles=native.BASE_ROLES | {V:("DNP",None,"B")},
+                                  side_mpns={"sch":stable | ({V:sch} if only_sch else {}),
+                                             "pcb":stable}, claims=self.direct_claims(sch,pcb))
+                self.assertEqual(left[0].tables, right[0].tables)
+                report, matrix = self.audit(left,right)
+                direct_conflict = pcb == "RIGHT"
+                self.assertEqual(report.status, "MISMATCH" if direct_conflict else "REVIEW")
+                bom = matrix["bom.tsv"]
+                self.assertEqual((bom.before.status,bom.after.status,bom.byte_relation,bom.prior_use),
+                                 ("MATCH","MATCH","SAME","RECHECK"))
+                self.assertEqual("material_conflict" in bom.impact, direct_conflict)
+                if not direct_conflict:
+                    self.assertEqual(bom.impact,("material_unverified",))
+                for row in (matrix[name] for name in WHOLE if name != "bom.tsv"):
+                    self.assertEqual((row.prior_use,row.impact),("MATCH",()))
+                for value in ("LEFT","RIGHT","Manufacturer Part"):
+                    self.assertNotIn(value,self.protected(report,left,right))
+                if direct_conflict:
+                    delta = self.fixture.compare((left[0].candidate,left[1].anchors),
+                                                 (right[0].candidate,right[1].anchors))
+                    change, = delta["changes"]
+                    self.assertEqual(change["assembly"]["after"]["state"],"DNP")
+
+    def test_conflict_cannot_cross_a_bom_side_or_position_only_permission(self):
+        blank = native.MPNS | {V:None}
+        previous = self.make(mpns=blank)
+        current = self.make(name="hand-with-direct-conflict", mpns=blank, roles=native.BASE_ROLES,
+                            claims=self.direct_claims("LEFT","RIGHT"))
+        result, rows = self.audit(previous,current)
+        self.assertEqual(result.status,"MISMATCH")
+        self.assertIn("material_conflict",rows["bom.tsv"].impact)
+        self.assertEqual(rows["assembly-bom.tsv"].impact,
+                         ("machine_membership_changed","material_unverified"))
+        self.assertEqual(rows["assembly-bom.tsv"].prior_use,"STALE")
+        self.assertEqual(rows["assembly-positions.tsv"].impact,("machine_membership_changed",))
+        for names in (POS,("positions.tsv",),("bom.tsv","positions.tsv")):
+            limited = lambda pair: (pair[0],replace(pair[1],tables=names))
+            report, matrix = self.audit(limited(previous),limited(current))
+            if "bom.tsv" in names:
+                self.assertEqual(report.status,"MISMATCH")
+                self.assertIn("material_conflict",matrix["bom.tsv"].impact)
+            else:
+                self.assertEqual(report.status,"REVIEW" if len(names) == 2 else "MATCH")
+                self.assertTrue(all("material_conflict" not in r.impact for r in matrix.values()))
+
+        earlier = self.make(name="machine-with-direct-conflict", mpns=blank,
+                            claims=self.direct_claims("LEFT","RIGHT"))
+        later = self.make(name="hand-no-direct-conflict", mpns=blank, roles=native.BASE_ROLES)
+        positions_only = lambda pair: (pair[0],replace(pair[1],tables=("positions.tsv",)))
+        self.assertEqual(self.audit(positions_only(previous),positions_only(current))[0],
+                         self.audit(positions_only(previous),positions_only(later))[0])
+        _, both = self.audit(earlier,later)
+        self.assertIn("material_conflict",both["assembly-bom.tsv"].impact)
+        self.assertEqual(both["assembly-bom.tsv"].prior_use,"STALE")
+
+    def test_conflict_keeps_known_bottom_pose_when_other_report_is_missing_or_stale(self):
+        blank = native.MPNS | {V:None}
+        left = self.make(mpns=blank)
+        right = self.make(name="bottom-moved", rotate=90, native_reorder=True, mpns=blank,
+                          claims=self.direct_claims("LEFT","RIGHT"))
+        initial, coverage = self.audit(left, right)
+        self.assertEqual(initial.status,"MISMATCH")
+        physical = ("physical_pad_projection_changed", "pose_changed")
+        for name in POS:
+            self.assertEqual(coverage[name].impact,physical)
+            self.assertEqual(coverage[name].byte_relation,"DIFFERENT")
+        for supplied, digest, reason in ((None,right[1].report_sha256,"missing_report_binding"),
+                                          (left[0].report,left[1].report_sha256,"candidate_version_mismatch")):
+            with self.subTest(reason=reason):
+                current = (replace(right[0],report=supplied),replace(right[1],report_sha256=digest))
+                result, matrix = self.audit(left,current)
+                self.assertEqual(result.status,"MISMATCH")
+                self.assertIn("material_conflict",matrix["bom.tsv"].impact)
+                self.assertEqual(matrix["bom.tsv"].byte_relation,"UNKNOWN")
+                for name in POS:
+                    self.assertEqual(matrix[name].after.reason,reason)
+                    self.assertEqual(matrix[name].impact,physical)
+                    self.assertEqual(matrix[name].prior_use,"STALE")
+
+    def test_reused_display_designator_does_not_join_material_across_uid_or_version(self):
+        names = native.REFS | {U:native.REFS[V], V:native.REFS[U]}
+        blank = native.MPNS | {U:None,V:None}
+        earlier = self.make(mpns=blank, claims=self.direct_claims("LEFT",None))
+        current = self.make(name="renumber", refs=names, mpns=blank,
+                            claims=self.direct_claims(None,"RIGHT",uid=U))
+        report, matrix = self.audit(earlier,current)
+        self.assertEqual(report.status,"REVIEW")
+        self.assertIn("designator_changed",matrix["bom.tsv"].impact)
+        self.assertIn("material_unverified",matrix["bom.tsv"].impact)
+        self.assertTrue(all("material_conflict" not in r.impact for r in matrix.values()))

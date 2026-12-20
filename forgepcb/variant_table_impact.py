@@ -13,6 +13,7 @@ from . import assembly_plan, assembly_reconcile, assembly_variant_delta, nets
 
 _TABLES = ("bom.tsv", "positions.tsv", "assembly-bom.tsv", "assembly-positions.tsv")
 _MISSING = {"missing_table_binding", "missing_table", "invalid_table_input"}
+_CROSS_DOMAIN_MATERIAL = "saved_instance_material_cross_domain_mismatch"
 _ERRORS = (ValueError, TypeError, KeyError, AttributeError, OSError, ArithmeticError, RecursionError)
 
 
@@ -194,6 +195,22 @@ def _covered(name, items):
             if not name.startswith("assembly-") or item["included"]}
 
 
+def _material_conflicts(delta):
+    # The native comparator alone admits conflicts and keeps raw values and
+    # locators. Downstream only needs the exact side and stable identity.
+    result = {"before": set(), "after": set()}
+    issues = delta["issues"]
+    other_mismatch = delta["status"] == "MISMATCH" and not issues
+    for issue in issues:
+        side, uid = issue.get("side"), issue.get("object_id")
+        if (issue.get("reason") == _CROSS_DOMAIN_MATERIAL and issue.get("field") == "Manufacturer Part"
+                and side in result and type(uid) is str and uid):
+            result[side].add(uid)
+        elif delta["status"] == "MISMATCH":
+            other_mismatch = True
+    return result, other_mismatch
+
+
 def _impact(name, delta, before, after):
     if delta.get("coordinates") is None or before is None or after is None:
         return (), False
@@ -256,7 +273,9 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
     prior_use concerns the exact old table, not equivalence of unbound rows.
     NOT_CURRENT_BYTES does not claim a semantic defect, e.g. for row reorder.
     BOM manufacturer part identity is not attested by that table contract;
-    independent material changes or gaps require review even with equal bytes.
+    independent material changes, conflicts or gaps require review even with
+    equal bytes. A direct native conflict is disclosed only for the authorized
+    BOM that covers that stable UID on the affected version side.
     """
     authority = _authority(authorize)
     if authority is None or not _scope(authority):
@@ -293,9 +312,14 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
         return withdrawn()
     new, new_bytes, new_plan = _reconcile(after, authority.after, names)
     comparable = delta.get("coordinates") is not None
+    material_conflicts, other_mismatch = _material_conflicts(delta)
     rows = []
     for name in names:
         impact, stale = _impact(name, delta, old_plan, new_plan)
+        if name.endswith("bom.tsv") and any(
+                plan is not None and material_conflicts[side].intersection(_covered(name, plan))
+                for side, plan in (("before", old_plan), ("after", new_plan))):
+            impact = tuple(sorted((*impact, "material_conflict")))
         relation = "UNKNOWN"
         if comparable and name in old_bytes and name in new_bytes:
             relation = "SAME" if old_bytes[name] == new_bytes[name] else "DIFFERENT"
@@ -303,7 +327,7 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
         if comparable and old[name].status == "MATCH":
             if stale:
                 prior = "STALE"
-            elif {"material_changed", "material_unverified"}.intersection(impact):
+            elif {"material_changed", "material_conflict", "material_unverified"}.intersection(impact):
                 prior = "RECHECK"
             elif relation == "DIFFERENT":
                 prior = "NOT_CURRENT_BYTES"
@@ -313,7 +337,8 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
                 prior = "RECHECK"
         rows.append(Table(name, old[name], new[name], relation, prior, impact))
     checks = {check.status for row in rows for check in (row.before, row.after)}
-    status = ("MISMATCH" if "MISMATCH" in checks or delta["status"] == "MISMATCH"
+    scoped_conflict = any("material_conflict" in row.impact for row in rows)
+    status = ("MISMATCH" if "MISMATCH" in checks or other_mismatch or scoped_conflict
               else "UNKNOWN" if "UNKNOWN" in checks or not comparable
               else "REVIEW" if any(row.prior_use != "MATCH" for row in rows) else "MATCH")
     report = Report(status, tuple(rows), None if comparable else "candidate_comparison_unverified")
