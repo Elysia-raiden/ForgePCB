@@ -280,6 +280,7 @@ finally:
         except tk.TclError as error:
             self.display_unavailable(error)
         else:
+            probe.update_idletasks()  # Let ttk finish its pending theme setup before destroy.
             probe.destroy()
 
         with TemporaryDirectory() as directory:

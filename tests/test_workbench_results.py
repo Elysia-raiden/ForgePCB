@@ -64,6 +64,8 @@ class _UnmappedResults(Workbench):
         self.snapshot_unavailable = None
         self.rejected_pin = None
         self.draft = _draft_from_configuration(self.snapshot["configuration"])
+        self.options = {port: tuple(row["instances"])
+                        for port, row in (self.draft or {}).get("requirements", {}).get("ports", {}).items()}
         self.dirty_form = False
         self.pending = self.candidate = self.preview_result = None
         self.port, self.check, self.query_target_value = _Value("console"), _Value("timing"), _Value("configuration")

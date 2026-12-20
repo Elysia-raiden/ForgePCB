@@ -311,7 +311,8 @@ def main():
         size = None
         code = 2
     else:
-        config_refused = args.command == "config" and data.get("can_confirm") is False
+        config_refused = args.command == "config" and (data.get("can_confirm") is False
+                          or (args.config_action == "facts" and data.get("status") == "HOLD"))
         if args.command == "circuit":
             code = circuit_cli.exit_code(args, data)
         else:

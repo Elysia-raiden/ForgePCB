@@ -13,6 +13,7 @@ import sqlite3
 from typing import NotRequired, TypedDict
 
 from .configuration_changes import ChangeCursor, ChangePage, ChangePull, changes_for_service
+from .configuration_seed import ConfigurationSeed
 from .project import canonical, digest
 
 
@@ -406,7 +407,9 @@ class ConfigurationService:
             Review("HOLD", "workspace_binding_unavailable"),
         )
 
-    def _operate_with_current_read_authority(self, authorize, project, unavailable):
+    def _operate_with_current_read_authority(self, authorize, project, unavailable, *, finalize=None):
+        # Optional host-only delivery check on this same open read handle.
+        # It runs after the projection's storage reads and final custody check.
         try:
             database_at_open = self.database_path.stat()
             with self._workspace() as workspace:
@@ -424,7 +427,7 @@ class ConfigurationService:
                 if (not os.path.samestat(database_at_open, self.database_path.stat())
                         or _anchor(self.origin_path) != self.workspace_origin):
                     return unavailable
-                return result
+                return result if finalize is None else finalize(workspace, result)
         except (OSError, ValueError, sqlite3.Error):
             return unavailable
 
@@ -455,6 +458,14 @@ class ConfigurationService:
         """Read only committed scoped changes; pagination never acknowledges them."""
         return changes_for_service(self, expected_pin=expected_pin, scope=scope,
                                    since=since, page=page, limit=limit)
+
+    def seed(self, *, expected_pin: str) -> ConfigurationSeed:
+        """Read the independently registered draft suggestion at this exact pin."""
+        from .configuration_seed import read
+
+        if type(expected_pin) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected_pin):
+            raise ValueError("从工程开始须给出可信工作区尾针")
+        return read(self._recover(expected_pin))
 
     def preview(self, draft: dict, *, expected_pin: str | None = None) -> ConfigurationCandidate:
         return _preview(self._recover(expected_pin), draft)

@@ -7,6 +7,7 @@ from .transactions import WorkspacePinMismatch
 
 _NAMES = {"continuation": "任务接续", "direction": "方向建议"}
 _ADVISORY = "只读。接续与建议均不授权采用、派发或送审。"
+_CONSUMPTION = "处理状态：未核。没有可验证的处理台账，不能判断是否已读、待处理或已解决。"
 _STATES = {
     "CONTEXT": "已取得接续上下文", "REASSESS": "需要重新评估", "HOLD": "待核",
     "RECONSIDER": "建议重新比较", "RETAIN": "建议保留现状",
@@ -81,6 +82,43 @@ def _format_direction(report):
     return lines
 
 
+def milestone_direction_reader(*, authorize):
+    """Adapt an existing independent host to Workbench's explicit-read lane.
+
+    This does not construct a grant, consult GUI input, or mark anything read.
+    Do not install it in a workbench without that independent host.
+    """
+    from .logical_direction_followup import read_milestone
+
+    if not callable(authorize):
+        raise TypeError("milestone direction reader requires an independent host callback")
+
+    def read(service):
+        return read_milestone(service, authorize=authorize)
+
+    return read
+
+
+def _direction_review(report):
+    from .logical_direction_review import Review
+
+    if type(report) is Review:
+        return report
+    from .logical_direction_followup import Followup
+
+    if (type(report) is not Followup or report.consumption_state != "UNVERIFIED_NO_CONSUMER_LEDGER"
+            or type(review := report.review) is not Review):
+        return None
+    if report.state == "CURRENT":
+        if (report.reason == "verified_milestone_recomputed" and review.cut is not None
+                and review.state in ("RECONSIDER", "RETAIN")):
+            return review
+    elif report.state in ("HOLD", "REASSESS"):
+        if review.state == report.state and review.cut is None:
+            return review  # Only the existing unbound diagnostic can be rendered.
+    return None
+
+
 def _decision_projection(kind, report, snapshot):
     """Return display text and whether it contains verified, scoped host material."""
     from .logical_continuation import Cut
@@ -92,8 +130,8 @@ def _decision_projection(kind, report, snapshot):
             return f"{name}：未核 · 宿主未返回有效的接续结果。", False
         formatter, reasons = _format_continuation, report.reasons
     else:
-        from .logical_direction_review import Review
-        if (type(report) is not Review or report.state not in ("RECONSIDER", "RETAIN", "REASSESS", "HOLD")
+        report = _direction_review(report)
+        if (report is None or report.state not in ("RECONSIDER", "RETAIN", "REASSESS", "HOLD")
                 or any(flag is not False for flag in (report.authorizes_adoption, report.authorizes_dispatch,
                                                        report.authorizes_release))):
             return f"{name}：未核 · 宿主未返回有效的只读建议。", False
@@ -130,8 +168,9 @@ class DecisionPage:
         self.detail = app._text(pane, "decision_detail", row=1)
         self.reset()
 
-    def _write(self, message):
-        self.app._write(self.detail, f"{_ADVISORY}\n\n{message}")
+    def _write(self, message, *, kind=None):
+        notice = f"\n\n{_CONSUMPTION}" if kind == "direction" else ""
+        self.app._write(self.detail, f"{_ADVISORY}{notice}\n\n{message}")
 
     def reset(self):
         snapshot = self.app.snapshot
@@ -177,7 +216,7 @@ class DecisionPage:
         if snapshot is None or service is None or not callable(reader):
             self.reset()
             return
-        self._write(f"{name}：读取中 · 尚未核。")
+        self._write(f"{name}：读取中 · 尚未核。", kind=kind)
         if not self._check_window_pin(service, snapshot):
             return
         # The provider, not show(), rechecks this lane's independent current
@@ -203,4 +242,4 @@ class DecisionPage:
             # No material will be displayed. Diagnose a known moved window
             # even when a fail-closed provider returned no cut or raised.
             return
-        self._write(text)
+        self._write(text, kind=kind)

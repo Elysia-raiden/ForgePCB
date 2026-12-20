@@ -11,10 +11,12 @@ def add_parser(commands):
     config = commands.add_parser("config", help="初始化、试配、确认或查询持久逻辑工程配置")
     actions = config.add_subparsers(dest="config_action", required=True)
     for action, label in (("init", "从独立任务包创建磁盘工程"),
+                          ("seed", "从已登记工程原件读取只读的配置初稿"),
                           ("preview", "只读试配，不提交"),
                           ("confirm", "明确绑定预览与父版后提交"),
                           ("show", "冷读当前配置和最后一次确认"),
                           ("query", "按稳定目标查询同版事实与已提交差异"),
+                          ("facts", "按同一切点查询有范围的最小证据链"),
                           ("changes", "按独立尾针和范围拉取已提交的配置变化"),
                           ("replace-task", "按父针登记独立任务包的新代次"),
                           ("commit-logical", "提交经独立审批的完整逻辑目标")):
@@ -25,7 +27,8 @@ def add_parser(commands):
             parser.add_argument("--bundle", type=Path, required=True, help="{task, logical} JSON")
         if action in ("preview", "confirm"):
             parser.add_argument("--draft", type=Path, required=True, help="候选配置 JSON")
-        if action in ("preview", "confirm", "show", "query", "changes", "replace-task", "commit-logical"):
+        if action in ("seed", "preview", "confirm", "show", "query", "facts", "changes",
+                      "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action not in ("show", "preview"), help="可信工作区尾针")
         if action == "show":
             parser.add_argument("--include-logical", action="store_true",
@@ -40,6 +43,9 @@ def add_parser(commands):
         if action == "query":
             parser.add_argument("--target", required=True, help="逻辑事实 ID、port/<ID> 或 check/<ID>")
             parser.add_argument("--since-revision", help="同一工作区已提交的逻辑基础版")
+        if action == "facts":
+            from .logical_object_facts_cli import add_facts_arguments
+            add_facts_arguments(parser)
         if action == "changes":
             parser.add_argument("--scope", action="append", required=True,
                                 help="configuration、port/<ID> 或 check/<ID>；可重复")
@@ -78,6 +84,9 @@ def command(args):
     action = args.config_action
     if action == "init":
         return _init(args)
+    if action == "facts":
+        from .logical_object_facts_cli import run_facts
+        return run_facts(args)
     pin = getattr(args, "pin", None)
     if action == "changes":
         from .configuration_changes import _reply
@@ -93,6 +102,8 @@ def command(args):
             return _reply("HOLD", "change_cursor_input_unreadable")
         return service.changes(expected_pin=pin, scope=tuple(args.scope), since=since,
                                page=page, limit=args.limit)
+    if action == "seed":
+        return ConfigurationService._locate(args.db, args.origin).seed(expected_pin=pin)
     service = ConfigurationService.open(args.db, args.origin)
     if action == "show":
         return service.show(expected_pin=pin, include_logical=getattr(args, "include_logical", False))

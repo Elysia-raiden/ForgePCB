@@ -83,6 +83,72 @@ def _draft_from_configuration(configuration):
                 locks={})  # Saved and policy locks already belong to the service, not this draft.
 
 
+_SEED_REASONS = {
+    "seed_workspace_unverified": "当前逻辑工程边界未核",
+    "seed_sources_unverified": "任务来源或原件摘要未核",
+    "seed_source_missing": "本任务未登记配置需求原件",
+    "seed_source_ambiguous": "本任务登记了多份配置需求原件，不能替用户选择",
+    "seed_document_invalid": "配置需求原件格式无效",
+    "seed_project_mismatch": "配置需求原件不属于当前工程",
+    "seed_policy_missing_or_ambiguous": "当前配置政策缺失或无法唯一确定",
+    "seed_policy_mismatch": "配置需求原件与当前配置政策版本不匹配",
+    "seed_policy_invalid": "当前配置政策原件无效",
+    "seed_library_unverified": "当前配置政策所指资源库未核",
+    "seed_library_invalid": "资源库原件无效",
+    "seed_device_package_mismatch": "需求的器件或封装与已核资源库不相符",
+    "seed_requirements_invalid": "需求声明与现有资源库不相符或声明格式无效",
+}
+
+
+def _read_seed(service, snapshot):
+    reader = getattr(service, "seed", None)
+    if not callable(reader):
+        return None
+    reply = reader(expected_pin=snapshot["pin"])
+    keys = ("project_id", "pin", "revision", "generation")
+    if (type(reply) is not dict or type(reply.get("generation")) is not int
+            or tuple(reply.get(k) for k in keys) != tuple(snapshot.get(k) for k in keys)):
+        raise WorkspacePinMismatch("配置需求初值与窗口持有版次不符")
+    return reply
+
+
+def _seed_draft(seed):
+    return seed["draft"] if seed and seed["state"] == "AVAILABLE" else None
+
+
+def _starting_draft(snapshot, seed, started):
+    saved = _draft_from_configuration(snapshot.get("configuration"))
+    return saved if saved is not None else deepcopy(_seed_draft(seed)) if started else None
+
+
+def _declaration_options(draft, seed, saved, *, explicit):
+    """Do not promote alternative declarations to a tested assignment."""
+    if not draft:
+        return {}
+    requirements = draft["requirements"]
+    ports = requirements["ports"]
+    options = {port: tuple(row["instances"]) for port, row in ports.items()}
+    original = _seed_draft(seed)
+    if explicit or original is None or draft["library"] != original["library"]:
+        return options
+    if saved:
+        policy = next((row for row in seed["sources"] if row["role"] == "configuration_policy"), {})
+        if any(saved.get("policy", {}).get(key) != policy.get(key) for key in _SOURCE_KEYS):
+            return options
+    source = original["requirements"]
+    if ({key: value for key, value in requirements.items() if key != "ports"}
+            != {key: value for key, value in source.items() if key != "ports"}):
+        return options
+    for port, row in ports.items():
+        before = source["ports"].get(port)
+        if before is not None and {k: v for k, v in row.items() if k != "instances"} == {
+                k: v for k, v in before.items() if k != "instances"}:
+            # The allocator uses the authored array order. The source may
+            # offer more choices, but it must not silently change that order.
+            options[port] = tuple(dict.fromkeys((*options[port], *before["instances"])))
+    return options
+
+
 _ABSENT = object()
 
 
@@ -90,6 +156,7 @@ _ABSENT = object()
 class _DraftBasis:
     pin: str
     saved: dict | None
+    from_seed: bool = False
 
 
 def _merge_local_edits(before, local, latest):
@@ -255,7 +322,7 @@ def _unqueried_text(target, snapshot, *, searching=False, unavailable=None):
             "\n本页不提供手册原文、价格或在线查询。")
 
 
-def _feature_text(snapshot, draft, selected, preview=None):
+def _feature_text(snapshot, draft, selected, preview=None, seed_defaults=None):
     if snapshot is None:
         return "先打开逻辑工作区。功能策略不是执行，也不是验证通过。"
     lines = [f"逻辑版 {snapshot['revision']} · 任务代 {snapshot['generation']} · 尾针 {snapshot['pin']}",
@@ -286,6 +353,10 @@ def _feature_text(snapshot, draft, selected, preview=None):
         lines.append("依据：" + _source(shown.get("source")))
     elif selected:
         lines.append("未提供此检查的已存本版策略。")
+    default = (seed_defaults or {}).get(selected)
+    if default:
+        must = "必需" if default["required"] else "可选"
+        lines.append(f"本版已登记政策默认（不是证据）：{must} · {_POLICY_NAMES[default['default']]}")
     if selected and draft is not None:
         setting = draft.get("checks", {}).get(selected)
         lines.append("窗口草稿选择（未提交）：" + _POLICY_NAMES.get(setting, "沿用服务默认"))
@@ -327,6 +398,7 @@ class _ResultRow:
     label: str
     detail: str
     target: str | None = None
+    fact_target: str | None = None
 
 
 def _result_scope(snapshot):
@@ -358,7 +430,15 @@ def _plan_row(section, row):
         detail.append("规则声明来源：" + source)
     if obj:
         detail.append("可查本版对象；对象资料不等于回执或送审证据。")
-    return _ResultRow(label, "\n".join(detail), obj)
+    fact_target = "check/" + check if check else obj
+    if section == "当前编译问题":
+        from .logical_object_facts import issue_target
+
+        try:
+            fact_target = issue_target(row)
+        except (KeyError, TypeError, ValueError):
+            fact_target = None  # Never present a different object as this issue.
+    return _ResultRow(label, "\n".join(detail), obj, fact_target)
 
 
 def _results(snapshot):
@@ -409,9 +489,9 @@ def _results(snapshot):
             label = ("历史预检缺口" if historic else "已确认配置预检缺口") + f" · {check} · {reason}"
             mode = _POLICY_NAMES.get(obligation.get("execution"), "未提供")
             source = _source(obligation.get("source"))
+            target = None if historic else "check/" + check
             rows.append(_ResultRow(label, "\n".join([label, *provenance, "原策略：" + mode,
-                                                     "预检所记来源：" + source]),
-                                   None if historic else "check/" + check))
+                                                     "预检所记来源：" + source]), target, target))
     else:
         lines.append("已确认配置的预检：未提供。")
     lines.append("选择一条可展开详情。旧预检只展开其已存定位，不改查成当前证据。")
@@ -489,6 +569,8 @@ class Workbench:
     draft_actions = None
     draft_basis = None
     draft_loaded = False
+    seed_basis = None
+    seed_started = False
     pending_seen_advance = False
 
     def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None):
@@ -568,15 +650,17 @@ class Workbench:
         controls = ttk.Frame(pane, padding=8)
         controls.grid(row=0, column=0, sticky="ew")
         controls.columnconfigure(1, weight=1)
+        self.seed_button = ttk.Button(controls, name="configuration_seed", text="从工程开始", command=self.start_from_seed)
+        self.seed_button.grid(row=0, column=0, sticky="w")
         self.load_button = ttk.Button(controls, name="load_draft", text="载入草稿 JSON（只读）", command=self.load_draft)
-        self.load_button.grid(row=0, column=0, sticky="w")
+        self.load_button.grid(row=0, column=1, sticky="w")
         self.preview_button = ttk.Button(controls, name="preview", text="试配预检", command=self.preview)
-        self.preview_button.grid(row=0, column=1, sticky="e")
+        self.preview_button.grid(row=6, column=0, sticky="w", pady=(6, 0))
         ttk.Label(controls, text="接口").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.port = ttk.Combobox(controls, name="port", state="readonly")
         self.port.grid(row=1, column=1, sticky="ew", pady=(6, 0))
         self.port.bind("<<ComboboxSelected>>", self.select_port)
-        ttk.Label(controls, text="允许实例（可多选）").grid(row=2, column=0, sticky="nw")
+        ttk.Label(controls, text="当前声明（勾选）\n另选声明（未勾选）").grid(row=2, column=0, sticky="nw")
         self.instances = tk.Listbox(controls, name="instances", height=3, selectmode="multiple", exportselection=False)
         self.instances.grid(row=2, column=1, sticky="ew")
         self.instances.bind("<<ListboxSelect>>", self.form_changed)
@@ -621,6 +705,15 @@ class Workbench:
         self.query_port_button = ttk.Button(controls, name="query_selected_port", text="查所选接口",
                                              command=self.query_selected_port)
         self.query_port_button.grid(row=1, column=1, sticky="e", pady=(4, 0))
+        facts = ttk.Frame(controls)
+        facts.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.fact_button = ttk.Button(facts, name="query_facts", text="查最小证据链",
+                                      command=self.query_facts, state="disabled")
+        self.fact_button.pack(side="left")
+        self.fact_next_button = ttk.Button(facts, name="facts_next", text="下一页",
+                                           command=self.query_facts_next, state="disabled")
+        self.fact_next_button.pack(side="left", padx=(4, 0))
+        self.fact_cursor = None
         self.query_result = self._text(pane, "query_result", row=1)
         self.query_target_value.trace_add("write", self._query_target_changed)
         self._query_target_changed()
@@ -670,6 +763,9 @@ class Workbench:
         self.result_object_button = ttk.Button(controls, name="result_object", text="查本版对象与来源",
                                                command=self.query_result_object)
         self.result_object_button.pack(side="left", padx=(6, 0))
+        self.result_facts_button = ttk.Button(controls, name="result_facts", text="最小证据链",
+                                              command=self.query_result_facts, state="disabled")
+        self.result_facts_button.pack(side="left", padx=(4, 0))
         self.result_detail = self._text(pane, "result_detail", row=3)
         self._render_results()
 
@@ -686,6 +782,8 @@ class Workbench:
     def show_result_summary(self):
         self.result_list.selection_clear(0, "end")
         self.result_object_button.configure(state="disabled")
+        if hasattr(self, "result_facts_button"):
+            self.result_facts_button.configure(state="disabled")
         self._write(self.result_detail, self.result_summary)
 
     def _selected_result(self):
@@ -698,6 +796,9 @@ class Workbench:
     def select_result(self, _event=None):
         row = self._selected_result()
         self.result_object_button.configure(state="normal" if row and row.target else "disabled")
+        if hasattr(self, "result_facts_button"):
+            self.result_facts_button.configure(state="normal" if row and
+                                               row.fact_target else "disabled")
         if row is None:
             self._write(self.result_detail, self.result_summary)
         else:
@@ -721,7 +822,7 @@ class Workbench:
 
     def _render_features(self):
         text = self.snapshot_unavailable or _feature_text(self.snapshot, self.draft, self.check.get(),
-                                                          self.preview_result)
+                                                          self.preview_result, self._seed_defaults())
         if self._draft_needs_choice():
             text = "窗口草稿基于较早工程版，不能试配。请到「工程配置」核对差异并选择。\n\n" + text
         self._write(self.feature_detail, text)
@@ -730,17 +831,35 @@ class Workbench:
         config = (self.snapshot or {}).get("configuration") or {}
         trial = (self.preview_result or {}).get("configuration") or {}
         checks = sorted(set(config.get("checks", {})) | set((self.draft or {}).get("checks", {}))
-                        | set(trial.get("checks", {})))
+                        | set(trial.get("checks", {})) | set(self._seed_defaults()))
         selected = self.check.get() if preferred is None else preferred
         self.check.configure(values=checks)
         self.check.set(selected if selected in checks else next(iter(checks), ""))
         self.select_check()
+
+    def _seed_defaults(self):
+        seed = self.seed_basis
+        if self.snapshot is None or _seed_draft(seed) is None:
+            return {}
+        return seed["check_defaults"]
+
+    def _seed_notice(self):
+        if self.snapshot is None:
+            return "当前工程未核。"
+        if _seed_draft(self.seed_basis) is None:
+            why = _SEED_REASONS.get((self.seed_basis or {}).get("reason"), "当前没有可核的工程初值")
+            return f"{why}；可使用「载入草稿 JSON」。未猜测其他实例。"
+        if not self.snapshot.get("configuration") and not self.seed_started:
+            return "已核工程需求、政策和资源库；点「从工程开始」建立临时草稿。"
+        return ("可编辑声明实例；未勾选的原始选项不会进入草稿，也不表示合法组合。"
+                "保留已存和政策锁，须重新预检。")
 
     def _set_query_target(self, target):
         if target != self.query_target_value.get():
             self.query_target_value.set(target)
 
     def _query_target_changed(self, *_trace):
+        Workbench._clear_fact_cursor(self)
         self._write(self.query_result, _unqueried_text(self.query_target_value.get().strip(), self.snapshot,
                                                       unavailable=self.snapshot_unavailable))
 
@@ -777,8 +896,15 @@ class Workbench:
         self.open_button.configure(state="normal" if self.pending is None else "disabled")
         self.refresh_button.configure(state="normal" if self.service is not None else "disabled")
         self.query_button.configure(state="normal" if active else "disabled")
+        if hasattr(self, "fact_button"):
+            self.fact_button.configure(state="normal" if active else "disabled")
         self.query_port_button.configure(state="normal" if active and self.port.get() else "disabled")
-        self.load_button.configure(state="normal" if editable else "disabled")
+        button = getattr(self, "seed_button", None)
+        if button is not None:
+            available = editable and self.draft is None and _seed_draft(self.seed_basis) is not None
+            button.configure(state="normal" if available else "disabled")
+        importable = editable or (self.pending is None and self._seed_review())
+        self.load_button.configure(state="normal" if importable else "disabled")
         self.port.configure(state="readonly" if editing else "disabled")
         self.instances.configure(state="normal" if editing else "disabled")
         self.lock.configure(state="readonly" if editing else "disabled")
@@ -821,16 +947,18 @@ class Workbench:
             else:
                 service = opened
                 snapshot = service.show()
-            draft = _draft_from_configuration(snapshot.get("configuration"))
+            seed = _read_seed(service, snapshot)
+            same = service == self.service
+            draft = _starting_draft(snapshot, seed, self.seed_started and same)
         except _FROM_SERVICE as error:
             self._say(f"未打开所选工作区：{error}")
             return False
-        same = service == self.service
         if same and snapshot["pin"] == self.rejected_pin:
             self._invalidate_snapshot(_STALE_SNAPSHOT)
             return False
-        self.service = service
+        self.service, self.seed_basis = service, seed
         if not same:
+            self.seed_started = False
             self.rejected_pin = None
             self.port.set("")
             self.check.set("")
@@ -838,7 +966,7 @@ class Workbench:
             self._set_query_target("configuration")
         self._display_snapshot(snapshot, draft, preserve_draft=same)
         self.tabs.select(0)
-        self._say(self._draft_readback_message("已打开；未写入工程。未配置时可在「工程配置」载入草稿。"))
+        self._say(self._draft_readback_message("已打开；未写入工程。到「工程配置」查看。"))
         return True
 
     def _invalidate_snapshot(self, message, *, rejected_pin=None):
@@ -846,6 +974,7 @@ class Workbench:
         if rejected_pin is not None:
             self.rejected_pin = rejected_pin
         self.snapshot, self.snapshot_unavailable = None, message
+        self.seed_basis = None
         self.candidate = self.preview_result = None
         self.project_name.set("已打开工作区 · 当前状态未核")
         self.saved_lock.set("已确认锁：当前未核")
@@ -867,6 +996,35 @@ class Workbench:
     def _draft_needs_choice(self):
         return (self.snapshot is not None and self.draft is not None and self.draft_basis is not None
                 and self.draft_basis.pin != self.snapshot["pin"])
+
+    def _seed_review(self):
+        return (self._draft_needs_choice() and self.draft_basis.from_seed and not self.draft_loaded)
+
+    def _seed_intent_issue(self, latest):
+        if not self._seed_review():
+            return None
+        if latest is None:
+            return ("原工程初稿未核（已撤回或不可用）；没有当前已核的配置基线，"
+                    "不能保留旧需求来试配。请显式载入独立草稿，或在有同版已核初稿后重读。")
+        before = self.draft_basis.saved
+        touched = set()
+        for path, _, _ in _changed_inputs(before, self.draft):
+            if path[:2] == ("requirements", "ports") and len(path) == 4 and path[3] == "instances":
+                touched.add(path[2])
+            elif path[:1] == ("requirements",):
+                return "需求结构有本地变化，不能自动接到当前版。请显式载入独立草稿或采用当前基线。"
+            elif path[:1] == ("locks",):
+                touched.update(path[1:] or self.draft.get("locks", {}))
+        form = self._unapplied_form()
+        if form and form[1]:
+            touched.add(form[0])
+        old_ports, new_ports = (draft["requirements"]["ports"] for draft in (before, latest))
+        for key in sorted(touched):
+            if (before["library"] != latest["library"] or key not in old_ports or key not in new_ports
+                    or {k: v for k, v in old_ports[key].items() if k != "instances"} != {
+                        k: v for k, v in new_ports[key].items() if k != "instances"}):
+                return f"接口 {key} 在当前基线的身份未核；保留本地输入，请显式载入独立草稿或采用当前基线。"
+        return None
 
     def _draft_has_local_input(self):
         return self.draft is not None and (self.draft_loaded or self.dirty_form or self.pending is not None
@@ -900,6 +1058,17 @@ class Workbench:
         return port, changes
 
     def _draft_review_text(self, then, latest):
+        issue = self._seed_intent_issue(latest)
+        if issue:
+            lines = [issue, f"旧草稿父针：{self.draft_basis.pin}", f"当前尾针：{self.snapshot['pin']}",
+                     "未把旧需求当作当前输入。以下是仍保留的本地改动（不能提交）："]
+            lines.extend(f"本地修改 {'/'.join(path)}：{_input_text(old)} → {_input_text(new)}"
+                         for path, old, new in _changed_inputs(then, self.draft))
+            form = self._unapplied_form()
+            if form and form[1]:
+                lines.extend(f"未应用 {form[0]} · {field}：{_input_text(value)}"
+                             for field, value in form[1].items())
+            return "\n\n".join(lines)
         merged = self.draft if self.draft_loaded else _merge_local_edits(then, self.draft, latest)
         external = _changed_inputs(then, latest)
         lines = ["父版已推进，临时输入仍保留。先选择「采用当前已存配置」或「保留本次意图」，然后重新试配。",
@@ -927,17 +1096,21 @@ class Workbench:
         keep = preserve_draft and self._draft_has_local_input()
         redraw = not preserve_draft or self.draft != draft or self.dirty_form or self.draft_loaded
         self.snapshot, self.snapshot_unavailable = snapshot, None
+        if snapshot.get("configuration"):
+            self.seed_started = False
         self.candidate = self.preview_result = None
         if not preserve_pending:
             self.pending = None
             self.pending_seen_advance = False
         if not keep:
-            self.draft_basis = _DraftBasis(snapshot["pin"], deepcopy(draft))
+            self.draft_basis = _DraftBasis(snapshot["pin"], deepcopy(draft),
+                                           from_seed=self.seed_started and draft is not None)
             self.draft_loaded = False
         self.project_name.set(f"{snapshot['project_id']} · {snapshot['revision']}（任务代 {snapshot['generation']}）")
         self._write(self.overview, _overview_text(snapshot))
         self._query_target_changed()
-        if not keep and redraw:
+        options = _declaration_options(draft, self.seed_basis, snapshot.get("configuration"), explicit=False)
+        if not keep and (redraw or options != self.options):
             self._set_draft(draft)
         else:
             # Do not rewrite port widgets while the operator still owns their input.
@@ -945,7 +1118,7 @@ class Workbench:
             self._render_features()
             self._set_controls()
         details = (self._draft_review_text(self.draft_basis.saved, draft) if self._draft_needs_choice() else
-                   "当前没有可提交的预检。可编辑草稿，试配不会写入工程。")
+                   self._seed_notice() + "\n\n当前没有可提交的预检。试配不会写入工程。")
         self._write(self.details, details)
         self._render_results()
         if self.decision_view is not None:
@@ -969,21 +1142,29 @@ class Workbench:
     def adopt_current_draft(self):
         current = self._reviewed_draft_parent()
         if current is not None:
-            self._display_snapshot(current, _draft_from_configuration(current["configuration"]))
+            self._display_snapshot(current, _starting_draft(current, self.seed_basis, self.seed_started))
             self._say("已采用当前已存配置作为窗口草稿；未写入工程。")
 
     def keep_draft_intent(self):
         current = self._reviewed_draft_parent()
         if current is None:
             return
-        latest = _draft_from_configuration(current["configuration"])
+        latest = _starting_draft(current, self.seed_basis, self.seed_started)
+        issue = self._seed_intent_issue(latest)
+        if issue:
+            self.candidate = self.preview_result = None
+            self._write(self.details, self._draft_review_text(self.draft_basis.saved, latest))
+            self._say(issue)
+            self._set_controls()
+            return
         kept = deepcopy(self.draft) if self.draft_loaded else _merge_local_edits(
             self.draft_basis.saved, self.draft, latest)
         form = self._unapplied_form()
         if form and form[1] and form[0] not in (kept or {}).get("requirements", {}).get("ports", {}):
             self._say("当前已存配置没有这个接口；未应用输入仍保留，不能直接试配。")
             return
-        self.draft_basis = _DraftBasis(current["pin"], deepcopy(latest))
+        self.draft_basis = _DraftBasis(current["pin"], deepcopy(latest),
+                                       from_seed=self.seed_started and latest is not None)
         self._set_draft(kept)
         if form and form[1]:
             port, changes = form
@@ -1009,13 +1190,18 @@ class Workbench:
             return
         try:
             snapshot = self.service.show()
-            draft = _draft_from_configuration(snapshot.get("configuration"))
+            seed = _read_seed(self.service, snapshot)
+            draft = _starting_draft(snapshot, seed, self.seed_started)
+        except WorkspacePinMismatch:
+            self._invalidate_snapshot(_STALE_SNAPSHOT)
+            return
         except _FROM_SERVICE as error:
             self._invalidate_snapshot(f"{_UNREAD_SNAPSHOT}\n不能重读工程：{error}")
             return
         if snapshot["pin"] == self.rejected_pin:
             self._invalidate_snapshot(_STALE_SNAPSHOT)
             return
+        self.seed_basis = seed
         pending = self.pending
         if pending:
             if snapshot["pin"] != pending.candidate.pin:
@@ -1044,18 +1230,46 @@ class Workbench:
         old_port = self.port.get()
         self.draft, self.candidate, self.dirty_form = draft, None, False
         self.preview_result = None
-        self.options = {key: tuple(item.get("instances", ())) for key, item in
-                        (draft or {}).get("requirements", {}).get("ports", {}).items()}
+        self.options = _declaration_options(draft, self.seed_basis, (self.snapshot or {}).get("configuration"),
+                                            explicit=self.draft_loaded)
         self.port.configure(values=tuple(self.options))
         self.port.set(old_port if old_port in self.options else next(iter(self.options), ""))
         self._sync_checks()
         self._set_controls()
         self.select_port()
 
-    def load_draft(self):
-        if self.snapshot is None or self.pending or self._draft_needs_choice():
+    def start_from_seed(self):
+        if (self.snapshot is None or self.pending or self.draft is not None or self._draft_needs_choice()):
             return
-        path = self.dialog.askopenfilename(parent=self.root, title="选择本机配置草稿（不会保存到工程）",
+        try:
+            seed = _read_seed(self.service, self.snapshot)
+        except WorkspacePinMismatch:
+            self._invalidate_snapshot(_STALE_SNAPSHOT, rejected_pin=self.snapshot["pin"])
+            return
+        except _FROM_SERVICE as error:
+            self._say(f"工程初值未读到：{error}；可重读或载入草稿 JSON。")
+            return
+        self.seed_basis = seed
+        initial = deepcopy(_seed_draft(seed))
+        if initial is None:
+            self._write(self.details, self._seed_notice())
+            self._set_controls()
+            return
+        self.seed_started, self.draft_loaded = True, False
+        self.draft_basis = _DraftBasis(self.snapshot["pin"], deepcopy(initial), from_seed=True)
+        self._set_draft(initial)
+        provenance = "\n".join(_source(row) for row in seed["sources"])
+        self._write(self.details, "工程需求初稿 · 未预检、未提交\n" + self._seed_notice() + "\n\n" + provenance)
+        self._say("初稿只保留在窗口。可调整接口或功能设置，再试配。")
+
+    def load_draft(self):
+        replacing_seed = self._seed_review()
+        if self.snapshot is None or self.pending or (self._draft_needs_choice() and not replacing_seed):
+            return
+        pin = self.snapshot["pin"]
+        title = ("选择独立草稿以明确替换保留的旧草稿" if replacing_seed
+                 else "选择本机配置草稿（不会保存到工程）")
+        path = self.dialog.askopenfilename(parent=self.root, title=title,
                                            filetypes=[("JSON", "*.json"), ("所有文件", "*")])
         if not path:
             return
@@ -1068,7 +1282,14 @@ class Workbench:
         except (_FROM_SERVICE + (UnicodeError, RecursionError)) as error:
             self._say(f"草稿未载入：{error}")
             return
-        self._remember_draft_basis()
+        if replacing_seed:
+            if self.snapshot is None or self.snapshot["pin"] != pin or self.pending:
+                self._say("选择文件时工程已变；没有替换旧草稿，请重读。")
+                return
+            latest = _starting_draft(self.snapshot, self.seed_basis, self.seed_started)
+            self.draft_basis = _DraftBasis(pin, latest)
+        else:
+            self._remember_draft_basis()
         self.draft_loaded = True
         self._set_draft(draft)
         self._write(self.details, "草稿仅保留在窗口，尚未预检。")
@@ -1096,6 +1317,8 @@ class Workbench:
             self.instances.configure(state="normal")
             self.instances.delete(0, "end")
             allowed = self.draft["requirements"]["ports"][key]["instances"]
+            if _seed_draft(self.seed_basis) is not None and not self.draft_loaded:
+                self.options[key] = tuple(dict.fromkeys((*allowed, *self.options[key])))
             for index, name in enumerate(self.options[key]):
                 self.instances.insert("end", name)
                 if name in allowed:
@@ -1138,7 +1361,10 @@ class Workbench:
             locks.pop(key, None)
         self.dirty_form = False
         self._discard_preview()
-        self._set_controls()
+        if _seed_draft(self.seed_basis) is not None and not self.draft_loaded:
+            self.select_port()  # Regroup only the declarations just explicitly applied.
+        else:
+            self._set_controls()
         self._say("已应用到临时草稿；需要重新试配。")
 
     def select_check(self, _event=None):
@@ -1227,9 +1453,61 @@ class Workbench:
         self.pending = replace(attempt, receipt_event_id=event_id)
         self.refresh()
 
+    def _clear_fact_cursor(self):
+        self.fact_cursor = None
+        if hasattr(self, "fact_next_button"):
+            self.fact_next_button.configure(state="disabled")
+
+    def query_result_facts(self):
+        row = self._selected_result()
+        if row is not None and (target := row.fact_target):
+            self._set_query_target(target)
+            self.tabs.select(self.data_page)
+            self.query_facts()
+
+    def query_facts(self):
+        self._display_facts()
+
+    def query_facts_next(self):
+        self._display_facts(next_page=True)
+
+    def _display_facts(self, *, next_page=False):
+        from dataclasses import asdict
+        from .logical_object_facts import present, read_facts
+
+        snapshot, service = self.snapshot, self.service
+        if snapshot is None or service is None:
+            return
+        target = self.query_target.get().strip()
+        previous = getattr(self, "fact_cursor", None)
+        if next_page and (previous is None or previous[:2] != (snapshot["pin"], target)):
+            self._clear_fact_cursor()
+            return
+        self._clear_fact_cursor()
+        self._write(self.query_result, "读取最小证据链；上一页不会作为未核内容保留。")
+        page = read_facts(service, target, expected_pin=snapshot["pin"], limit=16,
+                          page=asdict(previous[2]) if next_page else None)
+        if self.snapshot is not snapshot or self.service is not service:
+            return
+        if "workspace_pin_mismatch" in page.gaps:
+            self._invalidate_snapshot("最小证据链未完成：" + _STALE_SNAPSHOT,
+                                      rejected_pin=snapshot["pin"])
+            return
+        if page.cut is not None and (page.target != target or any(
+                getattr(page.cut, key) != snapshot[key]
+                for key in ("project_id", "pin", "revision", "generation", "event_checkpoint"))):
+            self._write(self.query_result, "最小证据链未核：与窗口的对象或工程切点不符。")
+            return
+        display = "最小证据链 · 仅逻辑事实，不是仿真、原件内容或送审结论。"
+        self._write(self.query_result, display + "\n\n" + present(page, format="text"))
+        if page.cut is not None and page.next_page is not None:
+            self.fact_cursor = (snapshot["pin"], target, page.next_page)
+            self.fact_next_button.configure(state="normal")
+
     def query(self):
         if self.snapshot is None:
             return
+        Workbench._clear_fact_cursor(self)
         target, snapshot = self.query_target.get().strip(), self.snapshot
         self._write(self.query_result, _unqueried_text(target, snapshot, searching=True))
         try:
