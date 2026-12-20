@@ -28,8 +28,12 @@ def _priority(row):
             row["object_ref"] is None, row["file"] is None)
 
 
-def _result(state, issues=(), *, total=None):
-    ordered = sorted(issues, key=_priority)
+def _result(state, issues=(), *, total=None, preferred=None):
+    def rank(row):
+        severity, *locator = _priority(row)
+        return (severity, row is not preferred, *locator)
+
+    ordered = sorted(issues, key=_priority if preferred is None else rank)
     counts = {kind: sum(row["state"] == kind for row in ordered) for kind in _STATES}
     if total is not None:  # Only the dual-netlist's already-capped homogeneous producer.
         counts[state] = total
@@ -671,14 +675,81 @@ def _saved_copper_path(report):
         if row.get("expected_location") is not None:
             issue["expected_location"] = row["expected_location"]
         issues.append(issue)
-    issues.extend(_bounded_projection(row, default_input="saved_copper_path",
-                                      next_step="review_saved_copper_sources_and_contact_coverage")
-                  for row in raw.get("issues", ()))
+    preferred = None
+    for row in raw.get("issues", ()):
+        item = _bounded_projection(row, default_input="saved_copper_path",
+                                   next_step="review_saved_copper_sources_and_contact_coverage")
+        if row.get("pair_related_frame_line") is True:
+            item["pair_related_frame_line"] = True
+            preferred = item
+        issues.append(item)
     path_state = scope["copper_path"]["state"]
     state = {"CONNECTED": "MATCH", "DISCONNECTED": "MISMATCH"}.get(path_state, "UNVERIFIED")
     if not issues and state != "MATCH":
         issues.append(_issue("UNVERIFIED", "supported_saved_copper_path_scope_unverified", input="saved_copper_path",
                              next_step="review_saved_copper_sources_and_contact_coverage"))
+    return dict(scope, **_result(state, issues, preferred=preferred))
+
+
+def _saved_residual(report):
+    raw, blocked = _native_checks(report, "saved_residual")
+    scope = dict(scope="same_mode_and_variant_saved_parent_current_residual_review_only",
+                 outside_scope=("cleanup", "deletion", "manufacturing", "drc"),
+                 custody={"state": "UNVERIFIED"}, residual={"state": "UNKNOWN", "evaluated": False})
+    if blocked is not None:
+        return dict(scope, **blocked)
+    scope["custody"] = raw.get("custody", scope["custody"])
+    scope["residual"] = raw.get("residual", scope["residual"]).copy()
+    if "candidates" in scope["residual"]:
+        rows = scope["residual"]["candidates"]
+        preview = []
+        for row in rows[:_LIMIT]:
+            candidate = row.copy()
+            route = candidate.pop("parent_route_to_retired", ())
+            candidate["parent_route_to_retired"] = dict(total=len(route), items=tuple(route[:_LIMIT]),
+                                                        omitted=max(0, len(route)-_LIMIT))
+            preview.append(candidate)
+        scope["residual"]["candidates"] = dict(total=len(rows), items=tuple(preview),
+                                               omitted=max(0, len(rows)-_LIMIT))
+    intent = raw.get("terminal_intent")
+    if intent is not None:
+        view = {key: intent[key] for key in ("state", "source", "scope") if key in intent}
+        for cut in ("parent", "current"):
+            observed = intent.get(cut)
+            if observed is not None:
+                view[cut] = dict(state=observed["state"], terminals=len(observed.get("terminals", ())),
+                                 line_intents=len(observed.get("line_intents", ())))
+        changes = intent.get("changes", ())
+        view["changes"] = dict(total=len(changes), items=tuple(changes[:_LIMIT]), omitted=max(0, len(changes)-_LIMIT))
+        scope["terminal_intent"] = view
+    if "anchor_evidence" in raw:
+        proof = raw["anchor_evidence"]
+        scope["anchor_evidence"] = {key: proof[key] for key in ("state", "source", "terminals") if key in proof}
+    steps = {"evidence": "select_same_cut_evidence",
+             "residual_intent": "select_independently_retained_terminal_and_line_intent",
+             "copper_terminals": "select_independently_retained_same_cut_copper_terminals",
+             "residual_relation": "select_independently_retained_direct_parent_relation",
+             "parent_native_files": "select_same_project_retained_parent_originals",
+             "parent_identity": "select_independently_retained_parent_identity"}
+    issues = []
+    for row in raw.get("issues", ()):
+        issue = _bounded_projection(row, default_input="saved_residual",
+                                    next_step=steps.get(row.get("input"), "retain_terminal_intent_and_saved_piece_evidence"))
+        for key in ("cause", "cut", "version", "expected_location"):
+            if row.get(key) is not None:
+                issue[key] = row[key]
+        issues.append(issue)
+    result = scope["residual"]
+    if any(issue["state"] == "MISMATCH" for issue in issues):
+        state = "MISMATCH"
+    elif (result["state"] in ("OBSERVED", "REVIEW_ONLY") and result["evaluated"] is True
+          and result.get("intent_complete") is True and result.get("pieces_complete") is True
+          and result.get("main_path") == "CONNECTED"):
+        state = "MATCH"  # A completed limited review, never "clean" or permission.
+    else:
+        state = "UNVERIFIED"
+    if not issues and state != "MATCH":
+        issues.append(_issue("UNVERIFIED", "saved_residual_evidence_unverified", input="saved_residual"))
     return dict(scope, **_result(state, issues))
 
 
@@ -702,7 +773,9 @@ _CHECKS = {"dual-netlist": (_dual_netlist, _PAIR_PATHS),
            "layer-thickness": (_layer_thickness, ("evidence_path",)),
            "clearance-inputs": (_clearance_inputs, ("evidence_path", "board_outline_path")),
            "saved-clearance": (_saved_clearance, ("evidence_path", "board_outline_path", "clearance_rules_path")),
-           "saved-copper-path": (_saved_copper_path, ("evidence_path", "copper_terminals_path"))}
+           "saved-copper-path": (_saved_copper_path, ("evidence_path", "copper_terminals_path")),
+           "saved-residual": (_saved_residual, ("evidence_path", "parent_files", "parent_identity_path",
+                                                "residual_relation_path", "residual_intent_path", "copper_terminals_path"))}
 DOMAINS = tuple(_CHECKS)
 _DOMAIN_ORDER = {domain: index for index, domain in enumerate(DOMAINS)}
 
@@ -745,7 +818,8 @@ def inspect(files, *, required, identity_path=None, **evidence_paths):
                                                    layer_thickness="layer-thickness" in selected,
                                                    clearance_inputs="clearance-inputs" in selected,
                                                    saved_clearance="saved-clearance" in selected,
-                                                   saved_copper_path="saved-copper-path" in selected, **paths))
+                                                   saved_copper_path="saved-copper-path" in selected,
+                                                   saved_residual="saved-residual" in selected, **paths))
     return record(observed, required=selected)
 
 

@@ -335,24 +335,34 @@ def _withheld(expected, issue):
     return NativeFilesReport("HOLD", "UNVERIFIED" if expected else "UNBOUND", gaps=(issue,))
 
 
-def _inspect(files, *, expected=None, _project=None):
+def _capture_native(files, *, exclude=frozenset()):
+    root, items = _selected(files)
+    stamps = {name: _stamp(root, name, limit=_FILE_LIMIT) for name in items}
+    identities = {stamp[2] for stamp in stamps.values()}
+    if len(identities) != len(stamps):
+        raise _Stop("duplicate_file_identity")
+    if identities & exclude:
+        raise _Stop("residual_parent_original_alias")
+    if sum(stamp[3] for stamp in stamps.values()) > _SET_LIMIT:
+        raise _Stop("file_set_size_outside_static_scope")
+    rows = []
+    for name, role in items.items():
+        raw = _selected_bytes(root, name, stamps[name], limit=_FILE_LIMIT)
+        rows.append(NativeFile(name, role, None, sha256(raw).hexdigest(), raw))
+    return root, stamps, tuple(rows)
+
+
+def _inspect(files, *, expected=None, _project=None, _observe_capture=None):
     """Capture one explicit stable set and its bounded report."""
     if expected is not None and type(expected) is not NativeFileIdentity:
         return _withheld(True, NativeFilesGap("invalid_retained_identity", None, None,
                                              "select_independently_retained_identity")), None
     try:
-        root, items = _selected(files)
-        stamps = {name: _stamp(root, name, limit=_FILE_LIMIT) for name in items}
-        if len({stamp[2] for stamp in stamps.values()}) != len(stamps):
-            raise _Stop("duplicate_file_identity")
-        if sum(stamp[3] for stamp in stamps.values()) > _SET_LIMIT:
-            raise _Stop("file_set_size_outside_static_scope")
-        rows = []
-        for name, role in items.items():
-            raw = _selected_bytes(root, name, stamps[name], limit=_FILE_LIMIT)
-            rows.append(NativeFile(name, role, None, sha256(raw).hexdigest(), raw))
+        root, stamps, rows = _capture_native(files)
+        if _observe_capture is not None:
+            _observe_capture((root, stamps, rows))
         try:
-            outcome = _inspect_captured(tuple(rows), expected)
+            outcome = _inspect_captured(rows, expected)
         except _Stop as stopped:
             outcome = _withheld(expected is not None, stopped.gap), None
         report, snapshot = outcome
@@ -400,6 +410,26 @@ def _still_current(stored):
     return _selected_bytes(root, name, stamp, limit=limit) == original
 
 
+def _captured_assets(capture):
+    root, stamps, rows = capture
+    return tuple((root, row.relative_path, stamps[row.relative_path], row.data, _FILE_LIMIT) for row in rows)
+
+
+def _close_paired_cut(selected):
+    # Both versions were already captured before projection. Compare bytes of
+    # every admitted original and then repeat the stamp census: a change to one
+    # side during the other's closing read cannot survive on a stale result.
+    for stamps_only in (False, True):
+        for role, asset in selected:
+            root, name, stamp, _, limit = asset
+            try:
+                if (_stamp(root, name, limit=limit) == stamp if stamps_only else _still_current(asset)):
+                    continue
+            except _ERRORS:
+                pass
+            raise _Stop("consumer_input_drifted", role, next_step="reopen_same_complete_file_set")
+
+
 def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      evidence_path: Path | None = None, pin_inventory_path: Path | None = None,
                      schematic_netlist_path: Path | None = None, pcb_netlist_path: Path | None = None,
@@ -410,6 +440,9 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      layer_thickness: bool = False, clearance_inputs: bool = False, saved_clearance: bool = False,
                      board_outline_path: Path | None = None, clearance_rules_path: Path | None = None,
                      saved_copper_path: bool = False, copper_terminals_path: Path | None = None,
+                     saved_residual: bool = False, parent_files: NativeFileSet | None = None,
+                     parent_identity_path: Path | None = None, residual_relation_path: Path | None = None,
+                     residual_intent_path: Path | None = None,
                      verification_report_path: Path | None = None, bom_path: Path | None = None,
                      positions_path: Path | None = None, assembly_bom_path: Path | None = None,
                      assembly_positions_path: Path | None = None) -> NativeFilesReport:
@@ -429,10 +462,13 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
     optional_slots = {"board_outline": board_outline_path if embedded_pads or pad_compare or clearance_inputs or saved_clearance else None,
                       "verification_report": verification_report_path if assembly_tables or table_poses else None,
                       "clearance_rules": clearance_rules_path if saved_clearance else None,
-                      "copper_terminals": copper_terminals_path if saved_copper_path else None}
+                      "copper_terminals": copper_terminals_path if saved_copper_path or saved_residual else None,
+                      "residual_relation": residual_relation_path if saved_residual else None,
+                      "residual_intent": residual_intent_path if saved_residual else None}
+    current_captures, parent_assets = [], ()
     if (evidence_path is None and not any(evidence_slots.values()) and
             not (assembly_tables or table_poses or pads_requested or layer_thickness
-                 or clearance_inputs or saved_clearance or saved_copper_path)):
+                 or clearance_inputs or saved_clearance or saved_copper_path or saved_residual)):
         report = inspect(files, expected=expected)
     else:
         stored, unavailable = {}, []
@@ -458,7 +494,9 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
         optional_input_gaps = {}
 
         def optional_limit(role):
-            return _RECORD_LIMIT if role == "copper_terminals" else _FILE_LIMIT
+            if role == "residual_intent":
+                return 512 * 1024  # Maximum bounded typed intent reader input.
+            return _RECORD_LIMIT if role in {"copper_terminals", "residual_relation"} else _FILE_LIMIT
 
         def capture_optional_inputs():
             # An aliased optional witness is not a valid second source, but
@@ -474,7 +512,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
             occupied = {retained[2][2], *(asset[2][2] for asset in stored.values())}
             # A new optional role cannot take another explicitly selected
             # original away from an older domain, in either flag order.
-            lower_priority = ("copper_terminals", "clearance_rules")
+            lower_priority = ("residual_intent", "residual_relation", "copper_terminals", "clearance_rules")
             for role in lower_priority:
                 if role not in found:
                     continue
@@ -547,16 +585,91 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
             table_cache = tuple(tables)
             return table_cache
 
+        def residual_projection(snapshot, evidence_raw):
+            nonlocal parent_assets
+            stop = native_file_consumers.residual_gap
+            if evidence_raw is None and (evidence_path is not None or residual_relation_path is not None):
+                return stop("explicit_consumer_evidence_unavailable", input="evidence")
+            gap = optional_input_gaps.get("residual_relation")
+            if gap is not None:
+                return stop(gap[0], input="residual_relation", file=gap[1])
+            if "residual_relation" in unavailable:
+                return stop("residual_relation_input_unavailable", input="residual_relation")
+            asset = stored.get("residual_relation")
+            original = None if asset is None else (f"residual_relation/{asset[1]}", asset[3])
+            relation, error = native_file_consumers.read_residual_relation(snapshot, raw=evidence_raw, relation=original)
+            if relation is None:
+                return error
+            if parent_files is None:
+                return stop("explicit_parent_file_set_required", input="parent_native_files")
+            if parent_identity_path is None:
+                return stop("independent_parent_identity_required", input="parent_identity")
+
+            occupied = {item[2][2] for item in (retained, *stored.values(), *_captured_assets(current_captures[0]))}
+            try:
+                root, name, stamp = _aux_source(parent_identity_path, limit=_RECORD_LIMIT, suffix=".json")
+            except _ERRORS:
+                return stop("invalid_or_unavailable_parent_identity", input="parent_identity")
+            if stamp[2] in occupied:
+                return stop("residual_parent_original_alias", input="parent_identity", file=name)
+            try:
+                raw_identity = _selected_bytes(root, name, stamp, limit=_RECORD_LIMIT)
+            except _ERRORS:
+                raise _Stop("consumer_input_drifted", "parent_identity",
+                            next_step="reopen_same_complete_file_set") from None
+            try:
+                expected_parent = decode_identity(raw_identity)
+            except _ERRORS:
+                return stop("invalid_or_unavailable_parent_identity", input="parent_identity", file=name)
+            if expected_parent.project_id != relation.current.project_id:
+                return stop("residual_cross_project_unverified", input="parent_identity", file=name)
+            if expected_parent.revision != relation.parent.revision:
+                return stop("residual_parent_revision_unverified", input="parent_identity", file=name)
+            try:
+                parent_batch = _capture_native(parent_files, exclude=occupied | {stamp[2]})
+                parent_report, parent = _inspect_captured(parent_batch[2], expected_parent)
+            except _Stop as failure:
+                if failure.gap.reason == "file_set_drifted":
+                    raise _Stop("consumer_input_drifted", "parent_native_files",
+                                next_step="reopen_same_complete_file_set") from None
+                return stop(failure.gap.reason, input="parent_native_files", file=failure.gap.location)
+            if parent is None or parent_report.identity_state != "MATCH":
+                preferred = {"retained_file_mismatch", "retained_project_name_mismatch", "missing_declared_document",
+                             "unexpected_retained_path", "unexpected_or_duplicate_document"}
+                detail = next((gap for gap in parent_report.gaps if gap.reason in preferred),
+                              parent_report.gaps[0] if parent_report.gaps else None)
+                return stop("residual_parent_originals_unverified", input="parent_native_files",
+                            file=detail.location if detail else None, cause=detail.reason if detail else None)
+            if not relation.parent.matches(parent):
+                return stop("residual_parent_cut_unverified", input="residual_relation", file=original[0])
+            parent_assets = (("parent_identity", (root, name, stamp, raw_identity, _RECORD_LIMIT)),
+                             *(("parent_native_files", item) for item in _captured_assets(parent_batch)))
+            terminal = stored.get("copper_terminals")
+            terminal_input = None if terminal is None else (f"copper_terminals/{terminal[1]}", terminal[3])
+            intent = stored.get("residual_intent")
+            intent_input = None if intent is None else (f"residual_intent/{intent[1]}", intent[3])
+            return native_file_consumers.project_saved_residual(
+                parent, snapshot, relation=relation, raw=evidence_raw, anchor_input=terminal_input,
+                anchor_gap=optional_input_gaps.get("copper_terminals") or
+                (("copper_terminal_input_unavailable", None) if "copper_terminals" in unavailable else None),
+                intent_input=intent_input, intent_gap=optional_input_gaps.get("residual_intent") or
+                (("residual_intent_input_unavailable", None) if "residual_intent" in unavailable else None))
+
         def bounded_projection(snapshot):
-            if "evidence" in unavailable or "evidence_set" in unavailable:
+            evidence_available = "evidence" not in unavailable and "evidence_set" not in unavailable
+            if evidence_available:
+                capture_optional_inputs()
+            evidence_raw = stored["evidence"][3] if evidence_available else None
+            residual = residual_projection(snapshot, evidence_raw) if saved_residual else None
+            if not evidence_available:
                 scopes = {key: {"state": "UNVERIFIED", "reason": "explicit_consumer_evidence_unavailable"}
                           for key in ("geometry", "endpoints")}
             else:
-                capture_optional_inputs()
                 scope_inputs = {
                     role: (f"{role}/{asset[1]}", asset[3])
                     for role, asset in stored.items()
-                    if role not in {"evidence", "board_outline", "clearance_rules", "copper_terminals"}
+                    if role not in {"evidence", "board_outline", "clearance_rules", "copper_terminals",
+                                    "residual_relation", "residual_intent"}
                 }
                 scopes = native_file_consumers.project(
                     snapshot, native_fingerprint=snapshot.observed_fingerprint,
@@ -564,7 +677,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     identity_hashes=tuple((row.relative_path, row.sha256) for row in expected.files),
                     raw=stored["evidence"][3], table_loader=load_tables if (assembly_tables or table_poses) else None,
                     reconcile_tables=assembly_tables, table_poses=table_poses, **scope_inputs)
-            evidence_raw = stored["evidence"][3] if "evidence" in stored and "evidence_set" not in unavailable else None
+            if residual is not None:
+                scopes["saved_residual"] = residual
             if embedded_pads or pad_compare:
                 asset = stored.get("board_outline")
                 original_outline = None if asset is None else (f"board_outline/{asset[1]}", asset[3])
@@ -637,11 +751,19 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                 raise _Stop("consumer_input_drifted", role, next_step="reopen_same_complete_file_set")
             return scopes
 
-        report, _ = _inspect(files, expected=expected, _project=bounded_projection)
+        report, _ = _inspect(files, expected=expected, _project=bounded_projection,
+                             _observe_capture=current_captures.append if saved_residual else None)
     try:
         if not _still_current(retained):
             raise ValueError
     except _ERRORS:
         return _withheld(True, NativeFilesGap("retained_identity_drifted", None, None,
                                              "reselect_independently_retained_identity"))
+    if report.state == "OBSERVED" and parent_assets:
+        current_assets = (("identity", retained), *stored.items(),
+                          *(("current_native_files", row) for row in _captured_assets(current_captures[0])))
+        try:
+            _close_paired_cut((*current_assets, *parent_assets))
+        except _Stop as failure:
+            return _withheld(True, failure.gap)
     return report

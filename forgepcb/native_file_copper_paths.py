@@ -102,6 +102,7 @@ class CopperCapture:
     model: copper_paths.CopperModel | None
     report: dict
     _contacts: tuple[_Contact, ...] = field(default=(), repr=False)
+    _surfaces: tuple[_Surface, ...] = field(default=(), repr=False)
 
 
 def _issue(code, reason, at=stage._At(), *, blocks=True, related=()):
@@ -613,7 +614,7 @@ def capture(snapshot: NativeFileSnapshot) -> CopperCapture:
         _LAYERS, tuple(copper_paths.Node(s.node_id, str(s.copper.layer), s.kind, True,
                                         f"{s.location.path}:{s.location.line}") for s in surfaces),
         tuple(graph_contacts), tuple(graph_vias), coverage["complete"], cut_ref)
-    return CopperCapture(model, report, tuple(contacts))
+    return CopperCapture(model, report, tuple(contacts), surfaces)
 
 
 def analyze_pair(read: CopperCapture, *, start_pad_net_id: str, end_pad_net_id: str) -> dict:

@@ -5,6 +5,7 @@ The exact native file-set reader owns the pre/post observation fence. No
 consumer here opens a path, starts a client or grants a write/release action.
 """
 
+from collections import defaultdict, deque
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -19,7 +20,8 @@ _FORMAT = "forgepcb.native-files-consumer-evidence/1"
 _KEYS = {"format", "project_id", "revision", "native_fingerprint", "editor",
          "frame", "pin_inventory", "netlists", "assembly_intent"}
 _POSE_KEYS = {"pose_observation", "pose_reference"}
-_TABLE_KEYS = {"verification_report", "board_outline", "clearance_rules", "copper_terminals"}
+_TABLE_KEYS = {"verification_report", "board_outline", "clearance_rules", "copper_terminals",
+               "residual_relation", "residual_intent"}
 _FRAME_KEYS = {"origin_nm", "x_basis", "y_basis", "observed_face"}
 _SOURCE_KEYS = {"source_id", "sha256"}
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -332,12 +334,40 @@ def project_saved_clearance(snapshot, *, raw, outline, rule, rule_gap):
                 clearance_check=dict(state=result["state"] if evaluated else "UNVERIFIED", evaluated=evaluated))
 
 
-def project_saved_copper_path(snapshot, *, raw, terminal, terminal_gap, evidence_gap=None):
-    """Bind one external terminal pair, then analyze only the same saved bytes."""
+def _pair_frame_line(report, issues, anchors):
+    """Find one actual framed-out LINE in either anchor's contact neighborhood."""
+    frame = report.get("board_frame", {}).get("source")
+    if not frame:
+        return None
+    graph = defaultdict(list)
+    for contact in report.get("contacts", ()):
+        if contact["relation"] in ("OVERLAP", "TANGENT"):
+            a, b = contact["nodes"]
+            graph[a].append(b)
+            graph[b].append(a)
+    distance = dict.fromkeys(anchors, 0)
+    pending = deque(anchors)
+    while pending:
+        here = pending.popleft()
+        for other in graph[here]:
+            if other not in distance:
+                distance[other] = distance[here] + 1
+                pending.append(other)
+    lines = [(distance[node["node_id"]], node["source"]) for node in report.get("nodes", ())
+             if node["node_id"] in distance and node["source"]["kind"] == "LINE"
+             and node["frame_position"] in ("PROJECTION_OUTSIDE", "PROJECTION_NOT_CONTAINED")]
+    for _, origin in sorted(lines, key=lambda row: (row[0], row[1]["path"], row[1]["line"], row[1]["object_id"])):
+        for index, issue in enumerate(issues):
+            if (issue.get("code") in ("SAVED_COPPER_PROJECTION_OUTSIDE_FRAME", "SAVED_COPPER_PROJECTION_NOT_CONTAINED")
+                    and issue.get("location") == origin and frame in issue.get("related", ())):
+                return index
+    return None
+
+
+def _copper_terminal_admission(snapshot, *, raw, terminal, terminal_gap, evidence_gap=None):
     def stop(code, *, input="copper_terminals", file=None):
-        return dict(terminal_evidence=dict(state="UNVERIFIED", issues=(
-                    dict(state="UNVERIFIED", code=code, input=input, file=file),)),
-                    copper_path=dict(state="UNKNOWN", evaluated=False), issues=())
+        return None, dict(state="UNVERIFIED", issues=(
+                    dict(state="UNVERIFIED", code=code, input=input, file=file),))
 
     if evidence_gap is not None:
         return stop(evidence_gap, input="evidence")
@@ -363,13 +393,19 @@ def project_saved_copper_path(snapshot, *, raw, terminal, terminal_gap, evidence
         except _ERRORS:
             continue
         competing.append(TerminalSource(other_source, None, other_sha))
-    pair, proof = read_expected_pair(snapshot, supplied=PinnedExpectedTerminalPair(
+    return read_expected_pair(snapshot, supplied=PinnedExpectedTerminalPair(
         source, location, data, expected, identity.project_id, identity.revision,
         snapshot.observed_fingerprint, snapshot.pcb.document_id), competing_sources=tuple(competing))
+
+
+def project_saved_copper_path(snapshot, *, raw, terminal, terminal_gap, evidence_gap=None):
+    """Bind one external terminal pair, then analyze only the same saved bytes."""
+    pair, proof = _copper_terminal_admission(snapshot, raw=raw, terminal=terminal, terminal_gap=terminal_gap,
+                                              evidence_gap=evidence_gap)
     if pair is None:
         return dict(terminal_evidence=proof, copper_path=dict(state="UNKNOWN", evaluated=False), issues=())
 
-    from .native_file_copper_paths import analyze_pair, capture
+    from .native_file_copper_paths import analyze_pair, capture, pad_node_id
 
     read = capture(snapshot)
     start, end = pair
@@ -392,6 +428,10 @@ def project_saved_copper_path(snapshot, *, raw, terminal, terminal_gap, evidence
                            input="saved_copper_path", location=asdict(start.pad_net_source),
                            related=(asdict(end.pad_net_source),)))
     elif state == "UNKNOWN":
+        focus = _pair_frame_line(read.report, issues, (pad_node_id(start.pad_net_source.object_id),
+                                                      pad_node_id(end.pad_net_source.object_id)))
+        if focus is not None:
+            issues[focus] = dict(issues[focus], pair_related_frame_line=True)
         issues.append(dict(state="UNVERIFIED", code="SAVED_COPPER_PATH_COVERAGE_OR_CONTACT_UNVERIFIED",
                            input="saved_copper_path", location=asdict(start.pad_net_source),
                            related=(asdict(end.pad_net_source),)))
@@ -400,3 +440,121 @@ def project_saved_copper_path(snapshot, *, raw, terminal, terminal_gap, evidence
         result["witness"] = witness
     return dict(terminal_evidence=proof, copper_path=result, coverage=coverage, issues=issues,
                 possible_contacts=possible_contacts, incompatible_contacts=read.report.get("incompatible_contacts", ()))
+
+
+def read_residual_relation(snapshot, *, raw, relation):
+    from .native_file_residual_scope import ScopeGap, read_relation
+
+    if relation is None:
+        return None, residual_gap("independent_residual_relation_missing", input="residual_relation")
+    location, original = relation
+    try:
+        _, evidence = _held_scope(raw, snapshot)
+    except _ERRORS:
+        return None, residual_gap("residual_evidence_scope_unverified", input="evidence")
+    try:
+        source, expected = _source(evidence.get("residual_relation"))
+    except _ERRORS:
+        return None, residual_gap("residual_relation_independent_binding_required", input="residual_relation", file=location)
+    for descriptor in (*_competing_originals(evidence), evidence.get("clearance_rules"), evidence.get("copper_terminals")):
+        try:
+            competing_id, competing_sha = _source(descriptor)
+        except _ERRORS:
+            continue
+        if source == competing_id or expected == competing_sha:
+            return None, residual_gap("residual_relation_source_not_independent", input="residual_relation", file=location)
+    originals = snapshot.entry, *snapshot.pages, snapshot.pcb
+    if any(row.sha256 == expected for row in originals) or expected == sha256(raw).hexdigest():
+        return None, residual_gap("residual_relation_source_not_independent", input="residual_relation", file=location)
+    try:
+        return read_relation(snapshot, raw=original, locator=location, source_id=source, expected_sha256=expected), None
+    except ScopeGap as exc:
+        return None, residual_gap(str(exc), input="residual_relation", file=location)
+
+
+def residual_gap(code, *, input, file=None, custody=None, cause=None):
+    issue = dict(state="UNVERIFIED", code=code, input=input, file=file)
+    if cause is not None:
+        issue["cause"] = cause
+    return dict(custody=custody or {"state": "UNVERIFIED"}, residual=dict(state="UNKNOWN", evaluated=False),
+                issues=(issue,))
+
+
+def _residual_intent(parent, current, *, relation, raw, intent_input):
+    from .native_file_expected_terminals import TerminalSource
+    from .native_file_residual_intent import PinnedResidualIntent, read_terminal_change
+
+    locator, data = intent_input
+    try:
+        _, evidence = _held_scope(raw, current)
+        source, expected = _source(evidence.get("residual_intent"))
+    except _ERRORS:
+        return None, dict(state="UNVERIFIED", issues=(dict(state="UNVERIFIED", input="residual_intent",
+                      code="residual_intent_independent_binding_required", file=locator),))
+    competing = [TerminalSource(relation.source_id, relation.locator, relation.sha256)]
+    for descriptor in (*_competing_originals(evidence), evidence.get("clearance_rules"), evidence.get("copper_terminals")):
+        try:
+            other_source, other_sha = _source(descriptor)
+        except _ERRORS:
+            continue
+        competing.append(TerminalSource(other_source, None, other_sha))
+    p, c = relation.parent, relation.current
+    return read_terminal_change(parent, current, supplied=PinnedResidualIntent(
+        source, locator, data, expected, c.project_id, c.mode, c.variant,
+        p.revision, p.native_fingerprint, c.revision, c.native_fingerprint), competing_sources=tuple(competing))
+
+
+def _retained_residual_anchors(anchors, operands):
+    def key(terminal):
+        return (terminal.uid, terminal.pin, terminal.owner_id, terminal.local_pad_id,
+                terminal.pad_net_source.object_id, terminal.pcb_pad_net)
+
+    for anchor in anchors:
+        for roster in (operands.parent, operands.current):
+            matching = [row for row in roster if key(row.terminal) == key(anchor)]
+            if len(matching) != 1 or matching[0].purpose != "ACTIVE":
+                return False
+    return True
+
+
+def project_saved_residual(parent, current, *, relation, raw, anchor_input, anchor_gap, intent_input, intent_gap):
+    """Review one proved A/B scope; never issue a physical or write authorization."""
+    custody = relation.custody()
+    if intent_gap is not None:
+        return residual_gap(intent_gap[0], input="residual_intent", file=intent_gap[1], custody=custody)
+    if intent_input is None:
+        return residual_gap("residual_terminal_and_piece_proof_missing", input="saved_residual", custody=custody)
+    operands, intent = _residual_intent(parent, current, relation=relation, raw=raw, intent_input=intent_input)
+    issues = list(intent.get("issues", ()))
+    for cut in ("parent", "current"):
+        issues.extend((intent.get(cut) or {}).get("line_issues", ()))
+    result = dict(custody=custody, residual=dict(state="UNKNOWN", evaluated=False), terminal_intent=intent, issues=issues)
+    if operands is None:
+        return result
+
+    anchors, proof = _copper_terminal_admission(current, raw=raw, terminal=anchor_input, terminal_gap=anchor_gap)
+    result["anchor_evidence"] = proof
+    issues.extend(proof.get("issues", ()))
+    if anchors is None:
+        return result
+    if not _retained_residual_anchors(anchors, operands):
+        issues.append(dict(state="UNVERIFIED", code="RESIDUAL_ACTIVE_ANCHORS_UNVERIFIED", input="copper_terminals"))
+        return result
+
+    from .native_file_residual import analyze, selection
+
+    scope = selection(current, anchors=anchors)
+    if scope is None:
+        issues.append(dict(state="UNVERIFIED", code="RESIDUAL_ANCHOR_PHYSICAL_SCOPE_UNVERIFIED", input="copper_terminals"))
+        return result
+    native_layer, net_id, anchor_ids = scope
+    outcome = analyze(parent, current, operands=operands, native_layer=native_layer, net_id=net_id,
+                      anchor_pad_net_ids=anchor_ids)
+    issues.extend(outcome["issues"])
+    candidates = outcome["candidates"] if outcome["state"] == "OBSERVED" else ()
+    state = "REVIEW_ONLY" if candidates else outcome["state"]
+    result["residual"] = dict(state=state, evaluated=outcome["evaluated"], main_path=outcome["main_path"],
+                              intent_complete=outcome["intent_complete"], pieces_complete=outcome["pieces_complete"],
+                              native_layer=native_layer, saved_net_label=net_id, write_authorized=False,
+                              release_authorized=False, candidates=candidates)
+    return result
