@@ -579,6 +579,12 @@ class Workbench:
                  si3_navigation_authorize=None):
         self.si3_authorize = si3_authorize
         self.si3_navigation_authorize = si3_navigation_authorize
+        self.entry_readers = (
+            ("SI3 检查结果", callable(si3_authorize)),
+            ("任务接续", callable(continuation_reader) or callable(continuation_authorize)),
+            ("方向建议", callable(direction_reader) or callable(anomaly_reader)),
+            ("当前主动请求", callable(current_request_reader)),
+        )
         import tkinter as tk
         from tkinter import filedialog, ttk
 
@@ -609,6 +615,7 @@ class Workbench:
         self.tabs.grid(row=1, column=0, sticky="nsew", padx=12)
         overview = self._page("项目总览")
         self.overview = self._text(overview, "overview")
+        self._write(self.overview, self._entry_guidance())
         self.edit_page = self._page("工程配置")
         self._build_editor()
         self.data_page = self._page("器件与资料")
@@ -638,6 +645,22 @@ class Workbench:
         pane.columnconfigure(0, weight=1)
         self.tabs.add(pane, text=title)
         return pane
+
+    def _entry_guidance(self):
+        if self.snapshot is None:
+            return (
+                "先打开已有逻辑工作区\n\n"
+                "点「打开工作区…」，先选已初始化的工程数据库，再选与该工程对应的独立来源锚。"
+                "工作台不会扫描附近文件、创建工程或猜测来源锚。\n\n"
+                "还没有数据库和来源锚？先准备独立提供的工程包（包含 task 与 logical 的 JSON），"
+                "再用 python -m forgepcb config init --db DB --origin ORIGIN --bundle BUNDLE 初始化。"
+                "缺工程包时，请向工程提供方索取。打开工程不等于接入独立结果或建议来源。"
+            )
+        sources = "\n".join(
+            f"{label}：{'已配置读取入口，仍须显式读取并核验' if present else '未接独立宿主，保持未核'}"
+            for label, present in self.entry_readers
+        )
+        return f"读取入口（不是已核结果或授权）\n{sources}"
 
     def _text(self, parent, name, *, row=0, columns=1):
         ttk, tk = self.ttk, self.tk
@@ -1246,7 +1269,7 @@ class Workbench:
                                            from_seed=self.seed_started and draft is not None)
             self.draft_loaded = False
         self.project_name.set(f"{snapshot['project_id']} · {snapshot['revision']}（任务代 {snapshot['generation']}）")
-        self._write(self.overview, _overview_text(snapshot))
+        self._write(self.overview, _overview_text(snapshot) + "\n\n" + self._entry_guidance())
         self._query_target_changed()
         options = _declaration_options(draft, self.seed_basis, snapshot.get("configuration"), explicit=False)
         if not keep and (redraw or options != self.options):

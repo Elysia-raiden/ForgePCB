@@ -61,6 +61,8 @@ class _UnmappedResults(Workbench):
 
     def __init__(self, service):
         self.service, self.snapshot = service, service.show()
+        self.entry_readers = (("SI3 检查结果", False), ("任务接续", False),
+                              ("方向建议", False), ("当前主动请求", False))
         self.snapshot_unavailable = None
         self.rejected_pin = None
         self.draft = _draft_from_configuration(self.snapshot["configuration"])

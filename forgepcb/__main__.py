@@ -231,7 +231,11 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--measure", action="store_true")
     configuration_cli.add_parser(commands)
-    p = commands.add_parser("workbench", help="打开离线中文逻辑配置工作台")
+    p = commands.add_parser(
+        "workbench", help="打开离线中文逻辑配置工作台",
+        description="打开已初始化的逻辑工作区。也可不带参数打开窗口，再选择数据库和对应的独立来源锚。",
+        epilog=("没有工作区时，先准备独立提供的工程包，再用 python -m forgepcb config init --db DB --origin ORIGIN "
+                "--bundle BUNDLE 初始化。打开文件不会授权读取独立结果或建议。"))
     source = p.add_mutually_exclusive_group()
     source.add_argument("--db", type=Path, help="已有本地逻辑工作区数据库")
     source.add_argument("--workspace", dest="db", type=Path, help="--db 的别名")

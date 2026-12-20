@@ -24,12 +24,17 @@ def add_parser(commands):
                           ("replace-task", "按父针登记独立任务包的新代次"),
                           ("commit-logical", "提交经独立审批的完整逻辑目标")):
         parser = actions.add_parser(action, help=label)
+        if action == "seed":
+            parser.description = label
+            parser.epilog = ("仅当 state 为 AVAILABLE 时，单独保存返回中的 draft 对象供 preview --draft 使用。"
+                             "不要把完整回复作为草稿。未核到独立初稿时，请向工程提供方索取。")
         parser.add_argument("--db", type=Path, required=True, help="专用本地 SQLite 文件")
         parser.add_argument("--origin", type=Path, required=True, help="单独保存的工程锚点文件")
         if action == "init":
             parser.add_argument("--bundle", type=Path, required=True, help="{task, logical} JSON")
         if action in ("preview", "confirm"):
-            parser.add_argument("--draft", type=Path, required=True, help="候选配置 JSON")
+            parser.add_argument("--draft", type=Path, required=True,
+                                help="候选配置 JSON 对象；从 seed 获取时只保存 draft 字段，不使用完整回复")
         if action in ("seed", "preview", "confirm", "show", "query", "facts", "results", "anomaly", "continuation", "changes",
                       "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action not in ("show", "preview"), help="可信工作区尾针")
