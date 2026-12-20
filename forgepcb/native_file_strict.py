@@ -75,16 +75,22 @@ def _missing_pair(report, consumers, endpoints, dual):
         relevant = {"file_set_drifted", "consumer_input_drifted", "retained_identity_drifted",
                     "missing_declared_document", "retained_file_mismatch", "retained_project_name_mismatch",
                     "unexpected_retained_path", "invalid_or_unavailable_retained_identity"}
-        first = next((gap for gap in report.gaps if gap.reason in relevant),
-                     report.gaps[0] if report.gaps else None)
+        first = next((gap for gap in report.gaps if gap.severity == "BLOCKING"), None)
+        if first is None:
+            first = next((gap for gap in report.gaps if gap.reason in relevant),
+                         report.gaps[0] if report.gaps else None)
         slot, location = "native_files", first.location if first else None
         if first and first.reason == "consumer_input_drifted":
             slot, location = first.location, None
         elif first and first.reason in {"retained_identity_drifted", "invalid_or_unavailable_retained_identity"}:
             slot = "identity"
-        return _unverified(first.reason if first else "native_file_observation_unverified",
-                           input=slot, file=location, object_id=first.object_id if first else None,
-                           next_step=first.next_step if first else "reopen_same_complete_file_set")
+        issue = _issue("UNVERIFIED", first.reason if first else "native_file_observation_unverified",
+                       input=slot, file=location, object_id=first.object_id if first else None,
+                       next_step=first.next_step if first else "reopen_same_complete_file_set")
+        if first is not None:
+            issue.update({key: value for key, value in first.record().items()
+                          if key in ("severity", "sources", "fields")})
+        return _result("UNVERIFIED", (issue,))
     if report.identity_state != "MATCH":
         return _unverified("independent_native_file_identity_unverified", input="identity",
                            next_step="compare_independently_retained_identity")

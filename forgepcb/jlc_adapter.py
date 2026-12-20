@@ -150,6 +150,14 @@ class _Evidence:
         self.opaque = []
         self.records = []
         self.canvases = []
+        self.document_conflicts = []
+
+    def document_conflict(self, reason, first, second):
+        # Preserve the adapter's two legacy source gaps. The native file
+        # report can present the actual pair without matching flattened rows.
+        self.document_conflicts.append((reason, first, second))
+        for domain, uid, where in (first, second):
+            _unsupported(self, domain + "/DOCHEAD", where, uid, reason)
 
     def gap(self, reason, locator, uid=""):
         self.gaps.append(Gap(reason, locator, uid))
@@ -252,8 +260,12 @@ def _check_logical_lines(uuid, dochead, selected, versions, duplicates, evidence
             evidence.block(wires[key], "unproven_schematic_wire_members")
 
 
-def _records(file, evidence, *, read_pad_nets, composite=False):
-    """同一 DOCHEAD 身份内，所有种类、墓碑共用键。先查所有等票冲突再取最新。"""
+def _records(file, evidence, *, read_pad_nets, composite=False, observed_headers=None):
+    """同一 DOCHEAD 身份内，所有种类、墓碑共用键。先查所有等票冲突再取最新。
+
+    An optional fresh map retains the exact composite headers reached before
+    the existing stop, for diagnostics only; it does not admit a document.
+    """
     try:
         text = file.text().replace("\r\n", "\n").replace("\r", "\n")
     except ValueError as error:
@@ -262,7 +274,7 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
     doc = client = primary_where = None
     logical_header = None
     section = None
-    headers = {}
+    headers = {} if observed_headers is None else observed_headers
     devices = {}
     versions = defaultdict(dict)
     conflicts, duplicates = set(), set()
@@ -297,9 +309,9 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
                     section = key
                     if ident in headers:
                         first_kind, first_location = headers[ident]
-                        for kind, location in ((first_kind, first_location), (domain, where)):
-                            _unsupported(evidence, kind + "/DOCHEAD", location, ident,
-                                         "duplicate_document_uuid")
+                        evidence.document_conflict("duplicate_document_uuid",
+                                                   (first_kind, ident, first_location),
+                                                   (domain, ident, where))
                         section = domain, None
                     else:
                         headers[ident] = domain, where
@@ -308,8 +320,9 @@ def _records(file, evidence, *, read_pad_nets, composite=False):
                         elif domain not in _KINDS or doc is not None:
                             reason = "multiple_primary_documents" if domain in _KINDS else "unsupported_document"
                             if reason == "multiple_primary_documents":
-                                _unsupported(evidence, doc[0] + "/DOCHEAD", primary_where, doc[1], reason)
-                            _unsupported(evidence, domain + "/DOCHEAD", where, ident, reason)
+                                evidence.document_conflict(reason, (*doc, primary_where), (domain, ident, where))
+                            else:
+                                _unsupported(evidence, domain + "/DOCHEAD", where, ident, reason)
                             section = domain, None
                         else:
                             doc, primary_where = key, where

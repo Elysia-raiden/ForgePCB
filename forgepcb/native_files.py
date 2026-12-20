@@ -93,11 +93,45 @@ class NativeFileFact:
 
 
 @dataclass(frozen=True)
+class NativeDocumentOrigin:
+    file: str
+    line: int
+    record_type: str
+    document_type: str | None
+    object_id: str | None
+
+
+@dataclass(frozen=True)
+class NativeProfileField:
+    pointer: str
+    expected_type: str
+    actual_type: str
+
+
+@dataclass(frozen=True)
 class NativeFilesGap:
     reason: str
     location: str | None
     object_id: str | None
     next_step: str
+    severity: str | None = None
+    sources: tuple[NativeDocumentOrigin, ...] = ()
+    fields: tuple[NativeProfileField, ...] = ()
+
+    def record(self):
+        row = asdict(self)
+        for key in ("severity", "sources", "fields"):
+            if not row[key]:
+                del row[key]
+        return row
+
+
+@dataclass(frozen=True)
+class NativeGapCounts:
+    total: int
+    omitted: int
+    blocking_total: int
+    blocking_omitted: int
 
 
 @dataclass(frozen=True)
@@ -113,17 +147,21 @@ class NativeFilesReport:
     gaps: tuple[NativeFilesGap, ...] = ()
     format: str = INSPECTION_FORMAT
     consumers: dict | None = None
+    native_gap_counts: NativeGapCounts | None = None
 
     def record(self):
         output = asdict(self)
         if self.consumers is None:
             output.pop("consumers")
+        if self.native_gap_counts is None:
+            output.pop("native_gap_counts")
+        output["gaps"] = tuple(gap.record() for gap in self.gaps)
         return output
 
 
 class _Stop(ValueError):
-    def __init__(self, reason, location=None, object_id=None, next_step="select_explicit_folder_files"):
-        self.gap = NativeFilesGap(reason, location, object_id, next_step)
+    def __init__(self, reason, location=None, object_id=None, next_step="select_explicit_folder_files", **details):
+        self.gap = NativeFilesGap(reason, location, object_id, next_step, **details)
 
 
 def _label(value):
@@ -222,7 +260,31 @@ def _selected_bytes(root, name, stamp, *, limit):
         raise _Stop("file_set_drifted", name, next_step="reopen_same_complete_file_set") from None
 
 
+def _profile_fields(doc):
+    # Describe only already-parsed entry fields required to be JSON objects.
+    # No UUID or semantic equivalence can be inferred from a wrong type.
+    if type(doc) is not dict:
+        return ()
+    kinds = {dict: "object", list: "array", str: "string", bool: "boolean",
+             int: "number", type(None): "null"}
+
+    def field(container, key, pointer):
+        if key not in container:
+            return NativeProfileField(pointer, "object", "missing")
+        kind = type(container[key])
+        if kind is not dict:
+            return NativeProfileField(pointer, "object", kinds.get(kind, "number"))
+        return None
+
+    profile = field(doc, "profile", "#/profile")
+    if profile is not None:
+        return (profile,)
+    return tuple(issue for key in ("pcbs", "sheets")
+                 if (issue := field(doc["profile"], key, "#/profile/" + key)) is not None)
+
+
 def _profile(entry):
+    doc = None
     try:
         doc = jlc_adapter._object(jlc_adapter.artifact(entry.data, location=entry.relative_path).text())
         profile = doc["profile"]
@@ -232,7 +294,9 @@ def _profile(entry):
                 or not all(_label(uid) for uid in (*boards, *pages))):
             raise ValueError
     except _ERRORS:
-        raise _Stop("invalid_folder_profile", entry.relative_path) from None
+        fields = _profile_fields(doc)
+        location = entry.relative_path + (fields[0].pointer if fields else "")
+        raise _Stop("invalid_folder_profile", location, severity="BLOCKING", fields=fields) from None
     if len(boards) != 1:
         raise _Stop("exactly_one_declared_pcb_required", entry.relative_path + "#/profile/pcbs")
     if boards.keys() & pages.keys():
@@ -240,11 +304,34 @@ def _profile(entry):
     return doc["name"], {("PCB", uid) for uid in boards} | {("SCHEMATIC", uid) for uid in pages}
 
 
+def _document_conflict(reason, first, second, *, next_step="select_matching_declared_document"):
+    def origin(header):
+        domain, uid, where = header
+        file, _, line = where.rpartition(":")
+        return NativeDocumentOrigin(file, int(line), "DOCHEAD",
+                                    domain if _label(domain) else None, uid if _label(uid) else None)
+
+    return NativeFilesGap(reason, second[2], second[1], next_step,
+                          severity="BLOCKING", sources=(origin(first), origin(second)))
+
+
 def _inspect_captured(rows, identity):
     entry = next(row for row in rows if row.role == "ENTRY")
     name, declared = _profile(entry)
     observed, headers, structural = set(), {}, True
-    parsed, gaps = [], []
+    parsed, conflicts, blockers, advisory = [], [], [], []
+    blocking_total = advisory_total = 0
+
+    def diagnostic(gap):
+        nonlocal blocking_total, advisory_total
+        if gap.severity == "BLOCKING":
+            blocking_total += 1
+            bucket = conflicts if gap.sources else blockers
+        else:
+            advisory_total += 1
+            bucket = advisory
+        if len(bucket) < _GAP_LIMIT:
+            bucket.append(gap)
     for row in rows:
         if row is entry:
             parsed.append(row)
@@ -254,8 +341,10 @@ def _inspect_captured(rows, identity):
         # admits the narrow existing primary-header/embedded-library grammar.
         evidence = jlc_adapter._Evidence()
         raw = jlc_adapter.artifact(row.data, location=row.relative_path)
+        seen_headers = {}
         try:
-            document = jlc_adapter._records(raw, evidence, read_pad_nets=False, composite=True)
+            document = jlc_adapter._records(raw, evidence, read_pad_nets=False, composite=True,
+                                            observed_headers=seen_headers)
         except _ERRORS:
             evidence.gap("invalid_native_document", row.relative_path)
             document = None
@@ -263,36 +352,49 @@ def _inspect_captured(rows, identity):
             structural = False
             parsed.append(row)
         else:
-            (domain, uid), _, _, seen_headers = document
+            (domain, uid), _, _, _ = document
             valid_uid = uid if _label(uid) else None
             expected_domain = "SCH_PAGE" if row.role == "SCHEMATIC" else "PCB"
             tag = row.role, valid_uid
             if domain != expected_domain or tag not in declared or tag in observed:
                 structural = False
-                gaps.append(NativeFilesGap("unexpected_or_duplicate_document", row.relative_path,
-                                           valid_uid, "select_matching_declared_document"))
+                diagnostic(NativeFilesGap("unexpected_or_duplicate_document", row.relative_path,
+                                          valid_uid, "select_matching_declared_document", severity="BLOCKING"))
             else:
                 observed.add(tag)
             parsed.append(replace(row, document_id=valid_uid))
-            for doc_id, (_, where) in seen_headers.items():
-                if doc_id in headers:
-                    structural = False
-                    gaps.append(NativeFilesGap("duplicate_document_uuid", where, doc_id,
-                                               "select_matching_declared_document"))
-                headers[doc_id] = where
-        for issue in evidence.gaps:
+        # A failed parse still withholds its primary document and snapshot;
+        # only already-encountered DOCHEAD origins can explain a conflict.
+        for doc_id, (kind, where) in seen_headers.items():
+            current = kind, doc_id, where
+            if doc_id in headers:
+                structural = False
+                diagnostic(_document_conflict("duplicate_document_uuid", headers[doc_id], current))
+            else:
+                headers[doc_id] = current
+        for reason, first, second in evidence.document_conflicts:
+            diagnostic(_document_conflict(reason, first, second, next_step="review_original_native_record"))
+        for index, issue in enumerate(evidence.gaps):
             if issue.reason in _STRUCTURE_GAPS:
                 structural = False
-            if len(gaps) < _GAP_LIMIT:
-                gaps.append(NativeFilesGap(issue.reason, issue.locator, issue.native_id or None,
-                                           "review_original_native_record"))
-            elif len(gaps) == _GAP_LIMIT:
-                gaps.append(NativeFilesGap("additional_gaps_omitted", None, None, "review_original_native_record"))
+                continue  # already represented by each actual pair above
+            diagnostic(NativeFilesGap(issue.reason, issue.locator, issue.native_id or None,
+                                      "review_original_native_record",
+                                      severity="BLOCKING" if document is None and index == len(evidence.gaps) - 1
+                                      else "ADVISORY"))
     for role, uid in sorted(declared - observed):
         structural = False
         section = "pcbs" if role == "PCB" else "sheets"
-        gaps.append(NativeFilesGap("missing_declared_document", entry.relative_path + "#/profile/" + section,
-                                   uid, "select_missing_declared_file"))
+        diagnostic(NativeFilesGap("missing_declared_document", entry.relative_path + "#/profile/" + section,
+                                  uid, "select_missing_declared_file", severity="BLOCKING"))
+    # Keep known paired blockers ahead of single-sided consequences and
+    # ordinary parser notices, including when the earlier file filled the cap.
+    gaps = (conflicts + blockers + advisory)[:_GAP_LIMIT]
+    native_gap_counts = None
+    if (total := blocking_total + advisory_total) > len(gaps):
+        native_gap_counts = NativeGapCounts(total, total - len(gaps), blocking_total,
+                                            max(0, blocking_total - _GAP_LIMIT))
+        gaps.append(NativeFilesGap("additional_gaps_omitted", None, None, "review_original_native_record"))
     facts = tuple(NativeFileFact(row.relative_path, row.role, row.document_id, row.sha256, len(row.data))
                   for row in parsed)
     state, bound, matched = "OBSERVED" if structural else "HOLD", "UNBOUND", None
@@ -324,7 +426,8 @@ def _inspect_captured(rows, identity):
     fingerprint = project.digest({row.relative_path: row.sha256 for row in parsed})
     domains = ("file_bytes", "declared_document_set") if structural else ("file_bytes",)
     report = NativeFilesReport(state, bound, name, matched.project_id if matched else None,
-                               matched.revision if matched else None, fingerprint, facts, domains, tuple(gaps))
+                               matched.revision if matched else None, fingerprint, facts, domains, tuple(gaps),
+                               native_gap_counts=native_gap_counts)
     if state != "OBSERVED":
         return report, None
     return report, NativeFileSnapshot(name, entry, tuple(r for r in parsed if r.role == "SCHEMATIC"),
