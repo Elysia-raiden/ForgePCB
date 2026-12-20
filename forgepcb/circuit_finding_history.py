@@ -112,20 +112,55 @@ def _exact_keys(value, fields):
         raise ValueError("history fields do not match the format")
 
 
+@dataclass(frozen=True, repr=False)
+class _HistoryPoint:
+    index: int
+    pin: str
+    version: dict
+    evidence_end: int
+    confirmation: dict | None
+
+
 def _context_index(state):
     versions = state["versions"]
     # The next version's parent is a proven prior live tail; do not infer
     # intermediate pin aliases from matching revision or snapshot alone.
     pins = [row["parent_pin"] for row in versions[1:]] + [state["pin"]]
-    if len(set(pins)) != len(versions):
+    if not versions or len(set(pins)) != len(versions) or not all(map(_sha, pins)):
         raise ValueError("workspace history has ambiguous tails")
-    return {pin: (i, version) for i, (pin, version) in enumerate(zip(pins, versions, strict=True))}
+
+    # Workspace already replays and verifies the complete transaction chain.
+    # Locate its exact prefix at every recovered version boundary; a later
+    # confirmation must never be used by the plan at an earlier claim pin.
+    cut_indexes = {pin: index for index, pin in enumerate(pins)}
+    contexts, confirmations = {}, set()
+    tail = confirmation = None
+    for position, entry in enumerate(state["evidence"], 1):
+        tail = digest([position, tail, canonical(entry)])
+        if entry.get("action") == "configuration":
+            confirmation = entry["result"]
+            event_id = confirmation["event"]["event_id"]
+            if confirmation["state"] != "COMMITTED" or not _sha(event_id) or event_id in confirmations:
+                raise ValueError("workspace history has ambiguous confirmations")
+            confirmations.add(event_id)
+        if tail in cut_indexes:
+            index = cut_indexes[tail]
+            if index != len(contexts):
+                raise ValueError("workspace history prefixes are out of order")
+            contexts[tail] = _HistoryPoint(index, tail, versions[index], position, confirmation)
+    if (tail != state["pin"] or len(contexts) != len(versions)
+            or confirmation != state["configuration_confirmation"]):
+        raise ValueError("workspace history prefixes do not bind their confirmed cut")
+    return contexts
 
 
 def _plan(state, context):
-    index, version = context
-    point = state | dict(task=version["task"], inputs=version["inputs"],
-                         versions=state["versions"][:index + 1], checkpoint=version["checkpoint"])
+    version = context.version
+    prefix = state["versions"][:context.index + 1]
+    point = dict(task=version["task"], inputs=version["inputs"], pin=context.pin, origin=state["origin"],
+                 versions=prefix, checkpoint=version["checkpoint"],
+                 blockers=state["blockers"] if context.pin == state["pin"] else version["task"].blockers,
+                 evidence=state["evidence"][:context.evidence_end], configuration_confirmation=context.confirmation)
     report, catalog, controls = dispatch_inputs(point)
     if report["status"] != "PLANNED":
         raise ValueError("historical confirmed rule plan unavailable")
@@ -150,9 +185,8 @@ def _original(state, contexts, plans, rows, folder, record):
     claim = basis["claim"]
     pin = claim["workspace_pin"]
     context = contexts[pin]
-    generation, version = context
-    _, observed = contexts[record["observed_pin"]]
-    observed_generation = observed["task"].generation
+    generation, version = context.index, context.version
+    observed_generation = contexts[record["observed_pin"]].version["task"].generation
     logical = version["inputs"]["logical"]
     if (logical.revision != queue.revision or version["task"].generation != claim["task_generation"]
             or artifact is None or artifact["snapshot_sha256"] != logical.snapshot().fingerprint
