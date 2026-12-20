@@ -1,6 +1,6 @@
 """Scoped geometry from the existing offline file capture, never a board verdict."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -18,6 +18,136 @@ class PoseReference:
     sides: dict
 
 
+POSE_REFERENCE_FORMAT = "forgepcb.native-files-pose-reference/1"
+_SOURCE_FIELDS = ("source_id", "project_id", "revision", "native_fingerprint", "editor")
+_COORDINATES = {"frame": "native_top", "length_unit": "mil", "angle_unit": "deg"}
+_REFERENCE_KEYS = {"ref", "object_id", "layer", "locked", "position_mil_deg", "lock_mm_deg"}
+_SHA = re.compile(r"[0-9a-f]{64}")
+_ERRORS = (AttributeError, ArithmeticError, KeyError, RecursionError, TypeError, ValueError)
+
+
+@dataclass(frozen=True)
+class PoseEvidenceSource:
+    """External expected source, digest and cut. The locator is never opened."""
+
+    source_id: str
+    locator: str
+    sha256: str
+    project_id: str
+    revision: str
+    native_fingerprint: str
+    editor: str
+
+
+class PoseEvidenceError(ValueError):
+    def __init__(self, code, locator=None):
+        super().__init__(code)
+        self.code, self.locator = code, locator
+
+
+@dataclass(frozen=True)
+class RetainedPoseObservation:
+    source: PoseEvidenceSource
+    raw: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _PoseReferenceItem:
+    ref: str
+    object_id: str
+    layer: str
+    position: tuple
+    lock: tuple | None
+
+
+@dataclass(frozen=True)
+class RetainedPoseReference:
+    source: PoseEvidenceSource
+    native_layers: tuple[tuple[str, int], ...]
+    items: tuple[_PoseReferenceItem, ...]
+
+    def _reference(self):
+        return PoseReference(
+            {row.ref: row.position for row in self.items},
+            {row.ref: row.lock for row in self.items if row.lock is not None},
+            dict(coordinates=dict(_COORDINATES), native_layers=dict(self.native_layers),
+                 items=[dict(ref=row.ref, object_id=row.object_id, layer=row.layer,
+                             locked=row.lock is not None) for row in self.items]),
+        )
+
+
+def _identifier(value):
+    return type(value) is str and value == value.strip() and value.isprintable() and 0 < len(value) <= 160
+
+
+def _assert_source(raw, source, lane):
+    if (type(source) is not PoseEvidenceSource
+            or not all(_identifier(getattr(source, key)) for key in (*_SOURCE_FIELDS, "locator"))
+            or not all(type(value) is str and _SHA.fullmatch(value)
+                       for value in (source.sha256, source.native_fingerprint))):
+        raise PoseEvidenceError(f"{lane}_source_unverified")
+    if type(raw) is not bytes or sha256(raw).hexdigest() != source.sha256:
+        raise PoseEvidenceError(f"{lane}_digest_mismatch", source.locator)
+
+
+def decode_pose_observation(raw: bytes, *, source: PoseEvidenceSource) -> RetainedPoseObservation:
+    """Verify the held original nets.json without changing its legacy format."""
+    lane = "pose_observation"
+    _assert_source(raw, source, lane)
+    try:
+        _, _, seal = nets.decode(raw)
+        body = json.loads(raw, object_pairs_hook=nets.unique_object)["value"]
+    except _ERRORS:
+        raise PoseEvidenceError(f"{lane}_invalid", source.locator) from None
+    if (not seal or type(seal["schema"]) is not int or seal["schema"] != 1
+            or (seal["fingerprint"], seal["editor"]) != (source.native_fingerprint, source.editor)):
+        raise PoseEvidenceError(f"{lane}_cut_or_editor_mismatch", source.locator)
+    if any(body[side]["projectId"] != source.project_id for side in ("sch", "pcb")):
+        raise PoseEvidenceError(f"{lane}_project_mismatch", source.locator)
+    return RetainedPoseObservation(source, raw)
+
+
+def decode_pose_reference(raw: bytes, *, source: PoseEvidenceSource) -> RetainedPoseReference:
+    """Keep separately retained position, UID, face and lock roles immutable."""
+    lane = "pose_reference"
+    _assert_source(raw, source, lane)
+    try:
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=nets.unique_object)
+        if (type(data) is not dict or set(data) != {"format", "coordinates", "native_layers", "items", *_SOURCE_FIELDS}
+                or data["format"] != POSE_REFERENCE_FORMAT or data["coordinates"] != _COORDINATES
+                or type(data["items"]) is not list or not data["items"]):
+            raise ValueError
+        if any(data[key] != getattr(source, key) for key in _SOURCE_FIELDS):
+            raise PoseEvidenceError(f"{lane}_source_or_cut_mismatch", source.locator)
+        layers = data["native_layers"]
+        if (type(layers) is not dict or layers != {"T": 1, "B": 2}
+                or any(type(layer) is not int for layer in layers.values())):
+            raise ValueError
+        refs, ids, rows = set(), set(), []
+        for row in data["items"]:
+            if type(row) is not dict or row.keys() != _REFERENCE_KEYS:
+                raise ValueError
+            ref, uid = row["ref"], row["object_id"]
+            position, lock = row["position_mil_deg"], row["lock_mm_deg"]
+            if (not _identifier(ref) or not _identifier(uid) or ref in refs or uid in ids
+                    or row["layer"] not in ("T", "B") or type(row["locked"]) is not bool
+                    or type(position) is not list or (lock is not None and type(lock) is not list)
+                    or row["locked"] is not (lock is not None)):
+                raise ValueError
+            mechanical._pose(ref, position)
+            if lock is not None:
+                mechanical._pose(ref, lock)
+            refs.add(ref)
+            ids.add(uid)
+            rows.append(_PoseReferenceItem(ref, uid, row["layer"], tuple(position),
+                                           None if lock is None else tuple(lock)))
+    except PoseEvidenceError:
+        raise
+    except _ERRORS:
+        raise PoseEvidenceError(f"{lane}_invalid", source.locator) from None
+    return RetainedPoseReference(source, tuple(sorted(layers.items())), tuple(rows))
+
+
 @dataclass(frozen=True)
 class GeometryEvidence:
     """Supplied by the host, not created from the candidate under review."""
@@ -26,6 +156,8 @@ class GeometryEvidence:
     observations: bytes | None = field(default=None, repr=False)
     observations_sha256: str | None = None
     reference: PoseReference | None = None
+    retained_observation: RetainedPoseObservation | None = None
+    retained_reference: RetainedPoseReference | None = None
 
 
 def _gap(code, locator, native_id=None):
@@ -117,7 +249,144 @@ def _pose_locator(pcb, primary, components, error):
     return _gap("saved_or_exported_pose_unverified", f"{pcb}:{line[1]}" if line else pcb)
 
 
-def _check_poses(result, snapshot, evidence, artifacts):
+def _select_retained(snapshot, evidence, result):
+    """A missing or stale arm does not discard the other arm or the frame."""
+    observation, reference = evidence.retained_observation, evidence.retained_reference
+    expected = evidence.binding
+    scope = (expected.project_id, expected.revision, snapshot.observed_fingerprint, expected.editor)
+
+    def scoped(value, kind, lane):
+        if value is None:
+            return None
+        if type(value) is kind and type(value.source) is PoseEvidenceSource:
+            source = value.source
+            if (source.project_id, source.revision, source.native_fingerprint, source.editor) == scope:
+                return value
+            locus = source.locator
+        else:
+            locus = snapshot.pcb.relative_path
+        result["gaps"].append(_gap(f"{lane}_current_cut_unverified", locus))
+        return None
+
+    observation = scoped(observation, RetainedPoseObservation, "pose_observation")
+    reference = scoped(reference, RetainedPoseReference, "pose_reference")
+    if (observation is not None and reference is not None
+            and (observation.source.source_id == reference.source.source_id
+                 or observation.source.locator == reference.source.locator)):
+        result["gaps"].append(_gap("pose_reference_not_independent", reference.source.locator))
+        reference = None
+    sources = {
+        lane: dict(source_id=item.source.source_id, locator=item.source.locator, sha256=item.source.sha256)
+        for lane, item in (("observation", observation), ("reference", reference)) if item is not None
+    }
+    context = dict(sources=sources, reference_state="BOUND" if reference is not None else "UNVERIFIED")
+    return replace(evidence, observations=observation.raw if observation is not None else None,
+                   observations_sha256=observation.source.sha256 if observation is not None else None,
+                   reference=reference._reference() if reference is not None else None), context
+
+
+def _exported_pose_index(rows, saved, pcb_ids, locator, gaps):
+    """Collect exact, independently comparable rows without forgiving omissions."""
+    if type(rows) is not list:
+        gaps.append(_gap("pose_observation_shape_or_coverage_unverified", locator))
+        return {}
+    candidates, seen = {}, set()
+    for number, row in enumerate(rows):
+        item_location = f"{locator}#/value/poses/{number}"
+        try:
+            ref = native_poses._text(row.get("ref") if type(row) is dict else None)
+        except ValueError:
+            gaps.append(_gap("pose_observation_shape_or_coverage_unverified", item_location))
+            continue
+        uid = saved[ref][0] if ref in saved else pcb_ids.get(ref)
+        if ref in seen:
+            candidates.pop(ref, None)
+            gaps.append(_gap("pose_observation_duplicate_row", item_location, uid))
+            continue
+        seen.add(ref)
+        if ref not in saved:
+            gaps.append(_gap("pose_observation_extra_row", item_location, uid))
+            continue
+        if ref not in pcb_ids:
+            gaps.append(_gap("pose_observation_netlist_identity_unverified", item_location, uid))
+            continue
+        try:
+            if set(row) not in (native_poses._FIELDS, native_poses._FIELDS | {"object_id"}):
+                raise ValueError
+            native_poses._pose(row, "layer", "angle")
+            if "object_id" in row:
+                native_poses._text(row["object_id"])
+        except _ERRORS:
+            gaps.append(_gap("pose_observation_shape_or_coverage_unverified", item_location, uid))
+            continue
+        candidates[ref] = row
+    for ref in sorted(saved.keys() - seen):
+        gaps.append(_gap("pose_observation_shape_or_coverage_unverified", locator, saved[ref][0]))
+    for ref in sorted(pcb_ids.keys() - saved.keys() - seen):
+        gaps.append(_gap("pose_observation_extra_netlist_identity", locator, pcb_ids[ref]))
+    return candidates
+
+
+def _mismatch(result, lane, locator, uid):
+    result["pose_check"]["state"] = "MISMATCH"
+    if lane == "observation":
+        result["pose_check"]["observation_state"] = "MISMATCH"
+    result["gaps"].append(_gap(f"pose_{lane}_mismatch", locator, uid))
+
+
+def _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_source, export_rows):
+    """Reuse both comparators on the proven identity of one original row at a time."""
+    pcb_ids = {part.ref: uid for uid, part in pcb.items()}
+    loc = evidence.retained_observation.source.locator
+    prior = len(result["gaps"])
+    observed = _exported_pose_index(export_rows, saved, pcb_ids, loc, result["gaps"])
+    matches = {}
+
+    def at(ref):
+        uid, key, _ = components[ref]
+        return f"{pcb_source}:{primary.board[key].line}", uid
+
+    for ref, row in sorted(observed.items()):
+        locator, uid = at(ref)
+        evidence_uid = pcb_ids[ref]
+        try:
+            checked, = native_poses._checked_poses({ref: saved[ref]}, [row], {evidence_uid: pcb[evidence_uid]})
+            matches[ref] = dict(checked, locator=locator)
+        except ValueError:
+            _mismatch(result, "observation", locator, uid)
+        except ArithmeticError:
+            result["gaps"].append(_gap("saved_or_exported_pose_unverified", locator, uid))
+    if len(matches) == len(saved) and len(result["gaps"]) == prior:
+        result["pose_check"]["observation_state"] = "MATCH"
+
+    ref = evidence.reference
+    if type(ref) is not PoseReference:
+        result["gaps"].append(_gap("independent_pose_lock_reference_missing", pcb_source))
+        return
+    claim_loc = evidence.retained_reference.source.locator
+    side_rows = {item["ref"]: item for item in ref.sides["items"]}
+    for name in sorted(saved.keys() - ref.expected.keys()):
+        result["gaps"].append(_gap("pose_reference_coverage_unverified", claim_loc, saved[name][0]))
+    for name in sorted(ref.expected.keys() - saved.keys()):
+        result["gaps"].append(_gap("pose_reference_extra_row", claim_loc, side_rows[name]["object_id"]))
+    for name in sorted(matches.keys() & ref.expected.keys()):
+        locator, uid = at(name)
+        sides = dict(ref.sides, items=[side_rows[name]])
+        expected = {name: ref.expected[name]}
+        locks = {name: ref.locks[name]} if name in ref.locks else {}
+        row = {key: value for key, value in matches[name].items() if key != "locator"}
+        try:
+            mechanical.readback([row], expected, locks, sides=sides)
+        except ValueError:
+            _mismatch(result, "reference", locator, uid)
+        except ArithmeticError:
+            result["gaps"].append(_gap("pose_reference_comparison_unverified", locator, uid))
+    if len(result["gaps"]) == prior and len(matches) == len(saved):
+        result["pose_check"] = dict(state="MATCH", observation_state="MATCH", coordinates="native_top/mil/deg",
+                                    items=[matches[name] for name in sorted(matches)])
+
+
+def _check_poses(result, snapshot, evidence, artifacts, *, retained=False):
     pcb_source = artifacts[1].location
     original = evidence.observations
     if type(original) is not bytes or not evidence.observations_sha256:
@@ -144,6 +413,12 @@ def _check_poses(result, snapshot, evidence, artifacts):
         components = native_poses._saved_components(records)
         saved = native_poses._saved_poses(components)
         pcb_ids = {part.ref: uid for uid, part in pcb.items()}
+        # No tolerances or field normalization added to the existing reader.
+        raw = json.loads(original, parse_float=Decimal, object_pairs_hook=nets.unique_object)
+        export_rows = raw["value"].get("poses")
+        if retained:
+            _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_source, export_rows)
+            return
         changed = [ref for ref, (uid, _, _) in components.items() if pcb_ids.get(ref) != uid]
         if changed:
             for ref in changed:
@@ -151,9 +426,7 @@ def _check_poses(result, snapshot, evidence, artifacts):
                 result["gaps"].append(_gap("pose_identity_or_coverage_mismatch",
                                            f"{pcb_source}:{primary.board[key].line}", uid))
             return
-        # No tolerances or field normalization added to the existing reader.
-        raw = json.loads(original, parse_float=Decimal, object_pairs_hook=nets.unique_object)
-        rows = native_poses._checked_poses(saved, raw["value"]["poses"], pcb)
+        rows = native_poses._checked_poses(saved, export_rows, pcb)
         result["pose_check"]["observation_state"] = "MATCH"
         if type(evidence.reference) is not PoseReference:
             result["gaps"].append(_gap("independent_pose_lock_reference_missing", pcb_source))
@@ -192,8 +465,23 @@ def read_geometry(snapshot, *, evidence: GeometryEvidence | None = None) -> dict
     _project_geometry(result, observation)
     # A self-consistent original cannot widen the reader's editor profile.
     # Keep narrow pose checking for a supported but incomplete geometry view.
+    retained = evidence.retained_observation is not None or evidence.retained_reference is not None
+    first_pose_gap = len(result["gaps"])
     if observation.status in ("READ", "UNKNOWN"):
-        _check_poses(result, snapshot, evidence, artifacts)
+        if retained:
+            selected, context = _select_retained(snapshot, evidence, result)
+            _check_poses(result, snapshot, selected, artifacts, retained=True)
+            result["pose_check"].update(context)
+        else:
+            _check_poses(result, snapshot, evidence, artifacts)
+    elif retained:
+        result["gaps"].append(_gap("pose_editor_or_geometry_profile_unverified", snapshot.pcb.relative_path))
+    if retained:
+        result["pose_check"]["issues"] = [
+            dict(gap, state="MISMATCH" if gap["code"] in ("pose_observation_mismatch", "pose_reference_mismatch")
+                 else "UNVERIFIED")
+            for gap in result["gaps"][first_pose_gap:]
+        ]
     if any(result[key]["state"] == "OBSERVED" for key in ("outline", "layers", "file_placements")):
         result["state"] = "SCOPED_OBSERVATION"
     return result

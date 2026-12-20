@@ -8,10 +8,11 @@ schematic pin connection, an embedded PAD shape, routing or manufacturing.
 """
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from hashlib import sha256
 import json
 
-from . import adapters, assembly_plan, jlc_adapter as jlc, nets, project
+from . import adapters, assembly_plan, jlc_adapter as jlc, native_assembly_compare, nets, project
 from .native_files import NativeFileIdentity, NativeFileSnapshot
 
 
@@ -69,7 +70,7 @@ def _withheld(reason, *, pages=()):
     return dict(state="UNVERIFIED", pages=pages, components=(), gaps=({"reason": reason},))
 
 
-def _locate_components(observation, entry, documents):
+def _locate_components(observation, entry, documents, saved_metadata=None):
     # Reuse the same decoder against the retained in-memory capture solely to
     # attach locators. StaticJLC already checked the full evidence above.
     evidence = jlc._Evidence()
@@ -84,8 +85,11 @@ def _locate_components(observation, entry, documents):
             if (uid, page) in locations:
                 raise ValueError("ambiguous current schematic component locator")
             locations[uid, page] = row.source
-    fields = jlc._attrs(pcb, evidence)
-    owners = {jlc._uid(row, fields[row.source.native_id]): row.source for row in pcb["COMPONENT"]}
+    origins = defaultdict(dict)
+    fields = jlc._attrs(pcb, evidence, origins=origins)
+    owners = {jlc._uid(row, fields[row.source.native_id]): row for row in pcb["COMPONENT"]}
+    if saved_metadata is not None:
+        _retain_assembly_records(pcb, owners, origins, saved_metadata)
     pads = defaultdict(dict)
     for row in pcb["PAD_NET"]:
         owner, number, local = jlc._tuple_id(row, 3)
@@ -94,7 +98,7 @@ def _locate_components(observation, entry, documents):
         raise ValueError("static locator inventory has unresolved attributes")
     result = []
     for component in sorted(observation.logical.components, key=lambda c: (c.page_id, c.native_id)):
-        owner = owners[component.native_id]
+        owner = owners[component.native_id].source
         marks = pads[owner.native_id]
         result.append(dict(
             page=component.page_id, uid=component.native_id, designator=component.ref,
@@ -107,7 +111,31 @@ def _locate_components(observation, entry, documents):
     return tuple(result)
 
 
-def _native_endpoints(snapshot, files, pin_inventory):
+def _retain_assembly_records(pcb, owners, origins, destination):
+    # Reuse the same reader's layer checks; a layer number alone is not a
+    # mounting face. The source angle is kept only as a saved literal.
+    evidence = jlc._Evidence()
+    roles, layer_locations = {}, {}
+    try:
+        verified, _, _ = jlc._stack(pcb, evidence)
+        if not evidence.gaps:
+            roles = {layer: {"TOP": "T", "BOTTOM": "B"}.get(role) for layer, role in verified.items()}
+            layer_locations = {jlc._tuple_id(row, 1)[0]: row.source.locator for row in pcb["LAYER"]}
+    except _ERRORS:
+        pass
+    for uid, row in owners.items():
+        native = row.body
+        layer, angle = native.get("layerId"), native.get("angle")
+        mount = (roles.get(layer) if type(layer) is int and not native.get("layerIdReplacements") and
+                 all(native.get(key, False) is False for key in ("mirror", "isMirror")) else None)
+        fp = origins[row.source.native_id].get("Footprint")
+        destination[uid] = dict(face=mount, layer_locator=layer_locations.get(layer) if mount else None,
+                                footprint_locator=fp.source.locator if fp is not None else row.source.locator,
+                                saved_angle_deg=str(angle) if (type(angle) in (int, Decimal)
+                                                              and Decimal(angle).is_finite()) else None)
+
+
+def _native_endpoints(snapshot, files, pin_inventory, saved_metadata=None):
     pages = tuple(dict(page=row.document_id, location=row.relative_path, sha256=row.sha256)
                   for row in snapshot.pages)
     if pin_inventory is None:
@@ -128,7 +156,7 @@ def _native_endpoints(snapshot, files, pin_inventory):
             return dict(state=observed.status, pages=pages, components=(),
                         gaps=tuple(asdict(gap) for gap in observed.gaps) or
                              tuple(dict(reason=reason) for reason in observed.reason))
-        return dict(state="READ", pages=pages, components=_locate_components(observed, entry, tuple(documents)),
+        return dict(state="READ", pages=pages, components=_locate_components(observed, entry, tuple(documents), saved_metadata),
                     gaps=(), pin_inventory=dict(source_id=pin_inventory.source_id,
                                                 location=pin_inventory.location, sha256=original.sha256))
     except _ERRORS:
@@ -196,29 +224,42 @@ def _dual_netlists(snapshot, files, supplied, endpoint):
                 report=report, native_link=_native_netlist_link(endpoint, ((a.role, schematic), (b.role, pcb))))
 
 
-def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory):
+def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory, metadata):
+    def stop(reason, location=None):
+        return dict(state="UNVERIFIED", reason=reason), native_assembly_compare.unavailable(reason, location)
+
     if supplied is None:
-        return dict(state="UNVERIFIED", reason="independent_assembly_intent_missing")
+        return stop("independent_assembly_intent_missing")
     identity = snapshot.matched_identity
     if (type(supplied) is not PinnedAssemblyIntent or not _body_is_pinned(supplied)
             or _matches_native(supplied, files)
             or (supplied.revision, supplied.native_fingerprint) != (identity.revision, snapshot.observed_fingerprint)):
-        return dict(state="UNVERIFIED", reason="assembly_intent_source_or_cut_unverified")
-    if (native["state"] != "READ" or dual["state"] != "MATCH" or dual["native_link"]["state"] != "MATCH"):
-        return dict(state="UNVERIFIED", reason="assembly_intent_requires_current_independent_netlist_identities")
-    known = [(item["source_id"], item["location"], item["sha256"]) for item in dual["sources"]]
-    known.append((pin_inventory.source_id, pin_inventory.location, pin_inventory.expected_sha256))
+        return stop("assembly_intent_source_or_cut_unverified")
+    known = [(item["source_id"], item["location"], item["sha256"]) for item in dual.get("sources", ())]
+    if type(pin_inventory) is PinInventoryInput:
+        known.append((pin_inventory.source_id, pin_inventory.location, pin_inventory.expected_sha256))
     if any(supplied.source_id == name or supplied.location == where or supplied.expected_sha256 == checksum
            for name, where, checksum in known):
-        return dict(state="UNVERIFIED", reason="assembly_intent_source_not_distinct")
+        return stop("assembly_intent_source_not_distinct", supplied.location)
     try:
         declared = json.loads(supplied.data, object_pairs_hook=nets.unique_object)
+    except _ERRORS:
+        return stop("assembly_intent_identity_or_declaration_unverified", supplied.location)
+    comparison = native_assembly_compare.compare(
+        declared, native, metadata, locator=supplied.location, pcb_locator=snapshot.pcb.relative_path,
+        fingerprint=snapshot.observed_fingerprint)
+    # Preserve the original intent lane: its plan uses corroborated netlist
+    # identities. It is separate from the direct discrete saved-file check.
+    if (native["state"] != "READ" or dual["state"] != "MATCH" or dual["native_link"]["state"] != "MATCH"):
+        intent = dict(state="UNVERIFIED", reason="assembly_intent_requires_current_independent_netlist_identities")
+        return intent, comparison
+    try:
         refs = {row["designator"]: row["uid"] for row in native["components"]}
         plan = assembly_plan.resolve(declared, native=refs, fingerprint=snapshot.observed_fingerprint)
     except _ERRORS:
-        return dict(state="UNVERIFIED", reason="assembly_intent_identity_or_declaration_unverified")
+        return dict(state="UNVERIFIED", reason="assembly_intent_identity_or_declaration_unverified"), comparison
     return dict(state="READ", scope="declared_intent_only", source_id=supplied.source_id, location=supplied.location,
-                sha256=supplied.expected_sha256, plan=plan)
+                sha256=supplied.expected_sha256, plan=plan), comparison
 
 
 def _matched_file_cut(snapshot, files):
@@ -249,8 +290,11 @@ def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, 
             reason = "native_file_cut_unverified"
     if reason is not None:
         return dict(native_endpoints=_withheld(reason), dual_netlist=dict(state="UNVERIFIED", reason=reason),
-                    unverified=fixed_gaps, assembly=assembly | {"intent": dict(state="UNVERIFIED", reason=reason)})
-    native = _native_endpoints(snapshot, files, pin_inventory)
+                    unverified=fixed_gaps, assembly=assembly | {"intent": dict(state="UNVERIFIED", reason=reason),
+                    "saved_comparison": native_assembly_compare.unavailable(reason)})
+    metadata = {}
+    native = _native_endpoints(snapshot, files, pin_inventory, metadata if assembly_intent is not None else None)
     dual = _dual_netlists(snapshot, files, netlists, native)
-    return dict(native_endpoints=native, dual_netlist=dual, unverified=fixed_gaps, assembly=assembly | {
-        "intent": _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory)})
+    intent, comparison = _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory, metadata)
+    return dict(native_endpoints=native, dual_netlist=dual, unverified=fixed_gaps,
+                assembly=assembly | {"intent": intent, "saved_comparison": comparison})

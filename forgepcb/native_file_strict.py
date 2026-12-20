@@ -163,11 +163,90 @@ def _saved_endpoints(report):
                        next_step="review_native_endpoint_evidence")
 
 
+def _shared_consumer_blocker(consumers):
+    # Both added domains use the same explicit comparison record. A failure
+    # of that record does not imply the individual retained originals are stale.
+    reasons = tuple(consumers.get(key, {}).get("reason") for key in ("geometry", "endpoints"))
+    for reason in ("consumer_evidence_scope_unverified", "explicit_consumer_evidence_unavailable"):
+        if reason in reasons:
+            return _unverified(reason, input="evidence", next_step="select_same_cut_evidence")
+    return None
+
+
+def _saved_poses(report):
+    consumers, endpoints = _proof_inputs(report)
+    if report.state != "OBSERVED" or report.identity_state != "MATCH":
+        return _missing_pair(report, consumers, endpoints, {})
+    shared = _shared_consumer_blocker(consumers)
+    if shared is not None:
+        return shared
+    geometry = consumers.get("geometry", {})
+    pose = geometry.get("pose_check", {})
+    state = pose.get("state")
+    if state == "MATCH":
+        return _result("MATCH")
+    issues = []
+    for row in pose.get("issues", ()):
+        row_state = row.get("state", "UNVERIFIED")
+        if row_state not in ("MISMATCH", "UNVERIFIED"):
+            continue
+        issues.append(_issue(row_state, row.get("reason", row.get("code", "pose_comparison_unverified")),
+                             input=row.get("input", row.get("source", "pose_reference")),
+                             file=row.get("locator"),
+                             object_id=row.get("object_id", row.get("native_id")),
+                             object_ref=row.get("ref"), next_step="compare_same_cut_pose_and_lock"))
+    for source, row in geometry.get("unresolved_inputs", {}).items():
+        issues.append(_issue("UNVERIFIED", row["reason"], input=source, file=row["locator"],
+                             next_step="select_independent_same_cut_pose_source"))
+    for role in consumers.get("unavailable_explicit_inputs", ()):
+        if role in {"evidence", "evidence_set", "pose_observation", "pose_reference"}:
+            issues.append(_issue("UNVERIFIED", "explicit_independent_input_unavailable", input=role))
+    if state == "MISMATCH" and not any(row["state"] == "MISMATCH" for row in issues):
+        issues.append(_issue("MISMATCH", "saved_pose_disagrees", input="pose_reference",
+                             next_step="compare_same_cut_pose_and_lock"))
+    if issues:
+        return _result("MISMATCH" if any(row["state"] == "MISMATCH" for row in issues) else "UNVERIFIED",
+                       issues)
+    return _unverified(geometry.get("reason", "independent_pose_and_lock_comparison_unverified"),
+                       input="pose_reference", next_step="select_independent_same_cut_pose_source")
+
+
+def _assembly_compare(report):
+    consumers, endpoints = _proof_inputs(report)
+    if report.state != "OBSERVED" or report.identity_state != "MATCH":
+        return _missing_pair(report, consumers, endpoints, {})
+    shared = _shared_consumer_blocker(consumers)
+    if shared is not None:
+        return shared
+    assembly = endpoints.get("assembly", {}).get("saved_comparison", {})
+    state = assembly.get("state")
+    if state == "MATCH":
+        return _result("MATCH")
+    issues = [_issue(row["state"], row["reason"], input="assembly_intent", file=row.get("locator"),
+                     object_id=row.get("uid"), object_ref=row.get("designator"), pin=row.get("number"),
+                     next_step=row.get("next_action", "compare_declared_and_saved_component"))
+              for row in assembly.get("issues", ()) if row["state"] in {"UNVERIFIED", "MISMATCH"}]
+    if issues:
+        return _result("MISMATCH" if any(row["state"] == "MISMATCH" for row in issues) else "UNVERIFIED",
+                       issues)
+    reason = (endpoints.get("unresolved_inputs", {}).get("assembly_intent")
+              or endpoints.get("reason") or "independent_saved_assembly_comparison_unverified")
+    return _unverified(reason, input="assembly_intent", next_step="compare_declared_and_saved_component")
+
+
+def _assembly(report):
+    return dict(scope="declared_vs_saved_component_only",
+                outside_scope=("physical_assembly", "bom_cpl_reconciliation", "eda_save", "drc"),
+                **_assembly_compare(report))
+
+
 # Later scopes add the actual producer-specific handler here; existing scope
 # ordering, failure precedence and compact public projection remain unchanged.
 _PAIR_PATHS = ("evidence_path", "schematic_netlist_path", "pcb_netlist_path")
 _CHECKS = {"dual-netlist": (_dual_netlist, _PAIR_PATHS),
-           "saved-endpoints": (_saved_endpoints, (*_PAIR_PATHS, "pin_inventory_path"))}
+           "saved-endpoints": (_saved_endpoints, (*_PAIR_PATHS, "pin_inventory_path")),
+           "saved-poses": (_saved_poses, ("evidence_path", "pose_observation_path", "pose_reference_path")),
+           "assembly": (_assembly, ("evidence_path", "pin_inventory_path", "assembly_intent_path"))}
 DOMAINS = tuple(_CHECKS)
 
 

@@ -170,7 +170,8 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         from . import native_files
         files = native_files.NativeFileSet(args.entry[0], tuple(args.page), args.pcb[0])
         paths = {name + "_path": (getattr(args, name) or [None])[0]
-                 for name in ("evidence", "pin_inventory", "schematic_netlist", "pcb_netlist", "assembly_intent")}
+                 for name in ("evidence", "pin_inventory", "schematic_netlist", "pcb_netlist", "assembly_intent",
+                              "pose_observation", "pose_reference")}
         identity_path = None if args.identity is None else args.identity[0]
         if getattr(args, "require", None):
             from . import native_file_strict
@@ -270,9 +271,12 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     n.add_argument("--schematic-netlist", action="append", type=Path, help="显式指定原理图网表原件 JSON")
     n.add_argument("--pcb-netlist", action="append", type=Path, help="显式指定 PCB 网表原件 JSON")
     n.add_argument("--assembly-intent", action="append", type=Path, help="显式指定装配意向原件 JSON，不核实际装配")
+    n.add_argument("--pose-observation", action="append", type=Path, help="显式指定独立留存的同版原位姿观测")
+    n.add_argument("--pose-reference", action="append", type=Path, help="显式指定独立留存的同版位姿与锁参考")
     from .native_file_strict import DOMAINS
     n.add_argument("--require", action="append", choices=DOMAINS,
                    help="只核指定域，可重复：dual-netlist 比对两份独立网表；saved-endpoints 核已存端点与独立网表。"
+                        "saved-poses 核保存位姿和锁；assembly 核装配声明与已存件，不证明实体装配。"
                         "不指定则仅观察；存在矛盾或缺证时返回非零")
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
@@ -339,7 +343,7 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
         parser.error("native-files inspect 需要恰好一个 --entry 和 --pcb，以及至多一个 --identity")
     if args.command == "native-files":
         evidence_args = (args.evidence, args.pin_inventory, args.schematic_netlist, args.pcb_netlist,
-                         args.assembly_intent)
+                         args.assembly_intent, args.pose_observation, args.pose_reference)
         if any(len(value or ()) > 1 for value in evidence_args):
             parser.error("每种补充原件至多显式指定一次")
         if (any(evidence_args) and not args.identity) or (any(evidence_args[1:]) and not args.evidence):

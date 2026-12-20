@@ -394,7 +394,8 @@ def _still_current(stored):
 def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      evidence_path: Path | None = None, pin_inventory_path: Path | None = None,
                      schematic_netlist_path: Path | None = None, pcb_netlist_path: Path | None = None,
-                     assembly_intent_path: Path | None = None) -> NativeFilesReport:
+                     assembly_intent_path: Path | None = None, pose_observation_path: Path | None = None,
+                     pose_reference_path: Path | None = None) -> NativeFilesReport:
     """Fence the explicit native and independently retained auxiliary originals."""
     try:
         retained = _json_input(identity_path, limit=_RECORD_LIMIT)
@@ -403,7 +404,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
         return _withheld(True, NativeFilesGap("invalid_or_unavailable_retained_identity", None, None,
                                              "select_independently_retained_identity"))
     evidence_slots = dict(pin_inventory=pin_inventory_path, schematic_netlist=schematic_netlist_path,
-                          pcb_netlist=pcb_netlist_path, assembly_intent=assembly_intent_path)
+                          pcb_netlist=pcb_netlist_path, assembly_intent=assembly_intent_path,
+                          pose_observation=pose_observation_path, pose_reference=pose_reference_path)
     if evidence_path is None and not any(evidence_slots.values()):
         report = inspect(files, expected=expected)
     else:

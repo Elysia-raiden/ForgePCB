@@ -16,6 +16,7 @@ from .nets import unique_object
 _FORMAT = "forgepcb.native-files-consumer-evidence/1"
 _KEYS = {"format", "project_id", "revision", "native_fingerprint", "editor",
          "frame", "pin_inventory", "netlists", "assembly_intent"}
+_POSE_KEYS = {"pose_observation", "pose_reference"}
 _FRAME_KEYS = {"origin_nm", "x_basis", "y_basis", "observed_face"}
 _SOURCE_KEYS = {"source_id", "sha256"}
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -47,7 +48,8 @@ def _binding(evidence, hashes, frame):
 
 
 def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None,
-            pin_inventory=None, schematic_netlist=None, pcb_netlist=None, assembly_intent=None):
+            pin_inventory=None, schematic_netlist=None, pcb_netlist=None, assembly_intent=None,
+            pose_observation=None, pose_reference=None):
     """Use an externally supplied common scope and optional per-consumer inputs.
 
     Supplemental originals are (explicit source locator, captured bytes). Names
@@ -65,7 +67,7 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
         return {"geometry": read_geometry(snapshot), "endpoints": inspect(snapshot)}
     try:
         evidence = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
-        if (type(evidence) is not dict or set(evidence) != _KEYS or evidence["format"] != _FORMAT
+        if (type(evidence) is not dict or not _KEYS <= evidence.keys() <= _KEYS | _POSE_KEYS or evidence["format"] != _FORMAT
                 or (evidence["project_id"], evidence["revision"], evidence["native_fingerprint"])
                 != (identity.project_id, identity.revision, native_fingerprint)
                 or type(evidence["editor"]) is not str or not evidence["editor"].strip()):
@@ -81,7 +83,18 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
     if frame is None:
         geometry = _unverified("independent_frame_unverified")
     else:
-        geometry = read_geometry(snapshot, evidence=GeometryEvidence(_binding(evidence, identity_hashes, frame)))
+        binding = _binding(evidence, identity_hashes, frame)
+        if pose_observation is None and pose_reference is None and not (_POSE_KEYS & evidence.keys()):
+            geometry = read_geometry(snapshot, evidence=GeometryEvidence(binding))
+        else:
+            from .native_file_pose_inputs import geometry_evidence
+
+            retained, unresolved = geometry_evidence(
+                binding, native_fingerprint=native_fingerprint, metadata=evidence,
+                pose_observation=pose_observation, pose_reference=pose_reference, parse_source=_source)
+            geometry = read_geometry(snapshot, evidence=retained)
+            if unresolved:
+                geometry["unresolved_inputs"] = unresolved
 
     pin_input, pin_gap = None, None
     if pin_inventory is not None or evidence["pin_inventory"] is not None:
