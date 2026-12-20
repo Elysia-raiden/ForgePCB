@@ -1,0 +1,256 @@
+"""Read-only saved endpoint projection and caller-retained dual netlist comparison.
+
+This consumes a known file cut, not a project directory. Source tags and
+checksums preserve separately held inputs; they do not authenticate producers.
+The bounded static logical reader uses PCB PAD_NET for the net on an endpoint.
+Neither its schematic component mapping nor its footprint label proves a
+schematic pin connection, an embedded PAD shape, routing or manufacturing.
+"""
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
+import json
+
+from . import adapters, assembly_plan, jlc_adapter as jlc, nets, project
+from .native_files import NativeFileIdentity, NativeFileSnapshot
+
+
+@dataclass(frozen=True)
+class PinInventoryInput:
+    source_id: str
+    location: str
+    data: bytes = field(repr=False)
+    expected_sha256: str
+    editor: str
+    frame: adapters.Frame  # Required by StaticJLC; this read makes no geometry assertion.
+
+
+@dataclass(frozen=True)
+class PinnedNetlist:
+    role: str  # SCHEMATIC or PCB
+    source_id: str
+    location: str
+    data: bytes = field(repr=False)
+    expected_sha256: str
+    revision: str
+    native_fingerprint: str
+
+
+@dataclass(frozen=True)
+class IndependentNetlists:
+    schematic: PinnedNetlist
+    pcb: PinnedNetlist
+
+
+@dataclass(frozen=True)
+class PinnedAssemblyIntent:
+    source_id: str
+    location: str
+    data: bytes = field(repr=False)
+    expected_sha256: str
+    revision: str
+    native_fingerprint: str
+
+
+_ERRORS = (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError)
+
+
+def _body_is_pinned(item):
+    return (all(type(s) is str and s.strip() for s in (item.source_id, item.location))
+            and type(item.data) is bytes and bool(item.data)
+            and sha256(item.data).hexdigest() == item.expected_sha256)
+
+
+def _matches_native(item, files):
+    return any(item.location == row.relative_path or item.expected_sha256 == row.sha256 for row in files)
+
+
+def _withheld(reason, *, pages=()):
+    return dict(state="UNVERIFIED", pages=pages, components=(), gaps=({"reason": reason},))
+
+
+def _locate_components(observation, entry, documents):
+    # Reuse the same decoder against the retained in-memory capture solely to
+    # attach locators. StaticJLC already checked the full evidence above.
+    evidence = jlc._Evidence()
+    _, pcb, pages = jlc._index(entry, documents, evidence, read_pad_nets=True)
+    if evidence.gaps or tuple(evidence.records) != observation.records:
+        raise ValueError("static locator inventory did not reproduce")
+    locations = {}
+    for page, (rows, _) in pages.items():
+        fields = jlc._attrs(rows, evidence)
+        for row in rows["COMPONENT"]:
+            uid = fields[row.source.native_id]["Unique ID"]
+            if (uid, page) in locations:
+                raise ValueError("ambiguous current schematic component locator")
+            locations[uid, page] = row.source
+    fields = jlc._attrs(pcb, evidence)
+    owners = {jlc._uid(row, fields[row.source.native_id]): row.source for row in pcb["COMPONENT"]}
+    pads = defaultdict(dict)
+    for row in pcb["PAD_NET"]:
+        owner, number, local = jlc._tuple_id(row, 3)
+        pads[owner][number] = local, row.source
+    if evidence.gaps:
+        raise ValueError("static locator inventory has unresolved attributes")
+    result = []
+    for component in sorted(observation.logical.components, key=lambda c: (c.page_id, c.native_id)):
+        owner = owners[component.native_id]
+        marks = pads[owner.native_id]
+        result.append(dict(
+            page=component.page_id, uid=component.native_id, designator=component.ref,
+            footprint=component.package,
+            schematic_component=asdict(locations[component.native_id, component.page_id]),
+            pcb_component=asdict(owner),
+            pins=tuple(dict(number=number, pcb_pad_net=observation.logical.nets[pin.net_id],
+                            local_pad_id=marks[number][0], pad_net_source=asdict(marks[number][1]))
+                       for number, pin in sorted(component.pins.items()))))
+    return tuple(result)
+
+
+def _native_endpoints(snapshot, files, pin_inventory):
+    pages = tuple(dict(page=row.document_id, location=row.relative_path, sha256=row.sha256)
+                  for row in snapshot.pages)
+    if pin_inventory is None:
+        return _withheld("independent_pin_inventory_missing", pages=pages)
+    if (type(pin_inventory) is not PinInventoryInput or not _body_is_pinned(pin_inventory)
+            or _matches_native(pin_inventory, files) or type(pin_inventory.frame) is not adapters.Frame):
+        return _withheld("independent_pin_inventory_unverified", pages=pages)
+    identity = snapshot.matched_identity
+    try:
+        original = jlc.artifact(pin_inventory.data, location=pin_inventory.location)
+        entry, *documents = (jlc.artifact(row.data, location=row.relative_path) for row in files)
+        hashes = tuple((row.relative_path, row.sha256) for row in identity.files)
+        binding = jlc.Binding(identity.project_id, identity.revision, pin_inventory.editor, hashes,
+                              pin_inventory.frame, pin_inventory.expected_sha256)
+        observed = adapters.read(jlc.StaticJLC(binding, tuple(documents), original), entry, jlc.LOGICAL,
+                                 project_id=identity.project_id, revision=identity.revision)
+        if observed.status != "READ":
+            return dict(state=observed.status, pages=pages, components=(),
+                        gaps=tuple(asdict(gap) for gap in observed.gaps) or
+                             tuple(dict(reason=reason) for reason in observed.reason))
+        return dict(state="READ", pages=pages, components=_locate_components(observed, entry, tuple(documents)),
+                    gaps=(), pin_inventory=dict(source_id=pin_inventory.source_id,
+                                                location=pin_inventory.location, sha256=original.sha256))
+    except _ERRORS:
+        return _withheld("native_endpoint_links_unverified", pages=pages)
+
+
+def _native_netlist_link(endpoint, sides):
+    if endpoint["state"] != "READ":
+        return dict(state="UNVERIFIED", issues=(), reason="native_endpoints_unavailable")
+    issues = []
+    by_uid = {row["uid"]: row for row in endpoint["components"]}
+    for role, parts in sides:
+        for missing in sorted(parts.keys() - by_uid.keys()):
+            issues.append(dict(role=role, uid=missing, reason="uid_not_in_native_endpoints"))
+        for uid, row in sorted(by_uid.items()):
+            part = parts.get(uid)
+            pins = {p["number"]: p for p in row["pins"]}
+            where = row["schematic_component" if role == "SCHEMATIC" else "pcb_component"]["locator"]
+            if part is None or part.ref != row["designator"]:
+                issues.append(dict(role=role, uid=uid, locator=where,
+                                   reason="missing_uid" if part is None else "designator_mismatch"))
+                continue
+            if set(part.pins) != pins.keys():
+                issues.append(dict(role=role, uid=uid, locator=where, reason="pin_inventory_mismatch"))
+            if role == "PCB":
+                issues.extend(dict(role=role, uid=uid, number=number, reason="pcb_pad_net_mismatch",
+                                   locator=pins[number]["pad_net_source"]["locator"])
+                              for number in sorted(part.pins.keys() & pins.keys())
+                              if part.pins[number] != pins[number]["pcb_pad_net"])
+    return dict(state="MISMATCH" if issues else "MATCH", issues=tuple(issues))
+
+
+def _dual_netlists(snapshot, files, supplied, endpoint):
+    if supplied is None:
+        return dict(state="UNVERIFIED", reason="independent_dual_netlists_missing")
+    if type(supplied) is not IndependentNetlists:
+        return dict(state="UNVERIFIED", reason="independent_dual_netlists_unverified")
+    a, b = supplied.schematic, supplied.pcb
+    identity = snapshot.matched_identity
+    if (any(type(side) is not PinnedNetlist or not _body_is_pinned(side) or _matches_native(side, files)
+            or (side.revision, side.native_fingerprint) != (identity.revision, snapshot.observed_fingerprint)
+            for side in (a, b)) or (a.role, b.role) != ("SCHEMATIC", "PCB")):
+        return dict(state="UNVERIFIED", reason="netlist_source_or_cut_unverified")
+    if a.source_id == b.source_id or a.location == b.location or a.expected_sha256 == b.expected_sha256:
+        return dict(state="UNVERIFIED", reason="netlist_sources_not_distinct")
+    try:
+        left, right = (json.loads(side.data, object_pairs_hook=nets.unique_object) for side in (a, b))
+        if any(type(raw) is not dict or raw.get("projectId") != identity.project_id for raw in (left, right)):
+            return dict(state="UNVERIFIED", reason="netlist_project_unverified")
+        if left == right:
+            return dict(state="UNVERIFIED", reason="netlist_sources_not_distinct")
+        schematic, pcb = nets.parse(left), nets.parse(right)
+        # The existing comparator still sees both literal graphs; this
+        # surface neither compares nor discloses auxiliary part properties.
+        report = nets.check({key: nets.Part(part.ref, part.pins, {}) for key, part in schematic.items()},
+                            {key: nets.Part(part.ref, part.pins, {}) for key, part in pcb.items()})
+        del report["properties"]
+    except _ERRORS:
+        return dict(state="UNVERIFIED", reason="invalid_netlist_original")
+    return dict(state="MATCH" if report["connectivity"] == "PASS" else "MISMATCH",
+                scope="caller_retained_connectivity_content",
+                sources=tuple(dict(role=x.role, source_id=x.source_id, location=x.location,
+                                   sha256=x.expected_sha256) for x in (a, b)),
+                revision=identity.revision, native_fingerprint=snapshot.observed_fingerprint,
+                report=report, native_link=_native_netlist_link(endpoint, ((a.role, schematic), (b.role, pcb))))
+
+
+def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory):
+    if supplied is None:
+        return dict(state="UNVERIFIED", reason="independent_assembly_intent_missing")
+    identity = snapshot.matched_identity
+    if (type(supplied) is not PinnedAssemblyIntent or not _body_is_pinned(supplied)
+            or _matches_native(supplied, files)
+            or (supplied.revision, supplied.native_fingerprint) != (identity.revision, snapshot.observed_fingerprint)):
+        return dict(state="UNVERIFIED", reason="assembly_intent_source_or_cut_unverified")
+    if (native["state"] != "READ" or dual["state"] != "MATCH" or dual["native_link"]["state"] != "MATCH"):
+        return dict(state="UNVERIFIED", reason="assembly_intent_requires_current_independent_netlist_identities")
+    known = [(item["source_id"], item["location"], item["sha256"]) for item in dual["sources"]]
+    known.append((pin_inventory.source_id, pin_inventory.location, pin_inventory.expected_sha256))
+    if any(supplied.source_id == name or supplied.location == where or supplied.expected_sha256 == checksum
+           for name, where, checksum in known):
+        return dict(state="UNVERIFIED", reason="assembly_intent_source_not_distinct")
+    try:
+        declared = json.loads(supplied.data, object_pairs_hook=nets.unique_object)
+        refs = {row["designator"]: row["uid"] for row in native["components"]}
+        plan = assembly_plan.resolve(declared, native=refs, fingerprint=snapshot.observed_fingerprint)
+    except _ERRORS:
+        return dict(state="UNVERIFIED", reason="assembly_intent_identity_or_declaration_unverified")
+    return dict(state="READ", scope="declared_intent_only", source_id=supplied.source_id, location=supplied.location,
+                sha256=supplied.expected_sha256, plan=plan)
+
+
+def _matched_file_cut(snapshot, files):
+    # Recheck consistency of the immutable copy; never issue identity here.
+    identity = snapshot.matched_identity
+    stamps = {r.relative_path: r.sha256 for r in files}
+    original = {(r.relative_path, r.role, r.document_id, r.sha256) for r in identity.files}
+    observed = {(r.relative_path, r.role, r.document_id, r.sha256) for r in files}
+    return (len(stamps) == len(files) == len(identity.files) and original == observed
+            and all(sha256(r.data).hexdigest() == r.sha256 for r in files)
+            and project.digest(stamps) == snapshot.observed_fingerprint)
+
+
+def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, assembly_intent=None):
+    """Consume separately retained input explicitly; never infer a new source or open a file."""
+    fixed_gaps = dict(footprint_pad_geometry="embedded_footprint_pad_readback_not_available",
+                      schematic_pin_connectivity="static_projection_uses_pcb_pad_net_not_schematic_pin_graph",
+                      drc="independent_native_drc_missing", layout="independent_layout_evidence_missing")
+    assembly = dict(state="UNVERIFIED", reconcile="missing_same_cut_intent_verification_report_and_tables",
+                    pose_audit="missing_same_cut_intent_report_tables_and_native_pose_observations")
+    if type(snapshot) is not NativeFileSnapshot or type(snapshot.matched_identity) is not NativeFileIdentity:
+        reason = "independent_native_identity_required"
+    else:
+        files = snapshot.entry, *snapshot.pages, snapshot.pcb
+        try:
+            reason = None if _matched_file_cut(snapshot, files) else "native_file_cut_unverified"
+        except _ERRORS:
+            reason = "native_file_cut_unverified"
+    if reason is not None:
+        return dict(native_endpoints=_withheld(reason), dual_netlist=dict(state="UNVERIFIED", reason=reason),
+                    unverified=fixed_gaps, assembly=assembly | {"intent": dict(state="UNVERIFIED", reason=reason)})
+    native = _native_endpoints(snapshot, files, pin_inventory)
+    dual = _dual_netlists(snapshot, files, netlists, native)
+    return dict(native_endpoints=native, dual_netlist=dual, unverified=fixed_gaps, assembly=assembly | {
+        "intent": _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory)})

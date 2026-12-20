@@ -169,8 +169,10 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     if args.command == "native-files":
         from . import native_files
         files = native_files.NativeFileSet(args.entry[0], tuple(args.page), args.pcb[0])
-        report = (native_files.inspect(files) if args.identity is None
-                  else native_files.inspect_retained(files, identity_path=args.identity[0]))
+        paths = {name + "_path": (getattr(args, name) or [None])[0]
+                 for name in ("evidence", "pin_inventory", "schematic_netlist", "pcb_netlist", "assembly_intent")}
+        report = (native_files.inspect(files) if args.identity is None else
+                  native_files.inspect_retained(files, identity_path=args.identity[0], **paths))
         return report.record()
     if args.command == "fabrication":
         from . import fabrication
@@ -255,6 +257,11 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     n.add_argument("--page", required=True, action="append", type=Path, help="明确提供每一已声明 .esch2 页，可重复")
     n.add_argument("--pcb", required=True, action="append", type=Path, help="明确提供唯一的 .epcb2")
     n.add_argument("--identity", action="append", type=Path, help="独立留存的比对 JSON，不是授权")
+    n.add_argument("--evidence", action="append", type=Path, help="同版独立坐标与补充原件摘要的 JSON")
+    n.add_argument("--pin-inventory", action="append", type=Path, help="显式指定独立引脚表 JSON")
+    n.add_argument("--schematic-netlist", action="append", type=Path, help="显式指定原理图网表原件 JSON")
+    n.add_argument("--pcb-netlist", action="append", type=Path, help="显式指定 PCB 网表原件 JSON")
+    n.add_argument("--assembly-intent", action="append", type=Path, help="显式指定装配意向原件 JSON，不核实际装配")
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
     p.add_argument("--out", type=Path, required=True)
@@ -318,6 +325,13 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     if args.command == "native-files" and (len(args.entry) != 1 or len(args.pcb) != 1
                                              or len(args.identity or ()) > 1):
         parser.error("native-files inspect 需要恰好一个 --entry 和 --pcb，以及至多一个 --identity")
+    if args.command == "native-files":
+        evidence_args = (args.evidence, args.pin_inventory, args.schematic_netlist, args.pcb_netlist,
+                         args.assembly_intent)
+        if any(len(value or ()) > 1 for value in evidence_args):
+            parser.error("每种补充原件至多显式指定一次")
+        if (any(evidence_args) and not args.identity) or (any(evidence_args[1:]) and not args.evidence):
+            parser.error("补充原件需同版 --identity 及 --evidence")
     if args.command == "config" and args.config_action == "seed" and args.draft_only:
         return configuration_cli.run_seed_draft_only(args)
     if args.command == "workbench" and ((args.db is None) != (args.origin is None)

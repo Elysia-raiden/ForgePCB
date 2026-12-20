@@ -111,9 +111,13 @@ class NativeFilesReport:
     supported_domains: tuple[str, ...] = ()
     gaps: tuple[NativeFilesGap, ...] = ()
     format: str = INSPECTION_FORMAT
+    consumers: dict | None = None
 
     def record(self):
-        return asdict(self)
+        output = asdict(self)
+        if self.consumers is None:
+            output.pop("consumers")
+        return output
 
 
 class _Stop(ValueError):
@@ -330,7 +334,7 @@ def _withheld(expected, issue):
     return NativeFilesReport("HOLD", "UNVERIFIED" if expected else "UNBOUND", gaps=(issue,))
 
 
-def _inspect(files, *, expected=None):
+def _inspect(files, *, expected=None, _project=None):
     """Capture one explicit stable set and its bounded report."""
     if expected is not None and type(expected) is not NativeFileIdentity:
         return _withheld(True, NativeFilesGap("invalid_retained_identity", None, None,
@@ -350,6 +354,13 @@ def _inspect(files, *, expected=None):
             outcome = _inspect_captured(tuple(rows), expected)
         except _Stop as stopped:
             outcome = _withheld(expected is not None, stopped.gap), None
+        report, snapshot = outcome
+        if _project is not None and snapshot is not None:
+            consumers = _project(snapshot)
+            if consumers["geometry"]["state"] == "SCOPED_OBSERVATION":
+                report = replace(report, supported_domains=(*report.supported_domains, "frame_geometry_projection"),
+                                 gaps=tuple(gap for gap in report.gaps if gap.reason != "frame_geometry_unverified"))
+            outcome = replace(report, consumers=consumers), snapshot
         for row in rows:
             key = row.relative_path
             if _selected_bytes(root, key, stamps[key], limit=_FILE_LIMIT) != row.data:
@@ -366,22 +377,82 @@ def inspect(files: NativeFileSet, *, expected: NativeFileIdentity | None = None)
     return _inspect(files, expected=expected)[0]
 
 
-def inspect_retained(files: NativeFileSet, *, identity_path: Path) -> NativeFilesReport:
-    """Also fence the caller's one explicit independent comparison record."""
+def _json_input(path, *, limit):
+    absolute = _absolute(path)
+    root, name = absolute.parent, absolute.name
+    if not _relative(name) or absolute.suffix.lower() != ".json":
+        raise ValueError("expected explicit JSON input")
+    stamp = _stamp(root, name, limit=limit)
+    return root, name, stamp, _selected_bytes(root, name, stamp, limit=limit), limit
+
+
+def _still_current(stored):
+    root, name, stamp, original, limit = stored
+    return _selected_bytes(root, name, stamp, limit=limit) == original
+
+
+def inspect_retained(files: NativeFileSet, *, identity_path: Path,
+                     evidence_path: Path | None = None, pin_inventory_path: Path | None = None,
+                     schematic_netlist_path: Path | None = None, pcb_netlist_path: Path | None = None,
+                     assembly_intent_path: Path | None = None) -> NativeFilesReport:
+    """Fence the explicit native and independently retained auxiliary originals."""
     try:
-        path = _absolute(identity_path)
-        root, name = path.parent, path.name
-        if not _relative(name) or path.suffix.lower() != ".json":
-            raise ValueError
-        stamp = _stamp(root, name, limit=_RECORD_LIMIT)
-        raw = _selected_bytes(root, name, stamp, limit=_RECORD_LIMIT)
-        expected = decode_identity(raw)
+        retained = _json_input(identity_path, limit=_RECORD_LIMIT)
+        expected = decode_identity(retained[3])
     except _ERRORS:
         return _withheld(True, NativeFilesGap("invalid_or_unavailable_retained_identity", None, None,
                                              "select_independently_retained_identity"))
-    report = inspect(files, expected=expected)
+    evidence_slots = dict(pin_inventory=pin_inventory_path, schematic_netlist=schematic_netlist_path,
+                          pcb_netlist=pcb_netlist_path, assembly_intent=assembly_intent_path)
+    if evidence_path is None and not any(evidence_slots.values()):
+        report = inspect(files, expected=expected)
+    else:
+        stored, unavailable = {}, []
+        if evidence_path is None:
+            unavailable.append("evidence")
+        else:
+            for role, path in (("evidence", evidence_path), *evidence_slots.items()):
+                if path is None:
+                    continue
+                try:
+                    stored[role] = _json_input(path, limit=_RECORD_LIMIT if role == "evidence" else _FILE_LIMIT)
+                except _ERRORS:
+                    unavailable.append(role)
+
+        total = sum(asset[2][3] for asset in stored.values())
+        if (len({retained[2][2], *(asset[2][2] for asset in stored.values())}) != len(stored) + 1
+                or total > _SET_LIMIT):
+            unavailable.append("evidence_set")
+        from . import native_file_consumers
+
+        def bounded_projection(snapshot):
+            if "evidence" in unavailable or "evidence_set" in unavailable:
+                scopes = {key: {"state": "UNVERIFIED", "reason": "explicit_consumer_evidence_unavailable"}
+                          for key in ("geometry", "endpoints")}
+            else:
+                scope_inputs = {
+                    role: (f"{role}/{asset[1]}", asset[3])
+                    for role, asset in stored.items() if role != "evidence"
+                }
+                scopes = native_file_consumers.project(
+                    snapshot, native_fingerprint=snapshot.observed_fingerprint,
+                    identity=snapshot.matched_identity,
+                    identity_hashes=tuple((row.relative_path, row.sha256) for row in expected.files),
+                    raw=stored["evidence"][3], **scope_inputs)
+            if unavailable:
+                scopes["unavailable_explicit_inputs"] = tuple(sorted(unavailable))
+            for role, asset in stored.items():
+                try:
+                    if _still_current(asset):
+                        continue
+                except _ERRORS:
+                    pass
+                raise _Stop("consumer_input_drifted", role, next_step="reopen_same_complete_file_set")
+            return scopes
+
+        report, _ = _inspect(files, expected=expected, _project=bounded_projection)
     try:
-        if _selected_bytes(root, name, stamp, limit=_RECORD_LIMIT) != raw:
+        if not _still_current(retained):
             raise ValueError
     except _ERRORS:
         return _withheld(True, NativeFilesGap("retained_identity_drifted", None, None,
