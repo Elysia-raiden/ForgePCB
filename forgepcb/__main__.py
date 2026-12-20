@@ -302,6 +302,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
         if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.command == "config" and args.config_action == "seed" and args.draft_only:
+        return configuration_cli.run_seed_draft_only(args)
     if args.command == "workbench" and ((args.db is None) != (args.origin is None)
                                         or (args.pin is not None and args.db is None)):
         parser.error("工作台需一并指定 --db 和 --origin；--pin 只能用于显式打开工作区")

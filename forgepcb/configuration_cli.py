@@ -2,6 +2,8 @@
 import json
 from math import isfinite
 from pathlib import Path
+import sqlite3
+import sys
 
 from .nets import unique_object
 from .configuration_service import ConfigurationService, _anchor, _existing, _show
@@ -26,15 +28,20 @@ def add_parser(commands):
         parser = actions.add_parser(action, help=label)
         if action == "seed":
             parser.description = label
-            parser.epilog = ("仅当 state 为 AVAILABLE 时，单独保存返回中的 draft 对象供 preview --draft 使用。"
-                             "不要把完整回复作为草稿。未核到独立初稿时，请向工程提供方索取。")
+            parser.epilog = ("默认输出含来源的完整回复。仅当 state 为 AVAILABLE 时，单独保存返回中的 draft 对象供 "
+                             "preview --draft 使用。不要把完整回复作为草稿。"
+                             "也可将 --draft-only 的标准输出显式重定向为 UTF-8 草稿文件；"
+                             "仅可信尾针匹配且初稿已核时输出，失败的标准输出为空。"
+                             "未核到独立初稿时，请向工程提供方索取。")
+            parser.add_argument("--draft-only", action="store_true",
+                                help="只在核到初稿时输出草稿 JSON；不自动写文件，失败诊断仅到标准错误")
         parser.add_argument("--db", type=Path, required=True, help="专用本地 SQLite 文件")
         parser.add_argument("--origin", type=Path, required=True, help="单独保存的工程锚点文件")
         if action == "init":
             parser.add_argument("--bundle", type=Path, required=True, help="{task, logical} JSON")
         if action in ("preview", "confirm"):
             parser.add_argument("--draft", type=Path, required=True,
-                                help="候选配置 JSON 对象；从 seed 获取时只保存 draft 字段，不使用完整回复")
+                                help="候选配置 JSON 对象；从 seed 完整回复中只保存 draft 字段，或直接使用 seed --draft-only 的输出")
         if action in ("seed", "preview", "confirm", "show", "query", "facts", "results", "anomaly", "continuation", "changes",
                       "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action not in ("show", "preview"), help="可信工作区尾针")
@@ -93,6 +100,28 @@ def _init(args):
     return ConfigurationService.initialize(args.db, args.origin, _read_json(args.bundle))
 
 
+def _seed(args):
+    return ConfigurationService._locate(args.db, args.origin).seed(expected_pin=getattr(args, "pin", None))
+
+
+def run_seed_draft_only(args):
+    """Opt-in CLI output; failed reads cannot leave a draft on stdout."""
+    try:
+        seed = _seed(args)
+        if seed["state"] != "AVAILABLE":
+            print(f"初稿未核：{seed['reason']}。", file=sys.stderr)
+            return 1
+        draft = seed["draft"]
+        if seed["pin"] != args.pin or type(draft) is not dict or set(draft) != {"requirements", "library", "checks"}:
+            raise ValueError("初稿或其切点与当前请求不符")
+        line = json.dumps(draft, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error) as error:
+        print(f"无法输出初稿：{error}", file=sys.stderr)
+        return 2
+    print(line)
+    return 0
+
+
 def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
     from .event_inputs import LogicalDesign
     from .transaction_inputs import Approval, TaskPackage, decode
@@ -128,7 +157,7 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         return service.changes(expected_pin=pin, scope=tuple(args.scope), since=since,
                                page=page, limit=args.limit)
     if action == "seed":
-        return ConfigurationService._locate(args.db, args.origin).seed(expected_pin=pin)
+        return _seed(args)
     service = ConfigurationService.open(args.db, args.origin)
     if action == "show":
         return service.show(expected_pin=pin, include_logical=getattr(args, "include_logical", False))
