@@ -221,14 +221,15 @@ def _registration(index, frames, plans, original):
     if index == 0 or index + 1 >= len(frames):
         return False
     point, next_frame = frames[index:index + 2]
-    following = plans[index + 1][0]
+    following, catalog, _ = plans[index + 1]
     return (point["event"] is None and next_frame["event"] is not None
             and point["logical"] == frames[index - 1]["logical"]
             and next_frame["context"]["task"] == replace(point["context"]["task"], generation=point["generation"] + 1)
             and following["status"] == "PLANNED"
-            and following["binding"].get("plan_registered_generation") == point["generation"]
             and original["catalog_sha256"] is None and original["incremental"] is None
-            and original["receipts"] == [])
+            and original["receipts"] == []
+            and (following["binding"].get("plan_registered_generation") == point["generation"]
+                 or history._adjacent_current_registration(frames, index, following, catalog)))
 
 
 def _scope_row(row, admitted, point):

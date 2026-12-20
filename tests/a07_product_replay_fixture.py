@@ -230,7 +230,7 @@ class A07Replay:
             True, asdict(req), [(key, asdict(value)) for key, value in sorted(reviews.items())]])
         return envelope, original_set
 
-    def approve(self, prior, phase, *, title=None):
+    def approve(self, prior, phase, *, title=None, retain_configuration=False):
         label = phase["label"]
         shown = self.cli("config", "show", "--pin", prior["pin"], "--include-logical")
         before = decode(LogicalDesign, shown["logical"])
@@ -286,8 +286,14 @@ class A07Replay:
             revision=generation)
         inputs = tuple(pair for pair in self.task.sources if pair[0].reference not in
                        {PLAN, timing.ANCHOR_REFERENCE, requirement.reference})
-        task = replace(self.task, generation=generation, requirements=(("edit", "independent case and timing review"),),
-                       rules=tuple(("logical", key) for key in whitelist),
+        requirements = (("edit", "independent case and timing review"),)
+        task_rules = tuple(("logical", key) for key in whitelist)
+        if retain_configuration:
+            # This authority is authored before the first transaction or seal.
+            # The separate electrical Approval still receives only whitelist.
+            requirements += (("configuration", "independently approved next configuration"),)
+            task_rules += (("logical", "configuration"),)
+        task = replace(self.task, generation=generation, requirements=requirements, rules=task_rules,
                        sources=inputs + tuple(case_sources) + ((plan_src, plan), (anchor, anchor_text), (requirement, req_text)))
         decision = review_text(task, before, target, operation_id=label, requirement_id="edit",
                                rationale="exact authored synthetic change", whitelist=whitelist)

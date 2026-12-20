@@ -10,11 +10,11 @@ import sqlite3
 
 from . import rule_inputs, verification_frontier
 from .circuit_evidence import CHECK_ID
-from .configuration_verification import dispatch_inputs
+from .configuration_verification import PLAN_REFERENCE, dispatch_inputs
 from .events import EventLog
 from .project import canonical, digest
 from .receipts import CheckResult, Finding, RoleCoverage, Usage, assess_evidence
-from .transaction_inputs import parse
+from .transaction_inputs import encode, parse
 from .transactions import Workspace, WorkspacePinMismatch
 from .verification_service import _history
 
@@ -123,6 +123,86 @@ def _contexts(state, log):
     if sequence != len(log.events):
         raise ValueError("restored Workspace cut chain is incomplete")
     return result
+
+
+def _adjacent_current_registration(frames, index, plan, catalog):
+    """Prove a task-only registration followed by an actual current configuration.
+
+    Both cold readers call this with Workspace replay frames and their own
+    fresh compile inputs. Nothing from the issuer's classification is used.
+    The archive/caller must separately prove the prior cut and the new seal.
+    """
+    try:
+        if index < 1 or index + 1 >= len(frames) or plan["status"] != "PLANNED":
+            return False
+        binding = plan["binding"]
+        if "plan_registered_generation" in binding:
+            return False  # Historical rebind has its existing proof path.
+        prior, middle, current = frames[index - 1:index + 2]
+        old, registered, subsequent = (frame["context"] for frame in (prior, middle, current))
+        before_task, task, after_task = (state["task"] for state in (old, registered, subsequent))
+        event = current["event"]
+        if (middle["event"] is not None or middle["logical"] != prior["logical"]
+                or registered["checkpoint"] != old["checkpoint"] or middle["sequence"] != prior["sequence"]
+                or task.generation != before_task.generation + 1
+                or after_task != replace(task, generation=task.generation + 1)
+                or replace(task, generation=before_task.generation, sources=before_task.sources) != before_task
+                or event is None or event.sequence != middle["sequence"] + 1
+                or event.before != middle["logical"].snapshot() or event.after != current["logical"].snapshot()):
+            return False
+        retained = registered["evidence"]
+        confirmed = subsequent["evidence"]
+        start = old["evidence"]
+        if (len(retained) != len(start) + 1 or retained[:-1] != start
+                or len(confirmed) != len(retained) + 1 or confirmed[:-1] != retained):
+            return False
+        task_entry, commit_entry = retained[-1], confirmed[-1]
+        expected_task = dict(action="task", payload=dict(pin=prior["workspace_pin"], task=encode(task)),
+                             result=dict(state="REBOUND"))
+        if canonical(task_entry) != canonical(expected_task) or commit_entry["action"] != "configuration":
+            return False
+        payload, result = commit_entry["payload"], commit_entry["result"]
+        confirmation = result["confirmation"]
+        preview = confirmation["preview"]
+        if (payload["pin"] != middle["workspace_pin"] or result["state"] != "COMMITTED"
+                or result != subsequent["configuration_confirmation"]
+                or canonical(result["event"]) != canonical(event.record())
+                or tuple(event.record()["changed_ids"]) != ("configuration",)
+                or payload["operation_id"] != event.operation_id or digest(confirmation) != event.cause_id
+                or any(payload[key] != confirmation[key] for key in ("pin", "actor", "operation_id", "preview_digest"))
+                or (preview["status"], preview["project_id"], preview["generation"], preview["revision"],
+                    preview["preview_digest"]) != ("READY", task.project_id, task.generation, middle["revision"],
+                                                   payload["preview_digest"])
+                or preview["configuration"] != result["configuration"]
+                or current["logical"].configuration != canonical(result["configuration"])):
+            return False
+
+        def other_sources(value):
+            # TaskPackage retains source order; a plan-only registration
+            # does not reorder any independently registered originals.
+            return tuple(row for row in value.sources if row[0].reference != PLAN_REFERENCE)
+
+        if other_sources(before_task) != other_sources(task):
+            return False
+        (source, text), = (row for row in task.sources if row[0].reference == PLAN_REFERENCE)
+        if (any((seen.reference, seen.revision) == (source.reference, source.revision)
+                for frame in frames[:index] for seen, _ in frame["context"]["task"].sources)
+                or sha256(text.encode("utf-8")).hexdigest() != source.sha256
+                or plan["source"] != (asdict(source) | {"locator": ""})):
+            return False
+        original = parse(text)
+        if (type(original["generation"]) is not int
+                or (original["project_id"], original["domain"], original["mode"], original["generation"]) != (
+                    task.project_id, "logical", task.mode, after_task.generation)):
+            return False
+        compiled = rule_inputs.precheck(current["logical"], catalog)
+        return ((binding["project_id"], binding["domain"], binding["mode"], binding["generation"],
+                 binding["revision"], binding["snapshot_sha256"], binding["catalog_sha256"]) == (
+                    task.project_id, "logical", task.mode, after_task.generation, current["revision"],
+                    compiled["snapshot_hash"], compiled["catalog_hash"])
+                and original["catalog_sha256"] == compiled["catalog_hash"])
+    except _ERRORS:
+        return False
 
 
 def _loc(point):
@@ -412,8 +492,9 @@ def _walk(frames, doc, log, result, passed_originals):
                         and frames[i + 1]["context"]["task"] == replace(
                             frame["context"]["task"], generation=frame["generation"] + 1)
                         and plans[i + 1][0]["status"] == "PLANNED"
-                        and plans[i + 1][0]["binding"].get("plan_registered_generation") == frame["generation"]
-                        and cut["catalog_sha256"] is None and cut["incremental"] is None and cut["receipts"] == []):
+                        and cut["catalog_sha256"] is None and cut["incremental"] is None and cut["receipts"] == []
+                        and (plans[i + 1][0]["binding"].get("plan_registered_generation") == frame["generation"]
+                             or _adjacent_current_registration(frames, i, *plans[i + 1][:2]))):
                     row.update(kind="registration", status="REGISTERED_NOT_CHECKED",
                                reason="next_commit_plan_registration")
                     result["cuts"].append(row)

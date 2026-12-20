@@ -18,11 +18,11 @@ from .circuit_finding_history import _load_bytes
 from .circuit_finding_issuer import CircuitFindingController, _binding, _ledger_location
 from .circuit_finding_issuer import _transaction as _read_d2
 from .circuit_inspect import _MAX_RECORD_BYTES, _evidence_summary, _settlement_receipt
-from .configuration_verification import dispatch_inputs
+from .configuration_verification import PLAN_FORMAT, PLAN_REFERENCE, dispatch_inputs
 from .context_ledger import Ledger
 from .events import EventLog
 from .project import canonical, digest
-from .transaction_inputs import parse
+from .transaction_inputs import encode, parse
 from .transactions import Workspace, WorkspacePinMismatch
 
 
@@ -160,6 +160,61 @@ def _state(workspace, owner, pin):
         raise ValueError("Workspace unavailable at the admitted tail")
     log = EventLog.loads(state["event_log"], expected=state["checkpoint"])
     return state, log, frontier._contexts(state, log)
+
+
+def _registered_current_confirmation(old, registration, current, report):
+    """A plan first registered by the adjacent task, not a historical rebind."""
+    old_context, registered, committed = (point["context"] for point in (old, registration, current))
+    old_task, new_task, current_task = (context["task"] for context in (old_context, registered, committed))
+    prior_rows, registered_rows, committed_rows = (context["evidence"] for context in
+                                                     (old_context, registered, committed))
+    if (len(registered_rows) != len(prior_rows) + 1 or registered_rows[:-1] != prior_rows
+            or len(committed_rows) != len(registered_rows) + 1 or committed_rows[:-1] != registered_rows
+            or new_task.generation != old_task.generation + 1
+            or current_task != replace(new_task, generation=new_task.generation + 1)
+            or registration["sequence"] != old["sequence"] or registration["event"] is not None
+            or registered["inputs"] != old_context["inputs"] or registered["checkpoint"] != old_context["checkpoint"]
+            or registered["versions"][-1]["parent_pin"] != old["workspace_pin"]
+            or committed["versions"][-1]["parent_pin"] != registration["workspace_pin"]):
+        return False
+    task_row = dict(action="task", payload=dict(pin=old["workspace_pin"], task=encode(new_task)),
+                    result=dict(state="REBOUND"))
+    if canonical(registered_rows[-1]) != canonical(task_row):
+        return False
+
+    # The only task delta is its generation and one freshly authored plan
+    # original. Preserve policy/library/other originals and all task controls.
+    def others(task):
+        return tuple(row for row in task.sources if row[0].reference != PLAN_REFERENCE)
+
+    if replace(new_task, generation=old_task.generation, sources=others(new_task)) != replace(
+            old_task, sources=others(old_task)):
+        return False
+    (plan_source, raw), = (row for row in new_task.sources if row[0].reference == PLAN_REFERENCE)
+    if (any((source.reference, source.revision) == (plan_source.reference, plan_source.revision)
+            for version in old_context["versions"] for source, _ in version["task"].sources)
+            or sha256(raw.encode("utf-8")).hexdigest() != plan_source.sha256
+            or report["source"] != (asdict(plan_source) | {"locator": ""})):
+        return False
+    plan = parse(raw)
+    if (plan["format"], plan["project_id"], plan["domain"], plan["mode"], plan["generation"]) != (
+            PLAN_FORMAT, current_task.project_id, "logical", current_task.mode, current_task.generation):
+        return False
+
+    # Workspace.recover already replays the actual draft against the plan's
+    # parent and independently checks confirmation policy, library and locks.
+    # Require that same persisted COMMITTED confirmation at this exact event.
+    row = committed_rows[-1]
+    if row["action"] != "configuration":
+        return False
+    event, result, payload = current["event"].record(), row["result"], row["payload"]
+    if (result != committed["configuration_confirmation"] or result["state"] != "COMMITTED"
+            or canonical(result["event"]) != canonical(event) or event["changed_ids"] != ("configuration",)
+            or payload["pin"] != registration["workspace_pin"] or payload["operation_id"] != event["operation_id"]):
+        return False
+    confirmation = result["confirmation"]
+    return (all(confirmation[key] == payload[key] for key in ("pin", "operation_id", "actor", "preview_digest"))
+            and digest(confirmation) == event["cause_id"])
 
 
 def _ledger(owner, ledger):
@@ -455,9 +510,15 @@ class FrontierIssuer:
                     if intervening:
                         entry, = intervening
                         if (entry["logical"] != old["logical"]
-                                or report["binding"].get("plan_registered_generation") != entry["generation"]
                                 or current["context"]["task"] != replace(
                                     entry["context"]["task"], generation=current["generation"])):
+                            return _blocked("frontier_plan_registration_not_proved")
+                        binding = report["binding"]
+                        if "plan_registered_generation" in binding:
+                            proved = binding["plan_registered_generation"] == entry["generation"]
+                        else:
+                            proved = _registered_current_confirmation(old, entry, current, report)
+                        if not proved:
                             return _blocked("frontier_plan_registration_not_proved")
                         registrations = [frontier._loc(entry)]
                     old_plan, old_catalog, _ = dispatch_inputs(old["context"])
