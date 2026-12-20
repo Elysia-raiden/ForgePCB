@@ -68,7 +68,7 @@ class VariantTableImpactTests(unittest.TestCase):
 
     def make(self, *, name="before", roles=MACHINE, rotate=None, reorder=False, native_reorder=False,
              mpns=None, side_mpns=None, claims=None, refs=native.REFS,
-             project_id="independent engineering project"):
+             project_id="independent engineering project", native_options=None):
         source_pos = native.NATIVE_POSES.copy()
         places = native.DESIGN_PLACES.copy()
         if rotate is not None:
@@ -78,7 +78,7 @@ class VariantTableImpactTests(unittest.TestCase):
             None if mpns is None else dict.fromkeys(("sch","pcb"), mpns))
         candidate, anchors = self.fixture.fixture(name=name, refs=refs, intent={"roles":roles, "places":places},
             native_poses=source_pos, reversed_rows=native_reorder, mpns=scoped_material, native_claims=claims,
-            project_id=project_id)
+            project_id=project_id, **(native_options or {}))
         design = json.loads(candidate.design)
         output = self.home / f"private-delivery-{self.count}"
         self.count += 1
@@ -425,3 +425,354 @@ class VariantTableImpactTests(unittest.TestCase):
         self.assertIn("designator_changed",matrix["bom.tsv"].impact)
         self.assertIn("material_unverified",matrix["bom.tsv"].impact)
         self.assertTrue(all("material_conflict" not in r.impact for r in matrix.values()))
+
+    def mixed_saved_pair(self, *, on_before=False, include_cross=True, pcb_material="beta"):
+        materials = native.MPNS | {U:None,V:None}
+        claims = {("PCB",U): ({"Manufacturer Part":"local-first"},
+                             {"Manufacturer Part":"local-second"},{})}
+        if include_cross:
+            claims |= self.direct_claims("alpha",pcb_material)
+        parent_roles = MACHINE | {U:("FIT","hand","T")}
+        final_roles = native.BASE_ROLES | {U:("FIT","hand","T"), V:("DNP",None,"B")}
+        before = self.make(name="before", roles=parent_roles, mpns=materials,
+                           claims=claims if on_before else None)
+        after = self.make(name="after", roles=final_roles, mpns=materials, native_reorder=True,
+                          rotate=90, claims=None if on_before else claims)
+        return before, after
+
+    def test_mixed_diagnostics_do_not_open_old_incomparable_request(self):
+        before, after = self.mixed_saved_pair()
+        joint, rows = self.audit(before,after)
+        self.assertEqual((joint.status,joint.reason),("MISMATCH","candidate_comparison_unverified"))
+        self.assertIn("material_conflict",rows["bom.tsv"].impact)
+        self.assertTrue(all("material_unverified" not in row.impact for row in rows.values()))
+        self.assertEqual((rows["bom.tsv"].before,rows["bom.tsv"].after),
+                         (impact.Check("MATCH"),impact.Check("MATCH")))
+        self.assertTrue(all((row.byte_relation,row.prior_use)==("UNKNOWN","UNKNOWN") for row in rows.values()))
+        scopes = lambda pair, tables: (pair[0],replace(pair[1],tables=tables))
+        pos, matrix = self.audit(scopes(before,("positions.tsv","assembly-bom.tsv")),
+                                 scopes(after,("positions.tsv","bom.tsv")))
+        self.assertEqual((pos.status,pos.reason),("UNKNOWN","candidate_comparison_unverified"))
+        self.assertEqual(tuple(matrix),("positions.tsv",))
+        self.assertEqual(matrix["positions.tsv"].impact,("physical_pad_projection_changed","pose_changed"))
+        self.assertNotIn("material_conflict",self.protected(pos,before,after))
+
+    def test_mixed_material_requires_same_side_machine_membership_and_native_table_permission(self):
+        for on_before in (False, True):
+            with self.subTest(on_before=on_before):
+                before, after = self.mixed_saved_pair(on_before=on_before)
+                limit = lambda pair, tables: (pair[0],replace(pair[1],tables=tables))
+                report, matrix = self.audit(before,after)
+                self.assertEqual(report.status,"MISMATCH")
+                machine = matrix["assembly-bom.tsv"]
+                self.assertIn("machine_membership_changed",machine.impact)
+                self.assertEqual("material_conflict" in machine.impact,on_before)
+                self.assertEqual(machine.byte_relation,"UNKNOWN")
+                only = ("assembly-bom.tsv",)
+                report, matrix = self.audit(limit(before,only),limit(after,only))
+                self.assertEqual(report.status,"UNKNOWN")
+                self.assertEqual(matrix[only[0]].after.reason,"source_table_unverified")
+                self.assertNotIn("material_conflict",matrix[only[0]].impact)
+
+    def test_mixed_affected_table_must_bind_before_disclosing_material(self):
+        before, after = self.mixed_saved_pair()
+        right, grant = after
+        scrambled = table_rows(right.tables["bom.tsv"])
+        scrambled[0]["Unique ID"], scrambled[1]["Unique ID"] = scrambled[1]["Unique ID"], scrambled[0]["Unique ID"]
+        invalid_rows = right.tables | {"bom.tsv":table(BOM_HEADER,scrambled)}
+        bound_bad_report = report_bytes(json.loads(right.candidate.design),invalid_rows)
+        controls = (
+            (replace(right,report=bound_bad_report,tables=invalid_rows),
+             replace(grant,report_sha256=sha(bound_bad_report)), "table_content_mismatch","MISMATCH"),
+            (replace(right,report=None),grant,"missing_report_binding","UNKNOWN"),
+            (replace(right,report=right.report+b" "),grant,"report_digest_mismatch","MISMATCH"),
+            (replace(right,report=before[0].report),replace(grant,report_sha256=before[1].report_sha256),
+             "candidate_version_mismatch","MISMATCH"),
+            (replace(right,tables=right.tables | {"bom.tsv":right.tables["bom.tsv"]+b" "}),grant,
+             "table_digest_mismatch","MISMATCH"),
+            (replace(right,tables={key:raw for key,raw in right.tables.items() if key!="bom.tsv"}),grant,
+             "table_binding_unavailable","UNKNOWN"),
+        )
+        for delivery, authority, reason, expected in controls:
+            with self.subTest(reason=reason):
+                result, matrix = self.audit(before,(delivery,authority))
+                self.assertEqual(result.status,expected)
+                self.assertEqual(matrix["bom.tsv"].after.reason,reason)
+                self.assertNotIn("material_conflict",matrix["bom.tsv"].impact)
+                self.assertIn("pose_changed",matrix["positions.tsv"].impact)
+        before, after = self.mixed_saved_pair(on_before=True)
+        result, matrix = self.audit(before,(replace(after[0],report=None),after[1]))
+        self.assertEqual(result.status,"MISMATCH")
+        self.assertIn("material_conflict",matrix["bom.tsv"].impact)
+        self.assertEqual(matrix["bom.tsv"].after.reason,"missing_report_binding")
+
+    def test_new_located_same_domain_only_keeps_legacy_unknown_and_no_native_values(self):
+        before, after = self.mixed_saved_pair(include_cross=False)
+        result,matrix = self.audit(before,after)
+        self.assertEqual(result.status,"UNKNOWN")
+        self.assertIn("material_conflict",matrix["bom.tsv"].impact)
+        self.assertNotIn("material_conflict",matrix["positions.tsv"].impact)
+        self.assertTrue(all(r.byte_relation=="UNKNOWN" and r.prior_use=="UNKNOWN" for r in matrix.values()))
+        encoded = self.protected(result,before,after)
+        for term in ("local-first","local-second","Manufacturer Part","b.epcb2","s.esch2"):
+            self.assertNotIn(term,encoded)
+
+    def test_retained_direct_conflict_does_not_override_unrelated_blocker_severity(self):
+        blank = native.MPNS | {V:None}
+        first = self.make(mpns=blank)
+        x,y,a,layer = native.NATIVE_POSES[V]
+        bad_pose = native.NATIVE_POSES | {V:(x+3,y,a,layer)}
+        pin,net,dx,dy,width,height = native.NATIVE_PADS[V][0]
+        bad_pads = native.NATIVE_PADS | {V:((pin,net,dx,dy,width+1,height), *native.NATIVE_PADS[V][1:])}
+        controls = (
+            ({"obs_poses":bad_pose},"saved_pose_or_intent_unverified","UNKNOWN"),
+            ({"native_pads":bad_pads},"saved_pad_vs_independent_design_mismatch","MISMATCH"),
+        )
+        for options, reason, original_status in controls:
+            with self.subTest(reason=reason):
+                last = self.make(name="later", mpns=blank, claims=self.direct_claims("alpha","beta"),
+                                 native_options=options)
+                native_result = self.fixture.compare((first[0].candidate,first[1].anchors),
+                                                      (last[0].candidate,last[1].anchors))
+                self.assertEqual(native_result["issues"][0]["reason"],reason)
+                self.assertEqual(native_result["changes"],())
+                full, tables = self.audit(first,last)
+                self.assertEqual(full.status,"MISMATCH")
+                self.assertIn("material_conflict",tables["bom.tsv"].impact)
+                self.assertEqual(tables["bom.tsv"].byte_relation,"UNKNOWN")
+                restricted = lambda pair: (pair[0],replace(pair[1],tables=("positions.tsv",)))
+                pos, matrix = self.audit(restricted(first),restricted(last))
+                self.assertEqual(pos.status,original_status)
+                self.assertEqual(matrix["positions.tsv"].impact,())
+                self.assertEqual(matrix["positions.tsv"].prior_use,"UNKNOWN")
+
+    def test_other_side_late_error_never_makes_bom_disclosure_depend_on_argument_order(self):
+        with_mpns = native.MPNS | {V:None}
+        stable = self.make(name="stable-material-side", mpns=with_mpns,
+                           claims=self.direct_claims("alpha","beta"))
+        x,y,a,layer = native.NATIVE_POSES[V]
+        pin,net,dx,dy,width,height = native.NATIVE_PADS[V][0]
+        controls = (
+            ({"obs_poses":native.NATIVE_POSES | {V:(x+3,y,a,layer)}}, "UNKNOWN"),
+            ({"native_pads":native.NATIVE_PADS | {
+                V:((pin,net,dx,dy,width+1,height), *native.NATIVE_PADS[V][1:])}}, "MISMATCH"),
+        )
+        for options, old in controls:
+            blocked = self.make(name="independent-layout-blocker", mpns=with_mpns, native_options=options)
+            for first, last, side in ((blocked,stable,"before"),(stable,blocked,"after")):
+                with self.subTest(legacy=old, blocker_side=side):
+                    native_report = self.fixture.compare((first[0].candidate,first[1].anchors),
+                                                         (last[0].candidate,last[1].anchors))
+                    self.assertEqual(native_report["issues"][0]["side"],side)
+                    self.assertEqual(native_report["issues"][0].get("status"),old)
+                    full, tables = self.audit(first,last)
+                    self.assertEqual(full.status,"MISMATCH")
+                    self.assertIn("material_conflict",tables["bom.tsv"].impact)
+                    self.assertEqual(tables["bom.tsv"].byte_relation,"UNKNOWN")
+                    self.assertEqual(tables["bom.tsv"].prior_use,"UNKNOWN")
+                    restrict = lambda pair: (pair[0],replace(pair[1],tables=("positions.tsv",)))
+                    positions, matrices = self.audit(restrict(first),restrict(last))
+                    self.assertEqual((positions.status,matrices["positions.tsv"].impact),(old,()))
+
+    def test_incomparable_diagnostics_stop_when_either_saved_candidate_changes_during_table_reads(self):
+        reconcile = assembly_reconcile.reconcile
+        for scenario in ("affected-material", "opposite-page", "independent-table-error",
+                         "stale-native-pad-refusal"):
+            with self.subTest(scenario=scenario):
+                if scenario == "stale-native-pad-refusal":
+                    blank = native.MPNS | {V:None}
+                    pin,net,dx,dy,width,height = native.NATIVE_PADS[V][0]
+                    bad_pads = native.NATIVE_PADS | {
+                        V:((pin,net,dx,dy,width+1,height), *native.NATIVE_PADS[V][1:])}
+                    before = self.make(mpns=blank)
+                    after = self.make(name="older-pad-blocker", mpns=blank,
+                                      claims=self.direct_claims("alpha","omega"),
+                                      native_options={"native_pads":bad_pads})
+                else:
+                    before, after = self.mixed_saved_pair(pcb_material="omega")
+                a, first = before
+                b, second = after
+                approvals = impact.Authority(first,second)
+                other = scenario == "opposite-page"
+                if other:
+                    selected = a.candidate.root/"s.esch2"
+                    original, revised = b'"value":"R1"', b'"value":"R9"'
+                else:
+                    selected = b.candidate.root/"b.epcb2"
+                    original, revised = b'"Manufacturer Part":"omega"', b'"Manufacturer Part":"alpha"'
+                raw = selected.read_bytes()
+                self.assertEqual(raw.count(original),1)
+                changed = raw.replace(original,revised,1)
+                self.assertEqual(len(raw),len(changed))
+                self.assertNotEqual(raw,changed)
+
+                if scenario == "independent-table-error":
+                    # The separately pinned table report predates these
+                    # supplied copies; table reconciliation rejects the bytes.
+                    b = replace(b,tables=b.tables | {"bom.tsv": b.tables["bom.tsv"]+b" "})
+                read = []
+                def save_between_reads(*args,**kwargs):
+                    found = reconcile(*args,**kwargs)
+                    read.append(args[0]["variant"])
+                    if len(read) == 2:
+                        selected.write_bytes(changed)
+                    return found
+
+                prior = tuple(project.snapshot(x.candidate.root) for x in (a,b))
+                with (patch.object(assembly_reconcile,"reconcile",side_effect=save_between_reads),
+                      patch.object(assembly_variant_delta,"compare",wraps=assembly_variant_delta.compare) as comparison):
+                    result = impact.audit(a,b,authorize=lambda:approvals)
+                after_state = tuple(project.snapshot(x.candidate.root) for x in (a,b))
+                for i, (old, current) in enumerate(zip(prior,after_state,strict=True)):
+                    diff = {key for key in old.keys() | current.keys() if old.get(key) != current.get(key)}
+                    self.assertEqual(diff,{selected.name} if i == (0 if other else 1) else set())
+                self.assertEqual(len(read),2)
+                self.assertEqual(result.status,"MISMATCH" if scenario == "independent-table-error" else "UNKNOWN")
+                matrix = {row.table:row for row in result.tables}
+                self.assertEqual(tuple(matrix),WHOLE)
+                self.assertTrue(all(not row.impact for row in matrix.values()))
+                self.assertTrue(all((row.byte_relation,row.prior_use)==("UNKNOWN","UNKNOWN")
+                                    for row in matrix.values()))
+                self.assertEqual(matrix["bom.tsv"].after,
+                                  impact.Check("MISMATCH","table_digest_mismatch") if scenario == "independent-table-error"
+                                  else impact.Check("MATCH"))
+                self.protected(result,before,after)
+                self.assertEqual(comparison.call_count,2)
+
+    def test_terminal_read_applies_only_if_new_incomparable_facts_would_be_reported(self):
+        before, after = self.mixed_saved_pair()
+        with patch.object(assembly_variant_delta,"compare",wraps=assembly_variant_delta.compare) as compare:
+            state, rows = self.audit(before,after)
+        self.assertEqual(compare.call_count,2)
+        self.assertEqual(state.status,"MISMATCH")
+        self.assertIn("material_conflict",rows["bom.tsv"].impact)
+
+        old = self.make(name="a35-before")
+        newer = self.make(name="a35-comparable", mpns=native.MPNS | {V:None},
+                          claims=self.direct_claims("alpha","beta"))
+        with patch.object(assembly_variant_delta,"compare",wraps=assembly_variant_delta.compare) as compare:
+            state, rows = self.audit(old,newer)
+        compare.assert_called_once()
+        self.assertIn("material_conflict",rows["bom.tsv"].impact)
+
+        # Scoped local conflict, no independent changes to disclose, and no BOM
+        # permission: the legacy unknown report does not trigger a new read.
+        only = lambda pair: (pair[0],replace(pair[1],tables=("positions.tsv",)))
+        clean = self.make(name="position-only-clean")
+        local = self.make(name="local-only-same-position", mpns=native.MPNS | {U:None},
+                          claims={("PCB",U): ({"Manufacturer Part":"one"},
+                                               {"Manufacturer Part":"two"},{})})
+        with patch.object(assembly_variant_delta,"compare",wraps=assembly_variant_delta.compare) as compare:
+            state, rows = self.audit(only(clean),only(local))
+        compare.assert_called_once()
+        self.assertEqual((state.status,rows["positions.tsv"].impact),("UNKNOWN",()))
+
+        live, reads = [impact.Authority(before[1],after[1])], []
+        reconcile = assembly_reconcile.reconcile
+        def lose_current_permission(*args,**kwargs):
+            result = reconcile(*args,**kwargs)
+            reads.append(args[0]["variant"])
+            if len(reads) == 2:
+                live[0] = None
+            return result
+        with (patch.object(assembly_reconcile,"reconcile",side_effect=lose_current_permission),
+              patch.object(assembly_variant_delta,"compare",wraps=assembly_variant_delta.compare) as compare):
+            result = impact.audit(before[0],after[0],authorize=lambda:live[0])
+        self.assertEqual(len(reads),2)
+        compare.assert_called_once()
+        self.assertEqual(result,UNKNOWN)
+
+    def test_fresh_same_side_pad_failure_survives_other_side_resave_only_if_reproved(self):
+        blank = native.MPNS | {V:None}
+        pin, net, dx, dy, width, height = native.NATIVE_PADS[V][0]
+        pads = native.NATIVE_PADS | {
+            V:((pin,net,dx,dy,width+1,height), *native.NATIVE_PADS[V][1:])}
+        pad_reason = "saved_pad_vs_independent_design_mismatch"
+        source_reason = "saved_candidate_mismatch"
+        actual_reconcile = assembly_reconcile.reconcile
+        actual_compare = assembly_variant_delta.compare
+        cases = (
+            ("material-side", False, ("material",), False, False, WHOLE, "MISMATCH", pad_reason),
+            ("reverse", True, ("material",), False, False, WHOLE, "UNKNOWN", source_reason),
+            ("pad-side", False, ("pad",), False, False, WHOLE, "UNKNOWN", source_reason),
+            ("both-sides", False, ("material","pad"), False, False, WHOLE, "UNKNOWN", source_reason),
+            ("damaged-position-table", True, ("material",), True, False, WHOLE, "MISMATCH", source_reason),
+            ("withdrawn", False, ("material",), False, True, WHOLE, "UNKNOWN", None),
+            ("positions-only", False, ("material",), False, False, ("positions.tsv",), "MISMATCH", None),
+            ("neither-side", False, (), False, False, WHOLE, "MISMATCH", pad_reason),
+        )
+        for label, reverse, saves, damaged, revoke, tables, expected, closing in cases:
+            with self.subTest(label=label):
+                pad = self.make(name="pad-width",mpns=blank,native_options={"native_pads":pads})
+                material = self.make(name="mpn",mpns=blank,claims=self.direct_claims("alpha","omega"))
+                first, last = (material,pad) if reverse else (pad,material)
+                before, previous = first
+                after, present = last
+                if damaged:
+                    raw = after.tables["positions.tsv"]
+                    after = replace(after,tables=after.tables | {"positions.tsv":raw+b" "})
+                authority = impact.Authority(replace(previous,tables=tables),replace(present,tables=tables))
+                approved = [authority]
+                snapshots = [project.snapshot(d.candidate.root) for d in (before,after)]
+                edited = {
+                    "material": (material[0].candidate.root/"b.epcb2",
+                                 b'"Manufacturer Part":"omega"',b'"Manufacturer Part":"alpha"'),
+                    "pad": (pad[0].candidate.root/"s.esch2", b'"value":"R1"',b'"value":"R9"'),
+                }
+                calls, native_reads = [], []
+                def resave_after_second_table(*args,**kwargs):
+                    result = actual_reconcile(*args,**kwargs)
+                    calls.append("table")
+                    if calls.count("table") == 2:
+                        for key in saves:
+                            path, old, new = edited[key]
+                            data = path.read_bytes()
+                            self.assertEqual(data.count(old),1)
+                            self.assertEqual(len(old),len(new))
+                            path.write_bytes(data.replace(old,new,1))
+                        if revoke:
+                            approved[0] = None
+                    return result
+                def read_current_native(*args,**kwargs):
+                    calls.append("native")
+                    result = actual_compare(*args,**kwargs)
+                    native_reads.append(result)
+                    return result
+                with (patch.object(assembly_reconcile,"reconcile",side_effect=resave_after_second_table),
+                      patch.object(assembly_variant_delta,"compare",side_effect=read_current_native)):
+                    report = impact.audit(before,after,authorize=lambda:approved[0])
+                self.assertEqual(calls,["native","table","table"] + (["native"] if closing else []))
+                pad_side = "after" if reverse else "before"
+                if closing:
+                    issue = native_reads[-1]["issues"][0]
+                    self.assertEqual(issue["reason"],closing)
+                    self.assertEqual(issue["side"],pad_side if closing == pad_reason else "before")
+                    if saves and closing == pad_reason:
+                        self.assertEqual(native_reads[-1]["issues"],({"side":pad_side,"reason":pad_reason},))
+                        self.assertEqual(native_reads[-1]["status"],"MISMATCH")
+                for candidate, original in zip((before,after),snapshots,strict=True):
+                    root = candidate.candidate.root
+                    current = project.snapshot(root)
+                    expected_changes = {edited[key][0].name for key in saves if edited[key][0].parent == root}
+                    self.assertEqual({key for key in original if original[key]!=current[key]},expected_changes)
+                if revoke:
+                    self.assertEqual(report,UNKNOWN)
+                    continue
+                self.assertEqual(report.status,expected)
+                self.assertEqual(report.reason,"candidate_comparison_unverified")
+                self.assertTrue(all((row.byte_relation,row.prior_use)==("UNKNOWN","UNKNOWN")
+                                    for row in report.tables))
+                rows = {row.table:row for row in report.tables}
+                if "bom.tsv" in rows:
+                    self.assertEqual("material_conflict" in rows["bom.tsv"].impact,label == "neither-side")
+                else:
+                    self.assertEqual(tuple(rows),("positions.tsv",))
+                if saves:
+                    self.assertTrue(all(not row.impact for row in report.tables))
+                self.assertEqual(rows["positions.tsv"].after,
+                                 impact.Check("MISMATCH","table_digest_mismatch") if damaged
+                                 else impact.Check("MATCH"))
+                encoded = self.protected(report,first,last)
+                self.assertNotIn("saved_pad_vs_independent_design_mismatch",encoded)
+                self.assertNotIn("Manufacturer Part",encoded)
+                self.assertNotIn("omega",encoded)

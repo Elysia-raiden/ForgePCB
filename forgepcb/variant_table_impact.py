@@ -1,6 +1,6 @@
 """Scoped impact of independently reviewed assembly variants on published table bytes."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from math import isfinite
@@ -14,6 +14,7 @@ from . import assembly_plan, assembly_reconcile, assembly_variant_delta, nets
 _TABLES = ("bom.tsv", "positions.tsv", "assembly-bom.tsv", "assembly-positions.tsv")
 _MISSING = {"missing_table_binding", "missing_table", "invalid_table_input"}
 _CROSS_DOMAIN_MATERIAL = "saved_instance_material_cross_domain_mismatch"
+_LOCAL_MATERIAL = "conflicting_saved_material_declarations"
 _ERRORS = (ValueError, TypeError, KeyError, AttributeError, OSError, ArithmeticError, RecursionError)
 
 
@@ -196,23 +197,38 @@ def _covered(name, items):
 
 
 def _material_conflicts(delta):
-    # The native comparator alone admits conflicts and keeps raw values and
-    # locators. Downstream only needs the exact side and stable identity.
-    result = {"before": set(), "after": set()}
-    issues = delta["issues"]
-    other_mismatch = delta["status"] == "MISMATCH" and not issues
-    for issue in issues:
+    # The native comparator alone admits located conflicts. Never use its
+    # raw details as table keys or disclose them through this projection.
+    cross = {"before": set(), "after": set()}
+    local = {"before": set(), "after": set()}
+    unrelated = []
+    for issue in delta["issues"]:
         side, uid = issue.get("side"), issue.get("object_id")
-        if (issue.get("reason") == _CROSS_DOMAIN_MATERIAL and issue.get("field") == "Manufacturer Part"
-                and side in result and type(uid) is str and uid):
-            result[side].add(uid)
-        elif delta["status"] == "MISMATCH":
-            other_mismatch = True
-    return result, other_mismatch
+        reason = issue.get("reason")
+        if (reason in (_CROSS_DOMAIN_MATERIAL, _LOCAL_MATERIAL)
+                and issue.get("field") == "Manufacturer Part"
+                and side in cross and type(uid) is str and uid):
+            (cross if reason == _CROSS_DOMAIN_MATERIAL else local)[side].add(uid)
+        else:
+            unrelated.append(issue)
+    return cross, local, unrelated
 
 
-def _impact(name, delta, before, after):
-    if delta.get("coordinates") is None or before is None or after is None:
+def _proved_pad_mismatch_sides(delta):
+    if delta["status"] != "MISMATCH":
+        return set()
+    issues = delta["issues"]
+    return {issue["side"] for issue in issues
+            if issue.get("side") in ("before", "after")
+            and issue.get("reason") == "saved_pad_vs_independent_design_mismatch"
+            # A sole old-style blocker uses the comparator's overall status.
+            # A combined report instead carries the blocker's original status.
+            and issue.get("status", "MISMATCH" if len(issues) == 1 else None) == "MISMATCH"}
+
+
+def _impact(name, delta, before, after, *, qualified_partial=False):
+    comparable = delta.get("coordinates") is not None
+    if not (comparable or qualified_partial) or before is None or after is None:
         return (), False
     old, new = (_covered(name, plan) for plan in (before, after))
     visible = old.keys() | new.keys()
@@ -220,7 +236,16 @@ def _impact(name, delta, before, after):
     changes = set()
     # A same-display substitute does not establish a row-content error.
     stale = {item["designator"] for item in old.values()} != {item["designator"] for item in new.values()}
-    if old.keys() != new.keys():
+    if comparable:
+        membership_changed = old.keys() != new.keys()
+    else:
+        # Only membership changes attached to a qualified native fact may
+        # survive the original whole-request refusal.
+        witnessed = {row["object_id"] for row in delta["changes"] if "assembly" in row}
+        witnessed.update(row["object_id"] for row in delta["engineering_changes"]
+                         if row["kind"] in ("component_added", "component_removed"))
+        membership_changed = bool((old.keys() ^ new.keys()) & witnessed)
+    if membership_changed:
         changes.add("machine_membership_changed" if name.startswith("assembly-") else "instance_coverage_changed")
 
     def same_row(uid):
@@ -244,7 +269,7 @@ def _impact(name, delta, before, after):
         if change["object_id"] not in visible:
             continue
         kind = change["kind"]
-        if kind == "manufacturer_part_changed" and bom:
+        if kind == "manufacturer_part_changed" and bom and comparable:
             changes.add("material_changed")
         elif kind == "value_changed":
             changes.add("value_changed")
@@ -253,7 +278,7 @@ def _impact(name, delta, before, after):
             changes.add("footprint_definition_changed")
         elif not bom and kind in ("pin_declaration_changed", "local_pad_definition_changed"):
             changes.add("physical_pad_projection_changed")
-    if bom and visible.intersection(delta["material_unknown"]):
+    if bom and comparable and visible.intersection(delta["material_unknown"]):
         changes.add("material_unverified")
     return tuple(sorted(changes)), stale
 
@@ -275,7 +300,9 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
     BOM manufacturer part identity is not attested by that table contract;
     independent material changes, conflicts or gaps require review even with
     equal bytes. A direct native conflict is disclosed only for the authorized
-    BOM that covers that stable UID on the affected version side.
+    BOM that covers that stable UID on the affected version side. A
+    diagnostic on an incomparable pair additionally requires that side's
+    named table to reconcile, and neither opens comparison nor permits reuse.
     """
     authority = _authority(authorize)
     if authority is None or not _scope(authority):
@@ -303,8 +330,11 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
             return withdrawn()
         if not available:
             return Report("UNKNOWN", reason="candidate_scope_unverified")
-    delta = assembly_variant_delta.compare(before.candidate, after.candidate,
-        before_anchors=authority.before.anchors, after_anchors=authority.after.anchors)
+    def read_delta():
+        return assembly_variant_delta.compare(before.candidate, after.candidate,
+            before_anchors=authority.before.anchors, after_anchors=authority.after.anchors)
+
+    delta = read_delta()
     if not current():
         return withdrawn()
     old, old_bytes, old_plan = _reconcile(before, authority.before, names)
@@ -312,14 +342,34 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
         return withdrawn()
     new, new_bytes, new_plan = _reconcile(after, authority.after, names)
     comparable = delta.get("coordinates") is not None
-    material_conflicts, other_mismatch = _material_conflicts(delta)
+    cross, local, unrelated = _material_conflicts(delta)
+    # Located facts do not make an old refused comparison comparable. A
+    # retained later blocker carries its original severity; a scoped cross
+    # issue must not silently raise that unrelated UNKNOWN to MISMATCH.
+    bounded_diagnostics = not comparable and any((*cross.values(), *local.values()))
+    if bounded_diagnostics:
+        other_mismatch = any(issue.get("status") == "MISMATCH" for issue in unrelated)
+    else:
+        other_mismatch = delta["status"] == "MISMATCH" and (bool(unrelated) or not delta["issues"])
+    qualified_partial = bounded_diagnostics and any(local.values()) and not unrelated
+    scoped_cross = False
     rows = []
     for name in names:
-        impact, stale = _impact(name, delta, old_plan, new_plan)
-        if name.endswith("bom.tsv") and any(
-                plan is not None and material_conflicts[side].intersection(_covered(name, plan))
-                for side, plan in (("before", old_plan), ("after", new_plan))):
-            impact = tuple(sorted((*impact, "material_conflict")))
+        impact, stale = _impact(name, delta, old_plan, new_plan, qualified_partial=qualified_partial)
+        if name.endswith("bom.tsv"):
+            covered_cross = covered_local = False
+            for side, plan, checks in (("before", old_plan, old), ("after", new_plan, new)):
+                # A36 diagnostic-only projections need a verified named table
+                # on the exact side, including the native source check for a
+                # supplemental BOM. Comparable A35 behavior is unchanged.
+                if plan is None or (bounded_diagnostics and checks[name].status != "MATCH"):
+                    continue
+                covered = _covered(name, plan)
+                covered_cross |= bool(cross[side].intersection(covered))
+                covered_local |= bool(local[side].intersection(covered))
+            if covered_cross or covered_local:
+                impact = tuple(sorted((*impact, "material_conflict")))
+            scoped_cross |= covered_cross
         relation = "UNKNOWN"
         if comparable and name in old_bytes and name in new_bytes:
             relation = "SAME" if old_bytes[name] == new_bytes[name] else "DIFFERENT"
@@ -336,9 +386,22 @@ def audit(before: Delivery, after: Delivery, *, authorize) -> Report:
             elif impact:
                 prior = "RECHECK"
         rows.append(Table(name, old[name], new[name], relation, prior, impact))
+    if bounded_diagnostics and any(row.impact for row in rows):
+        if not current():
+            return withdrawn()
+        # The ordinary comparator rechecks both independently pinned roots.
+        # Table reconciliation can outlive the first capture; only publish
+        # these new diagnostic-only facts if the complete proof still agrees.
+        closed = read_delta()
+        if closed != delta:
+            rows = [replace(row, impact=()) for row in rows]
+            scoped_cross = False
+            # Retain only the independent pad failure re-established on the
+            # same side. A version mismatch is not a new pad observation.
+            other_mismatch = bool(_proved_pad_mismatch_sides(delta) & _proved_pad_mismatch_sides(closed))
+
     checks = {check.status for row in rows for check in (row.before, row.after)}
-    scoped_conflict = any("material_conflict" in row.impact for row in rows)
-    status = ("MISMATCH" if "MISMATCH" in checks or other_mismatch or scoped_conflict
+    status = ("MISMATCH" if "MISMATCH" in checks or other_mismatch or scoped_cross
               else "UNKNOWN" if "UNKNOWN" in checks or not comparable
               else "REVIEW" if any(row.prior_use != "MATCH" for row in rows) else "MATCH")
     report = Report(status, tuple(rows), None if comparable else "candidate_comparison_unverified")
