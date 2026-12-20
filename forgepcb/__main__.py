@@ -119,6 +119,26 @@ def export(args):
         return report | evidence
 
 
+def _workbench(args):
+    from .configuration_service import ConfigurationService
+    from .workbench_gui import launch
+
+    initial = (args.db, args.origin) if args.db is not None else None
+
+    def open_service(db, origin):
+        return ConfigurationService.open(db, origin)
+
+    def open_initial(db, origin):
+        service = ConfigurationService.open(db, origin, expected_pin=args.pin)
+        if args.pin is None:
+            return service
+        # Render the same independently pinned snapshot; do not reread it unpinned.
+        return service, service.show(expected_pin=args.pin)
+
+    launch(open_service=open_service, initial=initial, open_initial=open_initial)
+    return {"status": "OK"}
+
+
 def execute(args):
     if args.command == "control":
         from . import control
@@ -126,6 +146,8 @@ def execute(args):
     if args.command == "assign":
         from . import resources
         return resources.command(args)
+    if args.command == "workbench":
+        return _workbench(args)
     if args.command == "config":
         from . import configuration_cli
         return configuration_cli.command(args)
@@ -197,6 +219,12 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--measure", action="store_true")
     configuration_cli.add_parser(commands)
+    p = commands.add_parser("workbench", help="打开离线中文逻辑配置工作台")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--db", type=Path, help="已有本地逻辑工作区数据库")
+    source.add_argument("--workspace", dest="db", type=Path, help="--db 的别名")
+    p.add_argument("--origin", type=Path, help="单独保存的工程锚点文件")
+    p.add_argument("--pin", help="独立保存的可信工作区尾针，可用于拒绝历史回退")
     circuit_cli.add_parser(commands)
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
@@ -258,6 +286,9 @@ def main():
         if name in ("inspect", "positions"):
             p.add_argument("--offset", type=int, default=0)
     args = parser.parse_args()
+    if args.command == "workbench" and ((args.db is None) != (args.origin is None)
+                                        or (args.pin is not None and args.db is None)):
+        parser.error("工作台需一并指定 --db 和 --origin；--pin 只能用于显式打开工作区")
     if getattr(args, "limit", 1) < 1 or getattr(args, "offset", 0) < 0 or getattr(args, "net", "x").strip() == "":
         parser.error("limit 必须为正，offset 不能为负，网络名不能为空")
     started = perf_counter()
@@ -286,8 +317,10 @@ def main():
         else:
             code = int(config_refused or data.get("status") in {"STALE", "FAIL", "UNKNOWN"}
                        or data.get("connectivity") == "FAIL" or "FAIL" in data.get("cross_checks", []))
+    if args.command == "workbench" and code == 0:
+        return 0
     # Machine-facing commands also work when redirected to a legacy Windows codepage.
-    line = json.dumps(data, ensure_ascii=args.command in ("config", "circuit"), separators=(",", ":"))
+    line = json.dumps(data, ensure_ascii=args.command in ("config", "circuit", "workbench"), separators=(",", ":"))
     print(line)
     if measure:
         print(json.dumps({"command": args.command, "exit": code, "input_file_bytes": size,

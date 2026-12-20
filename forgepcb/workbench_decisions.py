@@ -1,0 +1,206 @@
+"""Read-only P04/P05 presentation, with no authority construction or adoption."""
+
+import sqlite3
+
+from .transactions import WorkspacePinMismatch
+
+
+_NAMES = {"continuation": "任务接续", "direction": "方向建议"}
+_ADVISORY = "只读。接续与建议均不授权采用、派发或送审。"
+_STATES = {
+    "CONTEXT": "已取得接续上下文", "REASSESS": "需要重新评估", "HOLD": "待核",
+    "RECONSIDER": "建议重新比较", "RETAIN": "建议保留现状",
+    "CURRENT": "本版已核", "UNVERIFIED": "未核", "NO_LOCK_IN_CURRENT_CONFIGURATION": "本版未记录锁",
+    "FEASIBLE_IN_SCOPE": "本范围内可行", "BLOCKED": "阻断", "UNKNOWN": "未知",
+}
+_REASONS = {
+    "alternative_meets_registered_pad_objective": "备选达到已登记的空闲焊盘目标",
+    "alternative_blocked": "备选受保护边界阻断",
+    "no_verified_improvement": "未核得改善",
+    "partial_pad_objective_improvement_only": "仅部分达到空闲焊盘目标",
+    "review_basis_not_current": "比较依据已不是当前切点",
+    "current_review_authority_unavailable": "当前独立审查授权不可用",
+    "authorization_unavailable": "当前独立读取授权不可用",
+    "workspace_binding_unavailable": "独立工作区绑定不可用",
+    "related_input_changed": "相关输入已变化",
+    "task_generation_changed": "任务代次已推进",
+    "assignment_found": "已找到分配",
+}
+_UNBOUND_REASONS = frozenset((
+    "authorization_unavailable", "workspace_unverified", "logical_only_required", "workspace_binding_unavailable",
+    "current_review_authority_unavailable", "review_inputs_unverified", "review_basis_not_current",
+    "trigger_evidence_unverified", "current_logical_context_unverified",
+))
+
+
+def _reason(code):
+    return f"{_REASONS[code]}（{code}）" if code in _REASONS else code
+
+
+def _stamp(snapshot):
+    return (snapshot["project_id"], snapshot["pin"], snapshot["revision"], snapshot["generation"],
+            snapshot["event_checkpoint"])
+
+
+def _format_continuation(report):
+    lines = [f"任务接续：{_STATES[report.state]}", *("原因：" + _reason(reason) for reason in report.reasons)]
+    lines += [f"目标 {row.requirement_id}：{row.text}" for row in report.goals]
+    lines += [f"受保护对象 {row.object_id}：{row.reason}" for row in report.object_locks]
+    for row in report.resource_locks:
+        lines.append(f"接口锁 {row.port}：{_STATES.get(row.state, row.state)}" +
+                     (f" · {row.instance}" if row.instance else ""))
+        if row.source:
+            source = row.source
+            lines.append(f"  来源：{source.reference} @ {source.revision} · {source.locator} · SHA-256 {source.sha256}")
+    for row in report.targets:
+        lines.append(f"相关对象 {row.name}：{_STATES.get(row.state, row.state)}")
+        lines += ["  缺口：" + _reason(gap) for gap in row.gaps]
+        if row.changed_ids is not None:
+            lines.append("  已核变化：" + ("、".join(row.changed_ids) or "无"))
+        lines += [f"  事件 {event.event_id}：{'、'.join(event.changed_ids)}" for event in row.events or ()]
+    if report.next_action:
+        lines.append("建议下一步（不执行）：" + _reason(report.next_action))
+    return lines
+
+
+def _format_direction(report):
+    lines = [f"方向建议：{_STATES[report.state]}", "原因：" + _reason(report.reason)]
+    if report.goal_id:
+        lines.append("已登记目标：" + report.goal_id)
+    if report.objective_pads:
+        lines.append("目标焊盘：" + "、".join(report.objective_pads))
+    if report.round_id:
+        lines.append("审查轮次：" + report.round_id)
+    for row in report.causes:
+        lines.append(f"触发依据 {row.fact_id} · {' / '.join(row.kinds)} · SHA-256 {row.evidence_sha256}")
+    for row in report.options:
+        pads = row.free_requested_pads
+        free = "未核" if pads is None else "、".join(pads) or "无"
+        lines.append(f"{row.candidate_id}：{_STATES.get(row.state, row.state)} · "
+                     f"{_reason(row.resource_reason)} · 空闲目标焊盘：{free}")
+    return lines
+
+
+def _decision_projection(kind, report, snapshot):
+    """Return display text and whether it contains verified, scoped host material."""
+    from .logical_continuation import Cut
+
+    name = _NAMES[kind]
+    if kind == "continuation":
+        from .logical_continuation import Continuation
+        if type(report) is not Continuation or report.state not in ("CONTEXT", "REASSESS", "UNAVAILABLE"):
+            return f"{name}：未核 · 宿主未返回有效的接续结果。", False
+        formatter, reasons = _format_continuation, report.reasons
+    else:
+        from .logical_direction_review import Review
+        if (type(report) is not Review or report.state not in ("RECONSIDER", "RETAIN", "REASSESS", "HOLD")
+                or any(flag is not False for flag in (report.authorizes_adoption, report.authorizes_dispatch,
+                                                       report.authorizes_release))):
+            return f"{name}：未核 · 宿主未返回有效的只读建议。", False
+        formatter, reasons = _format_direction, (report.reason,)
+    cut = report.cut
+    if cut is None:
+        diagnostic = "、".join(_reason(reason) for reason in reasons if reason in _UNBOUND_REASONS)
+        return f"{name}：未核" + (f" · {diagnostic}" if diagnostic else "。"), False
+    if (type(cut) is not Cut or type(cut.generation) is not int
+            or (cut.project_id, cut.pin, cut.revision, cut.generation, cut.event_checkpoint) != _stamp(snapshot)):
+        return f"{name}：未核 · 结果与窗口当前工程、版本或切点不一致。", False
+    if report.state == "UNAVAILABLE":
+        return f"{name}：未核 · 接续不可用。", False
+    lines = [f"{cut.project_id} · 逻辑版 {cut.revision} · 任务代 {cut.generation}", "尾针：" + cut.pin]
+    return "\n\n".join([*lines, *formatter(report)]), True
+
+
+class DecisionPage:
+    """Scoped optional host readers. Opening or changing a tab never calls one."""
+
+    def __init__(self, app, pane, *, continuation_reader, direction_reader):
+        self.app = app
+        self.readers = {"continuation": continuation_reader, "direction": direction_reader}
+        pane.rowconfigure(0, weight=0)
+        pane.rowconfigure(1, weight=1)
+        controls = app.ttk.Frame(pane, padding=(8, 6))
+        controls.grid(row=0, column=0, sticky="ew")
+        self.buttons = {}
+        for key, name in _NAMES.items():
+            button = app.ttk.Button(controls, name=f"read_{key}", text=f"读取{name}",
+                                    command=lambda key=key: self.read(key))
+            button.pack(side="left", padx=(0, 6))
+            self.buttons[key] = button
+        self.detail = app._text(pane, "decision_detail", row=1)
+        self.reset()
+
+    def _write(self, message):
+        self.app._write(self.detail, f"{_ADVISORY}\n\n{message}")
+
+    def reset(self):
+        snapshot = self.app.snapshot
+        for key, button in self.buttons.items():
+            button.configure(state="normal" if snapshot is not None and self.app.service is not None
+                             and callable(self.readers[key]) else "disabled")
+        title = self.app.snapshot_unavailable or ("请从可信宿主显式读取本版接续或建议。" if snapshot
+                                                  else "先打开逻辑工作区。")
+        lines = [title]
+        lines.extend(f"{name}：{'已接读取入口；尚未读取' if callable(self.readers[key]) else '未接独立来源 · 未核'}"
+                     for key, name in _NAMES.items())
+        self._write("\n".join(lines))
+
+    def _window_is(self, service, snapshot):
+        return self.app.service is service and self.app.snapshot is snapshot
+
+    def _stale(self, service, snapshot):
+        if self._window_is(service, snapshot):
+            self.app._invalidate_snapshot("读取设计决策时窗口尾针已失效；请先重读已存版本。",
+                                          rejected_pin=snapshot["pin"])
+
+    def _check_window_pin(self, service, snapshot):
+        if not self._window_is(service, snapshot):
+            return False
+        try:
+            observed = service.show(expected_pin=snapshot["pin"])
+            if _stamp(observed) != _stamp(snapshot) or type(observed["generation"]) is not int:
+                raise ValueError("工作区切点读回不符")
+        except WorkspacePinMismatch:
+            self._stale(service, snapshot)
+            return False
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error):
+            if self._window_is(service, snapshot):
+                self.app._invalidate_snapshot("不能重读设计决策对应的工作区切点。请重读已存版本。")
+            return False
+        return self._window_is(service, snapshot)
+
+    def read(self, kind):
+        app = self.app
+        snapshot, service = app.snapshot, app.service
+        reader = self.readers[kind]
+        name = _NAMES[kind]
+        if snapshot is None or service is None or not callable(reader):
+            self.reset()
+            return
+        self._write(f"{name}：读取中 · 尚未核。")
+        if not self._check_window_pin(service, snapshot):
+            return
+        # The provider, not show(), rechecks this lane's independent current
+        # authorization at its read boundary. On success it must be the last
+        # external read; only exact, in-memory projection follows.
+        try:
+            report = reader(service)
+        except WorkspacePinMismatch:
+            self._stale(service, snapshot)
+            return
+        except Exception:
+            # A host failure is not a new recommendation, nor proof the Workspace moved.
+            report = None
+
+        if not self._window_is(service, snapshot):
+            return  # Do not write a report over a new Workspace or refreshed view.
+        try:
+            text, scoped = (_decision_projection(kind, report, snapshot) if report is not None
+                            else (f"{name}：独立来源未返回可用结果 · 未核。", False))
+        except (AttributeError, ImportError, KeyError, TypeError, ValueError):
+            text, scoped = f"{name}：未核 · 独立读取结果无法识别。", False
+        if not scoped and not self._check_window_pin(service, snapshot):
+            # No material will be displayed. Diagnose a known moved window
+            # even when a fail-closed provider returned no cut or raised.
+            return
+        self._write(text)

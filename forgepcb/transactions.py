@@ -545,6 +545,10 @@ class Workspace(_Disk):
                 payload.update(copy=observed, parents=self._parents(state), absent=self._absent(key))
             elif self._parents(state) != state.files:
                 raise ValueError("原生现场父版漂移或缺失")
+            if action == "configuration" and payload["pin"] != state.pin:
+                # This branch is under the same verified exclusive boundary,
+                # after exact duplicate replay and before evaluation or append.
+                raise WorkspacePinMismatch("单写占用、任务阻塞、父版过期或操作重复")
             return self._apply(state, entries, action, payload)
 
     def replace_task(self, task: TaskPackage, *, expected):
