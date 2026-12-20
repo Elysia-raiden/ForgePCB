@@ -582,7 +582,9 @@ class Workbench:
         self.entry_readers = (
             ("SI3 检查结果", callable(si3_authorize)),
             ("任务接续", callable(continuation_reader) or callable(continuation_authorize)),
-            ("方向建议", callable(direction_reader) or callable(anomaly_reader)),
+            ("方向建议（直接读取）", callable(direction_reader)),
+            ("异常复核", callable(anomaly_reader)),
+            ("周期方向", callable(periodic_reader) or callable(getattr(periodic_processing, "read", None))),
             ("当前主动请求", callable(current_request_reader)),
         )
         import tkinter as tk
