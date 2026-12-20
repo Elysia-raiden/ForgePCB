@@ -7,6 +7,31 @@ _LABELS = {
     "anomaly": "反复失败",
 }
 
+_ITEM_STATES = {
+    "PENDING": "待提示", "PROMPTED": "已提示", "VIEWED": "已查看",
+    "DEFERRED": "已延期", "HANDLED": "已处理", "REASSESS": "待重评",
+}
+_UNVERIFIED_REASONS = {
+    "AUTHORITY_UNAVAILABLE": "未核：当前处理入口不可用",
+    "READ_UNVERIFIED": "未核：未能核对当前记录",
+}
+
+
+def _processing_summary(state):
+    if state.reason == "NO_CURRENT_ITEM" and state.freshness in ("CURRENT", "LAST_READ"):
+        summary = "当前无待处理事项" if state.freshness == "CURRENT" else "无待处理事项"
+    elif state.reason == "VERIFIED" and state.freshness in ("CURRENT", "LAST_READ"):
+        summary = _ITEM_STATES.get(state.item_state, "未核")
+    else:
+        summary = _UNVERIFIED_REASONS.get(state.reason, "未核")
+    return f"上次读取：{summary}" if state.freshness == "LAST_READ" else summary
+
+
+def _receipt_summary(state):
+    if state.outcome == "RECORD_NOT_WRITTEN":
+        return "本次未记入；仍有回执未核" if state.pending_reply else "本次操作未记入"
+    return "有操作回执未核" if state.pending_reply else ""
+
 
 class ReasonShelf:
     def __init__(self, page, pane, *, readers, processing, read_only):
@@ -19,14 +44,16 @@ class ReasonShelf:
         self.frame = app.ttk.Frame(pane, padding=(8, 2))
         self.frame.grid(row=4, column=0, sticky="ew")
         self.frame.columnconfigure(0, weight=1)
-        self.items = app.ttk.Treeview(self.frame, name="decision_reasons", columns=("state",),
+        self.items = app.ttk.Treeview(self.frame, name="decision_reasons", columns=("state", "receipt"),
                                       height=len(_LABELS), selectmode="browse")
         self.items.heading("#0", text="原因")
-        self.items.heading("state", text="处理状态（上次显式读取）")
+        self.items.heading("state", text="事项状态")
+        self.items.heading("receipt", text="操作回执")
         self.items.column("#0", width=105, minwidth=85, stretch=False)
-        self.items.column("state", width=240, minwidth=180)
+        self.items.column("state", width=210, minwidth=155)
+        self.items.column("receipt", width=170, minwidth=140)
         for key, label in _LABELS.items():
-            self.items.insert("", "end", iid=key, text=label, values=("未核",))
+            self.items.insert("", "end", iid=key, text=label, values=("未核", ""))
         self.items.grid(row=0, column=0, columnspan=2, sticky="ew")
         self.items.bind("<<TreeviewSelect>>", self._selected)
         self.read_button = app.ttk.Button(self.frame, name="read_selected_reason", text="读取所选原因",
@@ -35,15 +62,13 @@ class ReasonShelf:
         self.help = app.tk.StringVar(value="")
         app.ttk.Label(self.frame, textvariable=self.help, wraplength=265).grid(row=1, column=1, sticky="e")
         for key, controller in self.processing.items():
-            controller.label.trace_add("write", lambda *_, reason=key: self._sync_processing(reason))
+            controller.observe_display(lambda state, reason=key: self._sync_processing(reason, state))
             controller.read_button.grid_remove()
         self.reset()
 
-    def _sync_processing(self, reason):
-        if not self.items.exists(reason):
-            return
-        text = self.processing[reason].label.get()
-        self.items.item(reason, values=(text.rsplit("：", 1)[-1] or "未核",))
+    def _sync_processing(self, reason, state):
+        if self.items.exists(reason):
+            self.items.item(reason, values=(_processing_summary(state), _receipt_summary(state)))
 
     def _valid_to_read(self):
         app = self.page.app
@@ -66,7 +91,7 @@ class ReasonShelf:
         if active:
             self.items.selection_remove(*active)
         for reason in _LABELS:
-            self.items.item(reason, values=("未核",))
+            self.items.item(reason, values=("未核", ""))
         self._controls()
 
     def _selected(self, _event=None):
@@ -85,10 +110,7 @@ class ReasonShelf:
     def _clear_binding(self):
         old = self.processing.get(self.selected)
         if old is not None:
-            # Keep the last visible summary, not an actionable ticket.
-            summary = self.items.item(self.selected, "values")
-            old.reset()
-            self.items.item(self.selected, values=summary)
+            old.deactivate()
 
     def leave(self):
         """Outside the list, previous reason controls are no longer active."""
@@ -108,7 +130,7 @@ class ReasonShelf:
             self.readers[reason]()
             return
         # The read-only row cannot adopt a processing state from a reader.
-        self.items.item(reason, values=("未核",))
+        self.items.item(reason, values=("未核", ""))
         state = self.read_only[reason]()
         if reason == self.selected and state is True:
-            self.items.item(reason, values=("已核只读建议；处理未核",))
+            self.items.item(reason, values=("已核只读建议；处理未核", ""))

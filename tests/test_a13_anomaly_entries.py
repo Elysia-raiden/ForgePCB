@@ -88,6 +88,6 @@ class AnomalyTkEntryTests(TestCase):
             text = detail.get("1.0", "end")
             self.assertIn("异常复核：未核", text)
             self.assertNotIn("0 次", text)
-            self.assertEqual(shelf.items.item("anomaly", "values"), ("未核",))
+            self.assertEqual(shelf.items.item("anomaly", "values"), ("未核", ""))
             self.assertIsNone(app.decision_view.milestone_actions)
             self.assertIsNone(app.decision_view.periodic_actions)

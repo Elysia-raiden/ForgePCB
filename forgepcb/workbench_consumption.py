@@ -1,7 +1,10 @@
 """Explicit, host-only processing controls for the verified milestone lane."""
+from dataclasses import replace
 from uuid import uuid4
 
-from .logical_direction_consumption import Consumption, Ticket
+from .logical_continuation import Cut
+from .logical_direction_consumption import ActionResult, Consumption, Receipt, Ticket, View
+from .workbench_processing_display import ProcessingDisplayState, _ProcessingDisplay, _action_outcome
 
 
 _STATES = {"PENDING": "待提示", "PROMPTED": "已提示", "VIEWED": "已读",
@@ -15,18 +18,29 @@ _ACTIONS = {
 }
 
 
+_AUTHORITY_UNAVAILABLE = frozenset({
+    "no_independent_processing_store", "no_coherent_delivery_authority", "current_processing_authority_unavailable",
+})
+_REFUSALS = _AUTHORITY_UNAVAILABLE | {
+    "invalid_explicit_processing_action", "workspace_binding_unavailable", "cross_ledger_processing_ticket",
+    "current_direction_or_scope_unverified", "processing_ticket_not_current", "delivery_authority_or_cut_changed",
+    "processing_operation_conflict", "processing_transition_or_capacity_unavailable",
+}
+
+
 def _same_cut(ticket, snapshot):
-    return (type(ticket) is Ticket and type(ticket.cut.generation) is int and all(
+    return (type(ticket) is Ticket and type(ticket.cut) is Cut and type(ticket.cut.generation) is int and all(
         getattr(ticket.cut, field) == snapshot[field]
         for field in ("project_id", "pin", "revision", "generation", "event_checkpoint")))
 
 
-class MilestoneActions:
+class MilestoneActions(_ProcessingDisplay):
     """Dedicated controls: a direction read never marks, handles, or prompts."""
     def __init__(self, page, pane, controller):
         if type(controller) is not Consumption:
             raise TypeError("must use the independent host milestone processing controller")
         self.page, self.controller = page, controller
+        self._initialize_display()
         app = page.app
         panel = self.panel = app.ttk.Frame(pane, padding=(8, 2))
         panel.grid(row=2, column=0, sticky="ew")
@@ -49,7 +63,8 @@ class MilestoneActions:
         self.record_button.pack(side="left", padx=(4, 0))
         self.reset()
 
-    def reset(self):
+    def _clear_controls(self):
+        self._display_epoch += 1
         self.bound = self.pending = None
         self.command.set("")
         self.picker.configure(values=(), state="disabled")
@@ -58,10 +73,13 @@ class MilestoneActions:
         self.read_button.configure(state="normal" if linked else "disabled")
         self.label.set("里程碑处理：未核（不适用于其它触发）")
 
-    def _sync(self, service, snapshot, view):
-        if not self.page._window_is(service, snapshot):
+    def _sync(self, service, snapshot, view, epoch):
+        if not self._display_is(epoch, service, snapshot):
             return
-        if view.state not in _STATES or not _same_cut(view.ticket, snapshot):
+        if type(view) is not View or view.state not in _STATES or not _same_cut(view.ticket, snapshot):
+            reason = ("AUTHORITY_UNAVAILABLE" if type(view) is View and view.reason in _AUTHORITY_UNAVAILABLE
+                      else "READ_UNVERIFIED")
+            self._not_verified(reason=reason)
             self.label.set("里程碑处理：未核。请重读当前授权、记录与工程。")
             return
         self.bound = (service, snapshot, view.ticket, view.state)
@@ -73,6 +91,7 @@ class MilestoneActions:
         self.picker.configure(values=labels, state="readonly" if labels else "disabled")
         self.command.set("")
         self.record_button.configure(state="disabled")
+        self._present_current(service, view.ticket, view.state)
 
     def _selection(self):
         if self.bound is None:
@@ -88,10 +107,14 @@ class MilestoneActions:
     def read(self):
         app = self.page.app
         snapshot, service = app.snapshot, app.service
-        self.reset()
+        epoch = self._begin_read()
         if snapshot is None or service is None or not self.page._check_window_pin(service, snapshot):
             return
-        self._sync(service, snapshot, self.controller.read(service))
+        try:
+            view = self.controller.read(service)
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            view = None
+        self._sync(service, snapshot, view, epoch)
 
     def act(self):
         if self.bound is None:
@@ -105,18 +128,27 @@ class MilestoneActions:
             return
         if self.pending is None:
             self.pending = (action, "workbench-" + uuid4().hex)
+        epoch, operation_id = self._display_epoch, self.pending[1]
+        operation = self._operation(service, ticket, action, operation_id)
         try:
-            reply = self.controller.act(service, expected=ticket, action=action, operation_id=self.pending[1])
+            reply = self.controller.act(service, expected=ticket, action=action, operation_id=operation_id)
         except (OSError, RuntimeError):
-            # A failure after recording is not proof of failure; retain this
-            # same explicit operation ID for a retry on this window and subject.
-            self.label.set("里程碑处理结果未核：重试同一动作，或重新读取记录。")
+            reply = None
+        outcome = _action_outcome(reply, ActionResult, Receipt, _REFUSALS, ticket, action, operation_id)
+        already_pending = self._observe_outcome(operation, outcome)
+        if not self._display_is(epoch, service, snapshot):
             return
-        if not self.page._window_is(service, snapshot):
-            self.reset()
-            return
-        if reply.state == "RECORDED" and reply.receipt is not None:
+        if outcome == "RECORDED":
             self.read()
+        elif outcome == "RECORD_NOT_WRITTEN":
+            self._clear_controls()
+            if already_pending:
+                # Today's refusal is not an answer to the earlier submission.
+                self.label.set("里程碑处理：未核，请重读当前授权与状态。")
+            else:
+                self.label.set("里程碑处理未记入：请先重新读取当前授权与状态。")
+            reason = "AUTHORITY_UNAVAILABLE" if reply.reason in _AUTHORITY_UNAVAILABLE else "READ_UNVERIFIED"
+            self._not_verified(reason=reason, outcome="NONE" if already_pending else outcome)
         else:
-            self.reset()
-            self.label.set("里程碑处理未记入：请先重新读取当前授权与状态。")
+            self.label.set("里程碑处理结果未核：重试同一动作，或重新读取记录。")
+            self._present(replace(self.display_state, freshness="LAST_READ", pending_reply=True))

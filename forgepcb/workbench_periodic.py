@@ -1,13 +1,15 @@
 """Explicit presentation and processing of a trusted periodic matter only."""
 
+from dataclasses import replace
 from uuid import uuid4
 
 from .logical_direction_matters import PeriodicBasisEvidence, PeriodicCoverage, PeriodicRead, PeriodicSubject
 from .logical_direction_triggers import PeriodicProgress
 from .logical_periodic_consumption import (
-    PeriodicActionResult, PeriodicConsumption, PeriodicItemView, PeriodicTicket, PeriodicView,
+    PeriodicActionResult, PeriodicConsumption, PeriodicItemView, PeriodicReceipt, PeriodicTicket, PeriodicView,
 )
 from .workbench_decisions import _decision_projection, _stamp
+from .workbench_processing_display import ProcessingDisplayState, _ProcessingDisplay, _action_outcome
 
 
 _STATES = {
@@ -21,6 +23,19 @@ _ACTIONS = {
     "DEFER": ("延期到重评", {"PENDING", "PROMPTED", "VIEWED", "REASSESS"}),
     "HANDLE": ("记已处理", {"PENDING", "PROMPTED", "VIEWED", "DEFERRED", "REASSESS"}),
     "REOPEN": ("取消延期，回到待提示", {"DEFERRED"}),
+}
+
+
+_AUTHORITY_UNAVAILABLE = frozenset({
+    "no_independent_periodic_store", "no_coherent_periodic_delivery_authority",
+    "current_periodic_processing_permission_unavailable",
+})
+_NATIVE_AUTHORITY_UNAVAILABLE = {"current_matter_authority_unavailable", "current_review_authority_unavailable"}
+_REFUSALS = _AUTHORITY_UNAVAILABLE | {
+    "invalid_explicit_periodic_action", "unrecognized_periodic_ledger_reference", "periodic_workspace_binding_unavailable",
+    "cross_ledger_periodic_ticket", "native_periodic_reader_unavailable", "current_verified_periodic_item_unavailable",
+    "periodic_ticket_not_current", "periodic_delivery_authority_or_cut_changed", "periodic_operation_id_conflict",
+    "periodic_transition_or_capacity_unavailable", "unrecognized_periodic_ledger_version",
 }
 
 
@@ -122,7 +137,7 @@ def _count_projection(progress, coverage):
             f"下一窗 {n % threshold}/{threshold}。")
 
 
-class PeriodicActions:
+class PeriodicActions(_ProcessingDisplay):
     """Do not infer periodic permission from ordinary direction or milestone reads."""
 
     def __init__(self, page, pane, controller, *, reader=None):
@@ -131,6 +146,7 @@ class PeriodicActions:
         if reader is not None and not callable(reader):
             raise TypeError("periodic reader must be an explicit host callback")
         self.page, self.controller, self.reader = page, controller, reader
+        self._initialize_display()
         app = page.app
         panel = self.panel = app.ttk.Frame(pane, padding=(8, 2))
         panel.grid(row=3, column=0, sticky="ew")
@@ -154,7 +170,8 @@ class PeriodicActions:
         self.record_button.pack(side="left", padx=(4, 0))
         self.reset()
 
-    def reset(self):
+    def _clear_controls(self):
+        self._display_epoch += 1
         self.bound = self.pending = None
         self.command.set("")
         self.picker.configure(values=(), state="disabled")
@@ -178,22 +195,42 @@ class PeriodicActions:
     def read(self):
         app = self.page.app
         service, snapshot = app.service, app.snapshot
-        self.reset()
+        epoch = self._begin_read()
         # Clear the previous periodic advice before any external call. No
         # other cause's history can authorize or suppress this explicit read.
         self.page._write("周期处理：正在读取当前独立宿主授权与记录。")
         if service is None or snapshot is None or not self.page._check_window_pin(service, snapshot):
             return
+        view = independent = None
         try:
             view = self.controller.read(service) if self.controller is not None else None
             projection = _project(view, snapshot)
-            progress = (_progress_projection(self.reader(service), snapshot)
-                        if projection is None and self.reader is not None else None)
+            if not self._display_is(epoch, service, snapshot):
+                return
+            independent = self.reader(service) if projection is None and self.reader is not None else None
+            progress = _progress_projection(independent, snapshot)
         except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
             projection = progress = None
-        if not self.page._window_is(service, snapshot):
+        if not self._display_is(epoch, service, snapshot):
             return
         if projection is None:
+            waiting = (progress is not None and independent.reason == "periodic_threshold_not_reached"
+                       and independent.progress.state == "WAITING" and independent.windows == ()
+                       and independent.coverage == PeriodicCoverage("COMPLETE", 0, None, 0)
+                       and independent.subject.round_id is None and independent.subject.item_seal is None)
+            if waiting:
+                text = "周期处理：当前没有达到阈值的待处理事项。"
+                self.label.set(text)
+                self.page._write(progress + "\n\n" + text)
+                # An independent count is not a current processing grant
+                # and does not acknowledge an earlier operation.
+                self._present(ProcessingDisplayState("CURRENT", reason="NO_CURRENT_ITEM"))
+                return
+            reason = "READ_UNVERIFIED"
+            if (self.controller is None or type(view) is PeriodicView and view.reason in _AUTHORITY_UNAVAILABLE
+                    or type(independent) is PeriodicRead and independent.reason in _NATIVE_AUTHORITY_UNAVAILABLE):
+                reason = "AUTHORITY_UNAVAILABLE"
+            self._not_verified(reason=reason)
             self.page._write((progress + "\n\n" if progress else "")
                              + "周期处理：未核，或当前没有可处理的已核窗口。")
             return
@@ -203,6 +240,7 @@ class PeriodicActions:
         self.page._write(rendered + "\n\n" + summary + "\n处理记录不表示解决或采用建议。")
         labels = tuple(label for label, states in _ACTIONS.values() if item.state in states)
         self.picker.configure(values=labels, state="readonly" if labels else "disabled")
+        self._present_current(service, item.ticket, item.state)
 
     def act(self):
         selection = self._selection()
@@ -214,17 +252,25 @@ class PeriodicActions:
             return
         if self.pending is None:
             self.pending = (selection, "workbench-periodic-" + uuid4().hex)
+        epoch, operation_id = self._display_epoch, self.pending[1]
+        operation = self._operation(service, item.ticket, selection, operation_id)
         try:
-            reply = self.controller.act(service, expected=item.ticket, action=selection,
-                                        operation_id=self.pending[1])
+            reply = self.controller.act(service, expected=item.ticket, action=selection, operation_id=operation_id)
         except (OSError, RuntimeError):
-            if self.page._window_is(service, snapshot):
-                self.label.set("周期处理结果未核：可重试同一操作，或重读。")
+            reply = None
+        outcome = _action_outcome(reply, PeriodicActionResult, PeriodicReceipt, _REFUSALS,
+                                  item.ticket, selection, operation_id)
+        already_pending = self._observe_outcome(operation, outcome)
+        if not self._display_is(epoch, service, snapshot):
             return
-        if not self.page._window_is(service, snapshot):
-            return
-        if type(reply) is PeriodicActionResult and reply.state == "RECORDED" and reply.receipt is not None:
+        if outcome == "RECORDED":
             self.read()
+        elif outcome == "RECORD_NOT_WRITTEN":
+            self._clear_controls()
+            self.page._write("周期处理：未核，请重读当前授权与记录。" if already_pending
+                             else "周期操作未记入。请重读当前授权与记录。")
+            reason = "AUTHORITY_UNAVAILABLE" if reply.reason in _AUTHORITY_UNAVAILABLE else "READ_UNVERIFIED"
+            self._not_verified(reason=reason, outcome="NONE" if already_pending else outcome)
         else:
-            self.reset()
-            self.page._write("周期操作未记入。请重读当前授权与记录。")
+            self.label.set("周期处理结果未核：可重试同一操作，或重读。")
+            self._present(replace(self.display_state, freshness="LAST_READ", pending_reply=True))
