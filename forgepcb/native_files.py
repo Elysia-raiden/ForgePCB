@@ -4,6 +4,7 @@ Only paths selected by the caller are opened. The optional retained identity
 is compared, never derived here or presented as a new grant. The first slice
 does not project frame-backed geometry or infer any connectivity.
 """
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -377,13 +378,21 @@ def inspect(files: NativeFileSet, *, expected: NativeFileIdentity | None = None)
     return _inspect(files, expected=expected)[0]
 
 
-def _json_input(path, *, limit):
+def _aux_source(path, *, limit, suffix):
     absolute = _absolute(path)
     root, name = absolute.parent, absolute.name
-    if not _relative(name) or absolute.suffix.lower() != ".json":
-        raise ValueError("expected explicit JSON input")
-    stamp = _stamp(root, name, limit=limit)
+    if not _relative(name) or absolute.suffix.lower() != suffix:
+        raise ValueError("wrong suffix for explicitly selected input")
+    return root, name, _stamp(root, name, limit=limit)
+
+
+def _aux_input(path, *, limit, suffix):
+    root, name, stamp = _aux_source(path, limit=limit, suffix=suffix)
     return root, name, stamp, _selected_bytes(root, name, stamp, limit=limit), limit
+
+
+def _json_input(path, *, limit):
+    return _aux_input(path, limit=limit, suffix=".json")
 
 
 def _still_current(stored):
@@ -395,7 +404,12 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      evidence_path: Path | None = None, pin_inventory_path: Path | None = None,
                      schematic_netlist_path: Path | None = None, pcb_netlist_path: Path | None = None,
                      assembly_intent_path: Path | None = None, pose_observation_path: Path | None = None,
-                     pose_reference_path: Path | None = None) -> NativeFilesReport:
+                     pose_reference_path: Path | None = None, assembly_tables: bool = False,
+                     table_poses: bool = False, embedded_pads: bool = False,
+                     board_outline_path: Path | None = None,
+                     verification_report_path: Path | None = None, bom_path: Path | None = None,
+                     positions_path: Path | None = None, assembly_bom_path: Path | None = None,
+                     assembly_positions_path: Path | None = None) -> NativeFilesReport:
     """Fence the explicit native and independently retained auxiliary originals."""
     try:
         retained = _json_input(identity_path, limit=_RECORD_LIMIT)
@@ -406,7 +420,11 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
     evidence_slots = dict(pin_inventory=pin_inventory_path, schematic_netlist=schematic_netlist_path,
                           pcb_netlist=pcb_netlist_path, assembly_intent=assembly_intent_path,
                           pose_observation=pose_observation_path, pose_reference=pose_reference_path)
-    if evidence_path is None and not any(evidence_slots.values()):
+    table_slots = dict(zip(("bom.tsv", "positions.tsv", "assembly-bom.tsv", "assembly-positions.tsv"),
+                           (bom_path, positions_path, assembly_bom_path, assembly_positions_path)))
+    optional_slots = {"board_outline": board_outline_path if embedded_pads else None,
+                      "verification_report": verification_report_path if assembly_tables or table_poses else None}
+    if evidence_path is None and not any(evidence_slots.values()) and not (assembly_tables or table_poses or embedded_pads):
         report = inspect(files, expected=expected)
     else:
         stored, unavailable = {}, []
@@ -427,20 +445,116 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
             unavailable.append("evidence_set")
         from . import native_file_consumers
 
+        table_cache = None
+        table_input_gaps = {}
+        optional_input_gaps = {}
+
+        def capture_optional_inputs():
+            # An aliased optional witness is not a valid second source, but
+            # it cannot revoke the distinct already selected common original.
+            found = {}
+            for role, path in optional_slots.items():
+                if path is None:
+                    continue
+                try:
+                    found[role] = _aux_source(path, limit=_FILE_LIMIT, suffix=".json")
+                except _ERRORS:
+                    unavailable.append(role)
+            occupied = {retained[2][2], *(asset[2][2] for asset in stored.values())}
+            counts = Counter(stamp[2] for _, _, stamp in found.values())
+            disjoint = {}
+            for role, (root, name, stamp) in found.items():
+                if stamp[2] in occupied or counts[stamp[2]] != 1:
+                    optional_input_gaps[role] = ("optional_consumer_source_alias", f"{role}/{name}")
+                else:
+                    disjoint[role] = (root, name, stamp)
+            if (sum(stamp[3] for _, _, stamp in disjoint.values()) +
+                    sum(asset[2][3] for asset in stored.values()) > _SET_LIMIT):
+                for role, (_, name, _) in disjoint.items():
+                    optional_input_gaps[role] = ("optional_consumer_capture_budget_exceeded", f"{role}/{name}")
+                disjoint.clear()
+            for role, (root, name, stamp) in disjoint.items():
+                try:
+                    payload = _selected_bytes(root, name, stamp, limit=_FILE_LIMIT)
+                except _ERRORS:
+                    raise _Stop("consumer_input_drifted", role,
+                                next_step="reopen_same_complete_file_set") from None
+                stored[role] = root, name, stamp, payload, _FILE_LIMIT
+
+        def load_tables(allowed_roles):
+            nonlocal table_cache
+            if table_cache is not None:
+                return table_cache
+            from .native_file_assembly_reconcile import CapturedAssemblyTable
+
+            explicit = {}
+            for role, path in table_slots.items():
+                if path is None or role not in allowed_roles:
+                    continue
+                try:
+                    explicit[role] = _aux_source(path, limit=_FILE_LIMIT, suffix=".tsv")
+                except _ERRORS:
+                    unavailable.append(role)
+            occupied = {retained[2][2], *(item[2][2] for item in stored.values())}
+            counts = Counter(stamp[2] for _, _, stamp in explicit.values())
+            admissible = {}
+            for role, (root, name, stamp) in explicit.items():
+                if stamp[2] in occupied or counts[stamp[2]] != 1:
+                    table_input_gaps[role] = ("assembly_table_role_or_source_unverified", f"{role}/{name}")
+                else:
+                    admissible[role] = (root, name, stamp)
+            if (sum(item[2][3] for item in admissible.values()) +
+                    sum(item[2][3] for item in stored.values()) > _SET_LIMIT):
+                for role, (_, name, _) in admissible.items():
+                    table_input_gaps[role] = ("assembly_table_capture_budget_exceeded", f"{role}/{name}")
+                admissible.clear()
+            tables = []
+            for role, (root, name, stamp) in admissible.items():
+                try:
+                    original = _selected_bytes(root, name, stamp, limit=_FILE_LIMIT)
+                except _ERRORS:
+                    raise _Stop("consumer_input_drifted", role,
+                                next_step="reopen_same_complete_file_set") from None
+                stored[role] = root, name, stamp, original, _FILE_LIMIT
+                tables.append(CapturedAssemblyTable(role, f"{role}/{name}", original))
+            table_cache = tuple(tables)
+            return table_cache
+
         def bounded_projection(snapshot):
             if "evidence" in unavailable or "evidence_set" in unavailable:
                 scopes = {key: {"state": "UNVERIFIED", "reason": "explicit_consumer_evidence_unavailable"}
                           for key in ("geometry", "endpoints")}
             else:
+                capture_optional_inputs()
                 scope_inputs = {
                     role: (f"{role}/{asset[1]}", asset[3])
-                    for role, asset in stored.items() if role != "evidence"
+                    for role, asset in stored.items() if role not in {"evidence", "board_outline"}
                 }
                 scopes = native_file_consumers.project(
                     snapshot, native_fingerprint=snapshot.observed_fingerprint,
                     identity=snapshot.matched_identity,
                     identity_hashes=tuple((row.relative_path, row.sha256) for row in expected.files),
-                    raw=stored["evidence"][3], **scope_inputs)
+                    raw=stored["evidence"][3], table_loader=load_tables if (assembly_tables or table_poses) else None,
+                    reconcile_tables=assembly_tables, table_poses=table_poses, **scope_inputs)
+            if embedded_pads:
+                asset = stored.get("board_outline")
+                evidence_raw = stored["evidence"][3] if "evidence" in stored and "evidence_set" not in unavailable else None
+                original_outline = None if asset is None else (f"board_outline/{asset[1]}", asset[3])
+                scopes["embedded_pads"] = native_file_consumers.project_embedded_pads(
+                    snapshot, raw=evidence_raw, outline=original_outline)
+            report_gap = optional_input_gaps.get("verification_report")
+            if report_gap is not None:
+                table_input_gaps["verification_report"] = report_gap
+            if table_input_gaps:
+                for key in ("assembly_tables", "table_poses"):
+                    if key in scopes:
+                        scopes[key]["capture_input_gaps"] = table_input_gaps.copy()
+            outline_gap = optional_input_gaps.get("board_outline")
+            if outline_gap is not None and "embedded_pads" in scopes:
+                code, locator = outline_gap
+                scopes["embedded_pads"]["gaps"] = (
+                    {"scope": "board_frame", "code": code, "location": {"path": locator}},
+                    *scopes["embedded_pads"].get("gaps", ()))
             if unavailable:
                 scopes["unavailable_explicit_inputs"] = tuple(sorted(unavailable))
             for role, asset in stored.items():

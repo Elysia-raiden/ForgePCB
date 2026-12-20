@@ -70,21 +70,23 @@ def _withheld(reason, *, pages=()):
     return dict(state="UNVERIFIED", pages=pages, components=(), gaps=({"reason": reason},))
 
 
-def _locate_components(observation, entry, documents, saved_metadata=None):
+def _locate_components(observation, entry, documents, saved_metadata=None, *, located_designators):
     # Reuse the same decoder against the retained in-memory capture solely to
     # attach locators. StaticJLC already checked the full evidence above.
     evidence = jlc._Evidence()
     _, pcb, pages = jlc._index(entry, documents, evidence, read_pad_nets=True)
     if evidence.gaps or tuple(evidence.records) != observation.records:
         raise ValueError("static locator inventory did not reproduce")
-    locations = {}
+    locations, schematic_designators = {}, {}
     for page, (rows, _) in pages.items():
-        fields = jlc._attrs(rows, evidence)
+        origins = defaultdict(dict)
+        fields = jlc._attrs(rows, evidence, origins=origins)
         for row in rows["COMPONENT"]:
             uid = fields[row.source.native_id]["Unique ID"]
             if (uid, page) in locations:
                 raise ValueError("ambiguous current schematic component locator")
             locations[uid, page] = row.source
+            schematic_designators[uid, page] = origins[row.source.native_id]["Designator"].source.locator
     origins = defaultdict(dict)
     fields = jlc._attrs(pcb, evidence, origins=origins)
     owners = {jlc._uid(row, fields[row.source.native_id]): row for row in pcb["COMPONENT"]}
@@ -100,6 +102,10 @@ def _locate_components(observation, entry, documents, saved_metadata=None):
     for component in sorted(observation.logical.components, key=lambda c: (c.page_id, c.native_id)):
         owner = owners[component.native_id].source
         marks = pads[owner.native_id]
+        located_designators[component.native_id] = {
+            "SCHEMATIC": schematic_designators[component.native_id, component.page_id],
+            "PCB": origins[owner.native_id]["Designator"].source.locator,
+        }
         result.append(dict(
             page=component.page_id, uid=component.native_id, designator=component.ref,
             footprint=component.package,
@@ -135,7 +141,7 @@ def _retain_assembly_records(pcb, owners, origins, destination):
                                                               and Decimal(angle).is_finite()) else None)
 
 
-def _native_endpoints(snapshot, files, pin_inventory, saved_metadata=None):
+def _native_endpoints(snapshot, files, pin_inventory, saved_metadata=None, *, located_designators):
     pages = tuple(dict(page=row.document_id, location=row.relative_path, sha256=row.sha256)
                   for row in snapshot.pages)
     if pin_inventory is None:
@@ -156,40 +162,101 @@ def _native_endpoints(snapshot, files, pin_inventory, saved_metadata=None):
             return dict(state=observed.status, pages=pages, components=(),
                         gaps=tuple(asdict(gap) for gap in observed.gaps) or
                              tuple(dict(reason=reason) for reason in observed.reason))
-        return dict(state="READ", pages=pages, components=_locate_components(observed, entry, tuple(documents), saved_metadata),
+        components = _locate_components(observed, entry, tuple(documents), saved_metadata,
+                                        located_designators=located_designators)
+        return dict(state="READ", pages=pages, components=components,
                     gaps=(), pin_inventory=dict(source_id=pin_inventory.source_id,
                                                 location=pin_inventory.location, sha256=original.sha256))
     except _ERRORS:
         return _withheld("native_endpoint_links_unverified", pages=pages)
 
 
-def _native_netlist_link(endpoint, sides):
+def _located_label(value, *, limit=180):
+    return value if type(value) is str and value.isprintable() and len(value) <= limit else None
+
+
+def _literal_net(value):
+    return "" if value == "" else _located_label(value)
+
+
+def _operand(role, file, uid, raw, *, location=None):
+    return dict(role=role, file=_located_label(file, limit=230), object_id=_located_label(uid),
+                raw=raw, location=_located_label(location, limit=230))
+
+
+def _pointer(*parts):
+    # The first segment after components is the actual raw key associated
+    # with the already validated stable UID, not a reconstructed designator.
+    return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts)
+
+
+def _raw_designator(part):
+    return dict(designator=_located_label(part.ref)) if part is not None else None
+
+
+def _one_sided_pins(values):
+    visible = [number for number in sorted(values) if _located_label(number) is not None][:4]
+    return dict(only_pins=tuple(visible), omitted_pins=len(values) - len(visible))
+
+
+def _native_netlist_link(endpoint, sides, *, pcb_file, located_designators):
     if endpoint["state"] != "READ":
         return dict(state="UNVERIFIED", issues=(), reason="native_endpoints_unavailable")
     issues = []
     by_uid = {row["uid"]: row for row in endpoint["components"]}
-    for role, parts in sides:
+    pages = {row["page"]: row["location"] for row in endpoint["pages"]}
+    for source, original, parts in sides:
+        role = source.role
+        slot = "pcb_netlist" if role == "PCB" else "schematic_netlist"
+        keys = {row["props"]["Unique ID"]: key for key, row in original["components"].items()}
+
+        def retained(uid, raw, *location):
+            key = keys.get(uid)
+            return _operand(slot, source.location, uid if key is not None else None, raw,
+                            location=_pointer("components", key, *location) if key is not None else None)
+
         for missing in sorted(parts.keys() - by_uid.keys()):
-            issues.append(dict(role=role, uid=missing, reason="uid_not_in_native_endpoints"))
+            issues.append(dict(role=role, uid=missing, reason="uid_not_in_native_endpoints",
+                comparison=dict(input=retained(missing, _raw_designator(parts[missing]), "props", "Designator"),
+                                saved=_operand("saved_native_endpoints", None, None, None))))
         for uid, row in sorted(by_uid.items()):
             part = parts.get(uid)
             pins = {p["number"]: p for p in row["pins"]}
             where = row["schematic_component" if role == "SCHEMATIC" else "pcb_component"]["locator"]
             if part is None or part.ref != row["designator"]:
+                saved_role = "saved_schematic" if role == "SCHEMATIC" else "saved_pcb"
+                saved_file = pages[row["page"]] if role == "SCHEMATIC" else pcb_file
                 issues.append(dict(role=role, uid=uid, locator=where,
-                                   reason="missing_uid" if part is None else "designator_mismatch"))
+                                   reason="missing_uid" if part is None else "designator_mismatch",
+                    comparison=dict(input=retained(uid, _raw_designator(part), "props", "Designator"),
+                        saved=_operand(saved_role, saved_file, uid, dict(designator=_located_label(row["designator"])),
+                                       location=located_designators[uid][role]))))
                 continue
             if set(part.pins) != pins.keys():
-                issues.append(dict(role=role, uid=uid, locator=where, reason="pin_inventory_mismatch"))
+                retained_only, saved_only = part.pins.keys() - pins.keys(), pins.keys() - part.pins.keys()
+                source_row = (pins[next(iter(saved_only))]["pad_net_source"] if len(saved_only) == 1
+                              else row["pcb_component"])
+                issues.append(dict(role=role, uid=uid, locator=where, reason="pin_inventory_mismatch",
+                    comparison=dict(input=retained(uid, _one_sided_pins(retained_only), "pinInfoMap"),
+                        saved=_operand("saved_pcb", pcb_file, uid, _one_sided_pins(saved_only),
+                                       location=source_row["locator"]))))
             if role == "PCB":
-                issues.extend(dict(role=role, uid=uid, number=number, reason="pcb_pad_net_mismatch",
-                                   locator=pins[number]["pad_net_source"]["locator"])
-                              for number in sorted(part.pins.keys() & pins.keys())
-                              if part.pins[number] != pins[number]["pcb_pad_net"])
+                for number in sorted(part.pins.keys() & pins.keys()):
+                    pin = pins[number]
+                    if part.pins[number] == pin["pcb_pad_net"]:
+                        continue
+                    issues.append(dict(role=role, uid=uid, number=number, reason="pcb_pad_net_mismatch",
+                        locator=pin["pad_net_source"]["locator"],
+                        comparison=dict(
+                            input=retained(uid, dict(pin=_located_label(number), net=_literal_net(part.pins[number])),
+                                           "pinInfoMap", number, "net"),
+                            saved=_operand("saved_pcb", pcb_file, uid,
+                                           dict(pin=_located_label(number), net=_literal_net(pin["pcb_pad_net"])),
+                                           location=pin["pad_net_source"]["locator"]))))
     return dict(state="MISMATCH" if issues else "MATCH", issues=tuple(issues))
 
 
-def _dual_netlists(snapshot, files, supplied, endpoint):
+def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators):
     if supplied is None:
         return dict(state="UNVERIFIED", reason="independent_dual_netlists_missing")
     if type(supplied) is not IndependentNetlists:
@@ -221,7 +288,9 @@ def _dual_netlists(snapshot, files, supplied, endpoint):
                 sources=tuple(dict(role=x.role, source_id=x.source_id, location=x.location,
                                    sha256=x.expected_sha256) for x in (a, b)),
                 revision=identity.revision, native_fingerprint=snapshot.observed_fingerprint,
-                report=report, native_link=_native_netlist_link(endpoint, ((a.role, schematic), (b.role, pcb))))
+                report=report, native_link=_native_netlist_link(
+                    endpoint, ((a, left, schematic), (b, right, pcb)), pcb_file=snapshot.pcb.relative_path,
+                    located_designators=located_designators))
 
 
 def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory, metadata):
@@ -292,9 +361,10 @@ def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, 
         return dict(native_endpoints=_withheld(reason), dual_netlist=dict(state="UNVERIFIED", reason=reason),
                     unverified=fixed_gaps, assembly=assembly | {"intent": dict(state="UNVERIFIED", reason=reason),
                     "saved_comparison": native_assembly_compare.unavailable(reason)})
-    metadata = {}
-    native = _native_endpoints(snapshot, files, pin_inventory, metadata if assembly_intent is not None else None)
-    dual = _dual_netlists(snapshot, files, netlists, native)
+    metadata, located_designators = {}, {}
+    native = _native_endpoints(snapshot, files, pin_inventory, metadata if assembly_intent is not None else None,
+                               located_designators=located_designators)
+    dual = _dual_netlists(snapshot, files, netlists, native, located_designators=located_designators)
     intent, comparison = _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory, metadata)
     return dict(native_endpoints=native, dual_netlist=dual, unverified=fixed_gaps,
                 assembly=assembly | {"intent": intent, "saved_comparison": comparison})

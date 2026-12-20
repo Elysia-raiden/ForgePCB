@@ -5,6 +5,7 @@ The exact native file-set reader owns the pre/post observation fence. No
 consumer here opens a path, starts a client or grants a write/release action.
 """
 
+from hashlib import sha256
 import json
 import re
 
@@ -17,6 +18,7 @@ _FORMAT = "forgepcb.native-files-consumer-evidence/1"
 _KEYS = {"format", "project_id", "revision", "native_fingerprint", "editor",
          "frame", "pin_inventory", "netlists", "assembly_intent"}
 _POSE_KEYS = {"pose_observation", "pose_reference"}
+_TABLE_KEYS = {"verification_report", "board_outline"}
 _FRAME_KEYS = {"origin_nm", "x_basis", "y_basis", "observed_face"}
 _SOURCE_KEYS = {"source_id", "sha256"}
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -49,7 +51,8 @@ def _binding(evidence, hashes, frame):
 
 def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None,
             pin_inventory=None, schematic_netlist=None, pcb_netlist=None, assembly_intent=None,
-            pose_observation=None, pose_reference=None):
+            pose_observation=None, pose_reference=None, verification_report=None, table_loader=None,
+            reconcile_tables=False, table_poses=False):
     """Use an externally supplied common scope and optional per-consumer inputs.
 
     Supplemental originals are (explicit source locator, captured bytes). Names
@@ -67,7 +70,7 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
         return {"geometry": read_geometry(snapshot), "endpoints": inspect(snapshot)}
     try:
         evidence = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
-        if (type(evidence) is not dict or not _KEYS <= evidence.keys() <= _KEYS | _POSE_KEYS or evidence["format"] != _FORMAT
+        if (type(evidence) is not dict or not _KEYS <= evidence.keys() <= _KEYS | _POSE_KEYS | _TABLE_KEYS or evidence["format"] != _FORMAT
                 or (evidence["project_id"], evidence["revision"], evidence["native_fingerprint"])
                 != (identity.project_id, identity.revision, native_fingerprint)
                 or type(evidence["editor"]) is not str or not evidence["editor"].strip()):
@@ -141,4 +144,81 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
                                            ("assembly_intent", assembly_gap)) if code is not None}
     if errors:
         endpoints = dict(endpoints, unresolved_inputs=errors)
-    return {"geometry": geometry, "endpoints": endpoints}
+    result = {"geometry": geometry, "endpoints": endpoints}
+    if table_loader is not None:
+        from .native_file_assembly_reconcile import (
+            PinnedVerificationReport, bound_table_roles, read_reconciliation,
+        )
+
+        pinned = None
+        if verification_report is not None:
+            location, data = verification_report
+            try:
+                source, expected = _source(evidence.get("verification_report"))
+                pinned = PinnedVerificationReport(source, location, data, expected, identity.project_id,
+                                                  identity.revision, native_fingerprint)
+            except _ERRORS:
+                result["assembly_tables"] = {
+                    "state": "UNVERIFIED", "issues": ({"state": "UNVERIFIED",
+                    "reason": "missing_report_binding", "input": "verification_report", "file": location},),
+                }
+        if reconcile_tables and "assembly_tables" not in result:
+            result["assembly_tables"] = read_reconciliation(
+                snapshot, assembly_intent=assembly_input, verification_report=pinned,
+                tables=table_loader(bound_table_roles(snapshot, pinned)) if assembly_input is not None else ())
+        if table_poses:
+            result["table_poses"] = _position_tables(snapshot, evidence, pinned, assembly_input,
+                                                     pose_observation, table_loader, bound_table_roles)
+    return result
+
+
+def _position_tables(snapshot, evidence, report, design, observation, load_tables, bound_table_roles):
+    # The same independent, caller-held source descriptors bind each original.
+    # Neither the report, the pose file nor the capture can self-issue these pins.
+    report_location = None if report is None else report.location
+    sources = {"verification_report": report_location,
+               "design": None if design is None else design.location,
+               "observations": None if observation is None else observation[0]}
+    if report is None or design is None or observation is None:
+        missing = tuple({"reason": "missing_" + role, "role": role} for role, file in sources.items()
+                        if file is None)
+        return {"status": "UNKNOWN", "issues": missing, "sources": sources}
+    try:
+        _, observed_sha = _source(evidence.get("pose_observation"))
+    except _ERRORS:
+        return {"status": "UNKNOWN", "issues": ({"reason": "independent_pose_observation_binding_required",
+                                                 "role": "observations"},), "sources": sources}
+
+    from .assembly_pose_audit import Anchor, audit_snapshot
+
+    anchor = Anchor(snapshot.observed_fingerprint, design.expected_sha256, observed_sha,
+                    report.expected_sha256)
+    captured = (load_tables(bound_table_roles(snapshot, report))
+                if sha256(design.data).hexdigest() == anchor.design_sha256 and
+                sha256(observation[1]).hexdigest() == anchor.observations_sha256 else ())
+    sources.update({item.role: item.location for item in captured})
+    result = audit_snapshot(snapshot, design.data, {item.role: item.data for item in captured},
+                            report=report.data, observations=observation[1], anchor=anchor, editor=evidence["editor"])
+    return dict(result, sources=sources)
+
+
+def project_embedded_pads(snapshot, *, raw, outline):
+    from .native_file_pads import PinnedBoardOutline, inspect
+
+    retained = None
+    if outline is not None and raw is not None and snapshot.matched_identity is not None:
+        try:
+            evidence = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
+            identity = snapshot.matched_identity
+            if (type(evidence) is not dict or not _KEYS <= evidence.keys() <= _KEYS | _POSE_KEYS | _TABLE_KEYS
+                    or evidence["format"] != _FORMAT or (evidence["project_id"], evidence["revision"],
+                    evidence["native_fingerprint"]) !=
+                    (identity.project_id, identity.revision, snapshot.observed_fingerprint)):
+                raise ValueError
+            source, wanted = _source(evidence.get("board_outline"))
+            location, data = outline
+            retained = PinnedBoardOutline(source, location, data, wanted, identity.revision,
+                                          snapshot.observed_fingerprint)
+        except _ERRORS:
+            pass  # The separate shape check explicitly remains unverified.
+    return inspect(snapshot, outline=retained)

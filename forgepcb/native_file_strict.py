@@ -8,7 +8,7 @@ _STATES = ("MISMATCH", "UNVERIFIED", "MATCH")
 _KIND = {"pin": ("pin_net_mismatch", "dual_netlist_pair"),
          "removed": ("schematic_ref_missing_from_pcb", "schematic_netlist"),
          "added": ("pcb_ref_missing_from_schematic", "pcb_netlist"),
-         "ref_rename": ("designator_mismatch", "pcb_netlist"),
+         "ref_rename": ("designator_mismatch", "dual_netlist_pair"),
          "net_rename": ("net_name_mismatch", "dual_netlist_pair")}
 
 
@@ -120,6 +120,13 @@ def _dual_netlist(report):
                            next_step="compare_two_retained_netlists")
             if kind in {"pin", "net_rename"}:
                 issue["pair"] = _pair(dual, *detail[-2:])
+            elif kind == "ref_rename":
+                # This comparator exposes literal refs from its two inputs,
+                # not their native record keys. Do not recover UID by ref.
+                issue["pair"] = {side: dict(role=role, file=_label(_source_file(dual, role), 230),
+                                            object_id=None, raw=dict(designator=_label(ref)), location=None)
+                                 for side, role, ref in (("schematic", "schematic_netlist", detail[0]),
+                                                         ("pcb", "pcb_netlist", detail[1]))}
             issues.append(issue)
     if not issues:
         issues.append(_issue("MISMATCH", "retained_netlist_disagreement", input="dual_netlist_pair",
@@ -139,10 +146,16 @@ def _saved_endpoints(report):
         issues = []
         for row in link["issues"]:
             role = "pcb_netlist" if row["role"] == "PCB" else "schematic_netlist"
-            issues.append(_issue("MISMATCH", row["reason"], input=role,
-                                 file=row.get("locator") or _source_file(dual, role),
-                                 object_id=row["uid"], pin=row.get("number"),
-                                 next_step="review_native_endpoint_and_retained_netlist"))
+            pair = row.get("comparison")
+            slot = "saved_endpoint_comparison" if pair is not None or row.get("locator") else role
+            issue = _issue("MISMATCH", row["reason"], input=slot,
+                           file=(pair["saved"]["location"] or pair["input"]["file"]) if pair else (
+                               row.get("locator") or _source_file(dual, role)),
+                           object_id=row["uid"], pin=row.get("number"),
+                           next_step="review_native_endpoint_and_retained_netlist")
+            if pair is not None:
+                issue["comparison"] = pair
+            issues.append(issue)
         return _result("MISMATCH", issues or (_issue("MISMATCH", "saved_endpoints_disagree",
                                                      input="native_files"),))
 
@@ -240,13 +253,185 @@ def _assembly(report):
                 **_assembly_compare(report))
 
 
+def _assembly_tables(report):
+    scope = dict(scope="retained_timer_export_tables_only",
+                 outside_scope=("physical_assembly", "saved_pose_to_position_table", "manufacturing", "release"))
+    consumers, endpoints = _proof_inputs(report)
+    if report.state != "OBSERVED" or report.identity_state != "MATCH":
+        return dict(scope, **_missing_pair(report, consumers, endpoints, {}))
+    shared = _shared_consumer_blocker(consumers)
+    if shared is not None:
+        return dict(scope, **shared)
+    outcome = consumers.get("assembly_tables", {})
+    scope["tables"] = _table_coverage(outcome)
+    if outcome.get("state") == "MATCH":
+        return dict(scope, **_result("MATCH"))
+    capture_gaps = outcome.get("capture_input_gaps", {})
+    issues = _table_capture_issues(capture_gaps)
+    for row in outcome.get("issues", ()):
+        if (row["reason"] in {"missing_table", "independent_verification_report_missing"} and
+                row.get("input") in capture_gaps):
+            continue
+        state = row.get("state", "UNVERIFIED")
+        if state in ("MISMATCH", "UNVERIFIED"):
+            issue = _issue(state, row["reason"], input=row.get("input", row.get("table", "verification_report")),
+                           file=row.get("file", row.get("locator")), object_id=row.get("object_id"),
+                           object_ref=row.get("object_ref", row.get("designator")),
+                           next_step=row.get("next_step", "select_independent_same_cut_table_originals"))
+            if type(row.get("line")) is int and row["line"] > 0:
+                issue["line"] = row["line"]
+            issues.append(issue)
+    if not issues:
+        issues.append(_issue("UNVERIFIED", "missing_report_binding", input="verification_report",
+                             next_step="select_independent_same_cut_report_and_digest"))
+    return dict(scope, **_result(min((r["state"] for r in issues), key=_STATES.index), issues))
+
+
+def _table_poses(report):
+    scope = dict(scope="retained_saved_pose_to_position_tables", coordinate_frame="native_top",
+                 lock_scope="saved_vs_independently_held_observation_only",
+                 outside_scope=("physical_assembly", "producer_authenticity", "manufacturing", "release"))
+    consumers, endpoints = _proof_inputs(report)
+    if report.state != "OBSERVED" or report.identity_state != "MATCH":
+        return dict(scope, **_missing_pair(report, consumers, endpoints, {}))
+    shared = _shared_consumer_blocker(consumers)
+    if shared is not None:
+        return dict(scope, **shared)
+    outcome = consumers.get("table_poses", {})
+    scope["tables"] = _table_coverage(outcome.get("reconciliation") or {})
+    scope["native_status"] = outcome.get("native_status", "UNKNOWN")
+    status = _audit_state(outcome.get("status"))
+    if status == "MATCH":
+        return dict(scope, **_result("MATCH"))
+    assets = outcome.get("sources", {})
+    capture_gaps = outcome.get("capture_input_gaps", {})
+    issues = _table_capture_issues(capture_gaps)
+    for row in outcome.get("issues", ()):
+        role, reason = row.get("role", "native_files"), row["reason"]
+        if role in capture_gaps and reason == "missing_verification_report":
+            continue
+        state = "MISMATCH" if reason.endswith("_digest_mismatch") or reason in {
+            "native_snapshot_fingerprint_mismatch", "native_instance_identity_or_coverage_mismatch",
+        } else "UNVERIFIED"
+        issues.append(_issue(state, reason, input=role, file=row.get("locator") or assets.get(role),
+                             next_step="select_independent_same_cut_position_evidence"))
+    seen = set()
+    for row in (outcome.get("reconciliation") or {}).get("issues", ()):
+        role = row.get("table", "verification_report")
+        if row["reason"] == "missing_table" and role in capture_gaps:
+            continue
+        state = "UNVERIFIED" if row["reason"] in {"missing_table", "missing_table_binding", "missing_report_binding",
+                     "unverified_fabrication_report", "invalid_assembly_intent", "invalid_table_input"} else "MISMATCH"
+        issue = _issue(state, row["reason"], input=role, file=assets.get(role), object_id=row.get("object_id"),
+                       object_ref=row.get("designator"), next_step="select_independent_same_cut_table_originals")
+        if row.get("line") is not None:
+            issue["line"] = row["line"]
+        issues.append(issue)
+        seen.add((role, row.get("object_id"), row.get("line"), row["reason"]))
+    for item in outcome.get("items", ()):
+        for role, check in {"design": item["plan"], **item["tables"]}.items():
+            if check["status"] in {"MATCH", "NOT_APPLICABLE"}:
+                continue
+            reason = check.get("reason", "saved_pose_fields_disagree")
+            key = (role, item["object_id"], check.get("line"), reason)
+            if key in seen:
+                continue
+            issue = _issue(_audit_state(check["status"]), reason, input=role, file=assets.get(role),
+                           object_id=item["object_id"], object_ref=item["designator"],
+                           next_step="compare_same_cut_saved_pose_and_table_row")
+            issue["comparison"] = {"saved": {"role": "saved_pcb", "locator": item.get("saved_locator")},
+                                   "retained": {"role": role, "file": assets.get(role), "line": check.get("line")},
+                                   "fields": check.get("fields", ())}
+            if check.get("line") is not None:
+                issue["line"] = check["line"]
+            issues.append(issue)
+    if not issues:
+        issues.append(_issue(status, "saved_position_tables_unverified", input="verification_report",
+                             next_step="select_independent_same_cut_position_evidence"))
+    return dict(scope, **_result(min((r["state"] for r in issues), key=_STATES.index), issues))
+
+
+def _table_capture_issues(gaps):
+    return [_issue("UNVERIFIED", reason, input=role, file=file,
+                   next_step="select_distinct_same_cut_table_original")
+            for role, (reason, file) in gaps.items()]
+
+
+def _table_coverage(outcome):
+    # Finite fixed-format receipt, no original bytes or unbounded item lists.
+    return tuple({key: row[key] for key in ("table", "binding", "rows")}
+                 for row in outcome.get("tables", ()))
+
+
+def _audit_state(status):
+    return status if status in ("MATCH", "MISMATCH") else "UNVERIFIED"
+
+
+def _embedded_pads(report):
+    consumers, endpoints = _proof_inputs(report)
+    scope = dict(scope="saved_pcb_local_pad_associations",
+                 outside_scope=("electrical_connectivity", "drc", "manufacturing", "assembly"))
+    if report.state != "OBSERVED" or report.identity_state != "MATCH":
+        return dict(scope, **_missing_pair(report, consumers, endpoints, {}))
+    projected = consumers.get("embedded_pads", {})
+    local = projected.get("assignments", {})
+    status = _audit_state(local.get("state"))
+    scope["separate_checks"] = {key: projected.get(key, {}).get("state", "UNVERIFIED")
+                               for key in ("board_frame", "rectangular_copper", "thickness", "process")}
+    if local.get("items"):
+        scope["association_count"] = len(local["items"])
+        scope["associations_preview"] = tuple(
+            {key: row.get(key) for key in ("owner_id", "uid", "designator", "pin", "local_pad_id",
+                                          "footprint", "pcb_pad_net", "native_layer")} |
+            {"pcb_source": row["pad_net_source"], "embedded_source": row["pad_source"],
+             "component_source": row["component_source"], "footprint_source": row["footprint_source"]}
+            for row in local["items"][:_LIMIT])
+        scope["associations_omitted"] = max(0, len(local["items"]) - _LIMIT)
+    copper = projected.get("rectangular_copper", {})
+    if copper.get("items"):
+        scope["rectangles_count"] = len(copper["items"])
+        scope["rectangles_preview"] = tuple(copper["items"][:_LIMIT])
+    notes = sorted((row for row in projected.get("gaps", ()) if row.get("scope") != "assignments"),
+                   key=lambda row: row.get("scope") in {"thickness", "process"})
+    scope["other_gaps"] = tuple(notes[:_LIMIT])
+    scope["other_gaps_omitted"] = max(0, len(notes) - _LIMIT)
+    if local.get("state") == "OBSERVED" and local.get("items"):
+        return dict(scope, **_result("MATCH"))
+    issues = []
+    for row in (*local.get("issues", ()),
+                *(r for r in projected.get("gaps", ()) if r.get("scope") == "assignments")):
+        location = row.get("location") or {}
+        issue = _issue(_audit_state(row.get("state", status)),
+                       row.get("code", row.get("reason", "saved_pad_association_unverified")),
+                       input="saved_pcb", file=location.get("path", row.get("file")),
+                       object_id=row.get("object_id", location.get("object_id")), pin=row.get("pin"),
+                       next_step="review_saved_pad_and_embedded_footprint")
+        if type(location.get("line")) is int:
+            issue["line"] = location["line"]
+        if row.get("related"):
+            issue["related"] = tuple(row["related"][:_LIMIT])
+        issues.append(issue)
+    if not issues:
+        status = "UNVERIFIED" if status == "MATCH" else status
+        issues.append(_issue(status, "saved_pad_associations_unverified", input="saved_pcb",
+                             next_step="review_saved_pad_and_embedded_footprint"))
+    return dict(scope, **_result(status, issues))
+
+
 # Later scopes add the actual producer-specific handler here; existing scope
 # ordering, failure precedence and compact public projection remain unchanged.
 _PAIR_PATHS = ("evidence_path", "schematic_netlist_path", "pcb_netlist_path")
 _CHECKS = {"dual-netlist": (_dual_netlist, _PAIR_PATHS),
            "saved-endpoints": (_saved_endpoints, (*_PAIR_PATHS, "pin_inventory_path")),
            "saved-poses": (_saved_poses, ("evidence_path", "pose_observation_path", "pose_reference_path")),
-           "assembly": (_assembly, ("evidence_path", "pin_inventory_path", "assembly_intent_path"))}
+           "assembly": (_assembly, ("evidence_path", "pin_inventory_path", "assembly_intent_path")),
+           "assembly-tables": (_assembly_tables, ("evidence_path", "assembly_intent_path",
+               "verification_report_path", "bom_path", "positions_path", "assembly_bom_path",
+               "assembly_positions_path")),
+           "saved-position-tables": (_table_poses, ("evidence_path", "assembly_intent_path", "pose_observation_path",
+               "verification_report_path", "bom_path", "positions_path", "assembly_bom_path",
+               "assembly_positions_path")),
+           "embedded-pads": (_embedded_pads, ("evidence_path", "board_outline_path"))}
 DOMAINS = tuple(_CHECKS)
 
 
@@ -267,7 +452,10 @@ def inspect(files, *, required, identity_path=None, **evidence_paths):
     # strict mode; an unneeded file must not revoke this domain's proof.
     paths = {key: path for key, path in evidence_paths.items() if key in needed}
     observed = (native_files.inspect(files) if identity_path is None
-                else native_files.inspect_retained(files, identity_path=identity_path, **paths))
+                else native_files.inspect_retained(files, identity_path=identity_path,
+                                                   assembly_tables="assembly-tables" in selected,
+                                                   table_poses="saved-position-tables" in selected,
+                                                   embedded_pads="embedded-pads" in selected, **paths))
     return record(observed, required=selected)
 
 

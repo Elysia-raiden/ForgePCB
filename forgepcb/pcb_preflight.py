@@ -351,7 +351,42 @@ def _template(library, layer, uid, origins):
     raise _Unknown("FOOTPRINT_PAD", "封装原点、脚号或同面矩形焊盘不受支持", at)
 
 
-def _associations(records, libraries, origins, pcb, frame):
+def _inside_pad(body, geometry, frame, origins, pcb, owner, footprint, local):
+    try:
+        with localcontext() as context:
+            context.prec = 48
+            context.traps[Inexact] = True
+            x, y, w, h = build_routing._placed(body, geometry)
+            if not native_pour._inside((x-w/2, y-h/2, x+w/2, y+h/2), frame):
+                raise ValueError
+            return x, y, w, h
+    except _NATIVE_ERRORS:
+        raise _Unknown("PAD_BOUNDARY", "按本板实例位姿关联的矩形焊盘不能确认为板框内",
+                       origins.on(pcb, owner), (origins.on(footprint, local),)) from None
+
+
+def _embedded_pad_roster(library, layer, uid, origins):
+    """Only literal identity and saved face, never a claim about pad shape."""
+    pins = {}
+    for local, (kind, body) in library.items():
+        if kind != "PAD":
+            continue
+        try:
+            pin = native_poses._text(body["num"])
+            native_poses._text(local)
+            if (pin in pins or type(body["layerId"]) is not int or body["layerId"] != layer
+                    or body.get("partitionId")):
+                raise ValueError
+            pins[pin] = local, None
+        except _NATIVE_ERRORS:
+            raise _Unknown("FOOTPRINT_PAD_IDENTITY", "嵌入 PAD 的原样脚号、局部对象或面不明确",
+                           origins.on(uid, local)) from None
+    if not pins:
+        raise _Unknown("FOOTPRINT_PAD_IDENTITY", "没有活跃的嵌入 PAD 记录", origins.on(uid))
+    return pins
+
+
+def _associations(records, libraries, origins, pcb, frame, *, captured=None):
     components = records["COMPONENT"]
     if not components:
         raise _Unknown("COMPONENT_SCOPE", "没有可核对关联的原生实例", origins.on(pcb))
@@ -376,7 +411,7 @@ def _associations(records, libraries, origins, pcb, frame):
             raise _Unknown("ATTR_OWNER", "外置属性未唯一绑定到本板文档中的原生宿主",
                            origins.on(pcb, key)) from None
 
-    owners = {}
+    owners, footprints = {}, {}
     devices = {uid for uid, loc in origins.headers.items() if loc.domain == "DEVICE"}
     for key, body in components.items():
         fields = attrs[key]
@@ -389,7 +424,10 @@ def _associations(records, libraries, origins, pcb, frame):
                 raise ValueError
             for axis in ("x", "y"):
                 build_routing._number(body[axis])
-            build_routing._quarter(body["angle"])
+            if captured is None:
+                build_routing._quarter(body["angle"])  # Legacy stage needs placed geometry.
+            else:
+                build_routing._number(body["angle"])  # A literal link needs no axis alignment.
         except _NATIVE_ERRORS:
             raise _Unknown("COMPONENT_SCOPE", "实例缺少同面坐标/层证据或含未支持覆写",
                            origins.on(pcb, key)) from None
@@ -406,19 +444,12 @@ def _associations(records, libraries, origins, pcb, frame):
                 raise _Unknown("COMPONENT_LIBRARY", f"实例的 {field} 未唯一绑定本文件对应库域",
                                origins.on(pcb, source_key)) from None
             if field == "Footprint":
-                pads = _template(libraries[uid], layer, uid, origins)
-                with localcontext() as context:
-                    context.prec = 48
-                    context.traps[Inexact] = True
+                template = _template if captured is None else _embedded_pad_roster
+                pads = template(libraries[uid], layer, uid, origins)
+                if frame is not None:
                     for local_id, geometry in pads.values():
-                        try:
-                            x, y, w, h = build_routing._placed(body, geometry)
-                            if not native_pour._inside((x-w/2, y-h/2, x+w/2, y+h/2), frame):
-                                raise ValueError
-                        except _NATIVE_ERRORS:
-                            raise _Unknown("PAD_BOUNDARY", "按本板实例位姿关联的矩形焊盘不能确认为板框内",
-                                           origins.on(pcb, key), (origins.on(uid, local_id),)) from None
-                owners[key] = pads
+                        _inside_pad(body, geometry, frame, origins, pcb, key, uid, local_id)
+                owners[key], footprints[key] = pads, uid
     actual, pad_nets = set(), {}
     for key, row in records["PAD_NET"].items():
         try:
@@ -433,6 +464,8 @@ def _associations(records, libraries, origins, pcb, frame):
             raise _Unknown("PAD_NET_OWNER", "PAD_NET 未唯一绑定本板组件及其封装中的精确字符串脚号、局部焊盘",
                            origins.on(pcb, key)) from None
         actual.add((owner, pin))
+        if captured is not None:
+            captured.append((owner, pin, local, key, footprints[owner], row["padNet"]))
         if row["padNet"]:
             try:
                 name = native_poses._text(row["padNet"])
@@ -448,7 +481,7 @@ def _associations(records, libraries, origins, pcb, frame):
     return len(owners), len(actual), {name: origins.on(pcb, key) for name, key in pad_nets.items()}
 
 
-def _inspect(raw, entry, board_path, entry_path, outline, report):
+def _captured_native_records(raw, entry, board_path, entry_path):
     try:
         document = native_poses._object(entry)
         pcbs = document["profile"]["pcbs"]
@@ -468,6 +501,18 @@ def _inspect(raw, entry, board_path, entry_path, outline, report):
         match = re.match(r"PCB 第 (\d+) 行", str(exc))
         at = origins.lines.get(int(match[1]), _At(board_path)) if match else _At(board_path)
         raise _Unknown("NATIVE_RECORD", "原生记录、文档域或版本归属不受现有保存解析器支持", at) from None
+    return pcb, origins, records
+
+
+def _captured_footprints(raw, pcb, origins):
+    try:
+        return build_routing._footprints(raw)
+    except _NATIVE_ERRORS:
+        raise _Unknown("FOOTPRINT_DOMAIN", "独立封装解析没有得到受支持的同版原生记录", origins.on(pcb)) from None
+
+
+def _inspect(raw, entry, board_path, entry_path, outline, report):
+    pcb, origins, records = _captured_native_records(raw, entry, board_path, entry_path)
 
     boundaries, filled = len(records["POUR"]), len(records["POURED"])
     if boundaries or filled:
@@ -479,10 +524,7 @@ def _inspect(raw, entry, board_path, entry_path, outline, report):
                        origins.on(pcb, next(iter(records[kind]))))
     report["ground"] = dict(status="NOT_GENERATED_IN_STAGE", boundaries=0, filled=0)
     frame = _layer_and_frame(records, outline, origins, pcb)
-    try:
-        libraries = build_routing._footprints(raw)
-    except _NATIVE_ERRORS:
-        raise _Unknown("FOOTPRINT_DOMAIN", "独立封装解析没有得到受支持的同版原生记录", origins.on(pcb)) from None
+    libraries = _captured_footprints(raw, pcb, origins)
     _check_records(records, libraries, origins, pcb)
     origins.check_net_lifecycles(pcb)
     origins.check_copper_lifecycles(pcb)
@@ -490,6 +532,71 @@ def _inspect(raw, entry, board_path, entry_path, outline, report):
     components, pads, pad_nets = _associations(records, libraries, origins, pcb, frame)
     report["copper_net_evidence"] = _copper_net_evidence(records, copper, pad_nets, origins, pcb)
     report["coverage"] = dict(components=components, linked_pads=pads, library_footprints=len(libraries))
+
+
+def _captured_pads(raw, entry, board_path, entry_path, expected_pcb, outline, report):
+    """Reuse stage validators, without a directory or a mandatory outline."""
+    pcb, origins, records = _captured_native_records(raw, entry, board_path, entry_path)
+    if pcb != expected_pcb:
+        raise _Unknown("PROJECT_ENTRY", "捕获的 PCB 身份与原入口声明不符", _At(entry_path))
+    libraries = _captured_footprints(raw, pcb, origins)
+    _check_records(records, libraries, origins, pcb)
+    origins.check_net_lifecycles(pcb)
+    origins.check_copper_lifecycles(pcb)
+    captured = []
+    _associations(records, libraries, origins, pcb, None, captured=captured)
+    if not captured:
+        raise _Unknown("PAD_NET_COVERAGE", "没有可核对的非空原生焊盘关联", origins.on(pcb))
+    # UID/ref are optional disclosures, never inferred from the local owner
+    # key or from a view. Unproven global identities do not erase local links.
+    identities = {}
+    try:
+        instances = native_poses._saved_components(records)
+    except _NATIVE_ERRORS:
+        issue = _Unknown("SAVED_COMPONENT_IDENTITY_UNVERIFIED",
+                         "未能独立确认全板保存的 UID 和显示位号", origins.on(pcb)).issue
+        report["gaps"].append(dict(issue, scope="assignments", blocks_scope=False))
+    else:
+        identities = {key: (uid, ref) for ref, (uid, key, _) in instances.items()}
+
+    rows = []
+    for owner, pin, local, key, footprint, name in sorted(captured):
+        uid, ref = identities.get(owner, (None, None))
+        rows.append(dict(owner_id=owner, uid=uid, designator=ref, pin=pin, local_pad_id=local,
+                         footprint=footprint, pcb_pad_net=name, native_layer=records["COMPONENT"][owner]["layerId"],
+                         component_source=asdict(origins.on(pcb, owner)),
+                         pad_net_source=asdict(origins.on(pcb, key)),
+                         footprint_source=asdict(origins.on(footprint)),
+                         pad_source=asdict(origins.on(footprint, local))))
+    report["assignments"] = dict(state="OBSERVED", items=rows)
+    report["status"] = "OBSERVED"
+    if outline is None:
+        return
+    frame = _layer_and_frame(records, outline, origins, pcb)
+    report["board_frame"] = dict(state="MATCH", scope="independent_native_rectangle_mil")
+    rectangles, checked_templates, checked_owners = [], {}, set()
+    for owner, pin, local, key, footprint, _ in sorted(captured):
+        body = records["COMPONENT"][owner]
+        if owner not in checked_owners:
+            try:
+                build_routing._quarter(body["angle"])
+            except _NATIVE_ERRORS:
+                raise _Unknown("PAD_PLACEMENT_ROTATION_UNVERIFIED",
+                               "实例角度超出现有轴对齐矩形铜形范围；保留本地焊盘关联",
+                               origins.on(pcb, owner)) from None
+            checked_owners.add(owner)
+        template_key = footprint, body["layerId"]
+        if template_key not in checked_templates:
+            checked_templates[template_key] = _template(libraries[footprint], body["layerId"], footprint, origins)
+        _, geometry = checked_templates[template_key][pin]
+        x, y, w, h = _inside_pad(body, geometry, frame, origins, pcb, owner, footprint, local)
+        rectangles.append(dict(owner_id=owner, pin=pin, local_pad_id=local, center_mil=(str(x), str(y)),
+                               size_mil=(str(w), str(h)), native_layer=body["layerId"],
+                               component_source=asdict(origins.on(pcb, owner)),
+                               pad_net_source=asdict(origins.on(pcb, key)),
+                               pad_source=asdict(origins.on(footprint, local))))
+    report["rectangular_copper"] = dict(state="OBSERVED", items=rectangles,
+                                       scope="saved_template_rectangles_inside_bound_frame_not_clearance")
 
 
 def preflight(stage, *, outline):
