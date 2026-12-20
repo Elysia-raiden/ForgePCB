@@ -89,7 +89,7 @@ def _missing_pair(report, consumers, endpoints, dual):
                        next_step=first.next_step if first else "reopen_same_complete_file_set")
         if first is not None:
             issue.update({key: value for key, value in first.record().items()
-                          if key in ("severity", "sources", "fields")})
+                          if key in ("severity", "sources", "fields", "conflict_kind", "section_byte_relation")})
         return _result("UNVERIFIED", (issue,))
     if report.identity_state != "MATCH":
         return _unverified("independent_native_file_identity_unverified", input="identity",

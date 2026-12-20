@@ -25,6 +25,8 @@ _RECORD_LIMIT = 32 * 1024
 _GAP_LIMIT = 40
 _ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, ArithmeticError, RecursionError)
 _STRUCTURE_GAPS = {"duplicate_document_uuid", "multiple_primary_documents"}
+_EMBEDDED_LIBRARY_TYPES = frozenset(("DEVICE", "FOOTPRINT", "SYMBOL"))
+_PRIMARY_DOCUMENT_TYPES = frozenset(("SCH_PAGE", "PCB"))
 _UNVERIFIED = ("frame_geometry", "electrical_connectivity", "assembly", "drc", "client_save")
 
 
@@ -117,10 +119,12 @@ class NativeFilesGap:
     severity: str | None = None
     sources: tuple[NativeDocumentOrigin, ...] = ()
     fields: tuple[NativeProfileField, ...] = ()
+    conflict_kind: str | None = None
+    section_byte_relation: str | None = None
 
     def record(self):
         row = asdict(self)
-        for key in ("severity", "sources", "fields"):
+        for key in ("severity", "sources", "fields", "conflict_kind", "section_byte_relation"):
             if not row[key]:
                 del row[key]
         return row
@@ -148,6 +152,7 @@ class NativeFilesReport:
     format: str = INSPECTION_FORMAT
     consumers: dict | None = None
     native_gap_counts: NativeGapCounts | None = None
+    duplicate_document_counts: dict | None = None
 
     def record(self):
         output = asdict(self)
@@ -155,6 +160,8 @@ class NativeFilesReport:
             output.pop("consumers")
         if self.native_gap_counts is None:
             output.pop("native_gap_counts")
+        if self.duplicate_document_counts is None:
+            output.pop("duplicate_document_counts")
         output["gaps"] = tuple(gap.record() for gap in self.gaps)
         return output
 
@@ -304,15 +311,104 @@ def _profile(entry):
     return doc["name"], {("PCB", uid) for uid in boards} | {("SCHEMATIC", uid) for uid in pages}
 
 
-def _document_conflict(reason, first, second, *, next_step="select_matching_declared_document"):
-    def origin(header):
-        domain, uid, where = header
-        file, _, line = where.rpartition(":")
-        return NativeDocumentOrigin(file, int(line), "DOCHEAD",
-                                    domain if _label(domain) else None, uid if _label(uid) else None)
+def _origin(header):
+    domain, uid, where = header
+    file, _, line = where.rpartition(":")
+    return NativeDocumentOrigin(file, int(line), "DOCHEAD",
+                                domain if _label(domain) else None, uid if _label(uid) else None)
 
+
+def _uuid_conflict_kind(first, second):
+    if first.file == second.file:
+        return "same_file"
+    if None in (first.document_type, second.document_type):
+        return "other_document_type"
+    if first.document_type != second.document_type:
+        return "different_document_type"
+    if first.document_type in _EMBEDDED_LIBRARY_TYPES:
+        return "shared_embedded_library"
+    if first.document_type in _PRIMARY_DOCUMENT_TYPES:
+        return "primary_document"
+    return "other_document_type"
+
+
+def _document_conflict(reason, first, second, *, next_step="select_matching_declared_document"):
+    sources = _origin(first), _origin(second)
     return NativeFilesGap(reason, second[2], second[1], next_step,
-                          severity="BLOCKING", sources=(origin(first), origin(second)))
+                          severity="BLOCKING", sources=sources,
+                          conflict_kind=_uuid_conflict_kind(*sources) if reason == "duplicate_document_uuid"
+                          else None)
+
+
+def _physical_line_starts(artifact):
+    data = artifact.raw
+    # Exclude the file encoding marker, not any native row or line ending.
+    if artifact.encoding != "utf-16":
+        yield 3 if artifact.encoding == "utf-8-sig" else 0
+        for ending in re.finditer(br"\r\n|\r|\n", data):
+            yield ending.end()
+        return
+    codec = "utf-16-le" if data.startswith(b"\xff\xfe") else "utf-16-be"
+    text = artifact.text()
+    offset, start = 2, 0
+    yield offset
+    for ending in re.finditer(r"\r\n|\r|\n", text):
+        end = ending.end()
+        offset += len(text[start:end].encode(codec))
+        start = end
+        yield offset
+
+
+def _original_sections(artifact, reached_dochead_lines):
+    # Trust only the existing parser's reached headers for boundaries, not
+    # another interpretation of the file. Use original byte slices, including
+    # real CR/LF and field order, never decoded or reserialized payloads.
+    wanted = set(reached_dochead_lines)
+    starts = {}
+    for line, offset in enumerate(_physical_line_starts(artifact), 1):
+        if line in wanted:
+            starts[line] = offset
+            if len(starts) == len(wanted):
+                break
+    if set(starts) != wanted:
+        return {}
+    view = memoryview(artifact.raw)
+    boundaries = (*starts.values(), len(view))
+    return {line: view[a:b] for line, a, b in zip(starts, boundaries[:-1], boundaries[1:], strict=True)}
+
+
+def _group_witnesses(headers):
+    # A UUID may have >=3 occurrences. Keep one proof of each observed
+    # structural kind, even if the two ends both differ from legacy anchor.
+    by_file, by_type, witnesses = {}, {}, {}
+    all_origins = tuple(map(_origin, headers))
+    anchor = cross_file = other_type = unknown_type = None
+    for current in all_origins:
+        first = by_file.setdefault(current.file, current)
+        if first is not current:
+            witnesses.setdefault("same_file", (first, current))
+        first = by_type.setdefault(current.document_type, current)
+        if first.file != current.file:
+            witnesses.setdefault(_uuid_conflict_kind(first, current), (first, current))
+        if current.document_type is None:
+            unknown_type = unknown_type or current
+            continue
+        anchor = anchor or current
+        if current.file != anchor.file:
+            cross_file = cross_file or current
+            if current.document_type != anchor.document_type:
+                witnesses.setdefault("different_document_type", (anchor, current))
+        elif current.document_type != anchor.document_type:
+            other_type = other_type or current
+    # When all other files share the anchor's type, an alternative on the
+    # anchor file can still form an actual cross-file, different-type pair.
+    if cross_file and other_type:
+        witnesses.setdefault("different_document_type", (other_type, cross_file))
+    if unknown_type:
+        peer = next((row for file, row in by_file.items() if file != unknown_type.file), None)
+        if peer:
+            witnesses.setdefault("other_document_type", (unknown_type, peer))
+    return {kind: tuple(sorted(pair, key=lambda row: (row.file, row.line))) for kind, pair in witnesses.items()}
 
 
 def _inspect_captured(rows, identity):
@@ -321,6 +417,26 @@ def _inspect_captured(rows, identity):
     observed, headers, structural = set(), {}, True
     parsed, conflicts, blockers, advisory = [], [], [], []
     blocking_total = advisory_total = 0
+    duplicate_kinds, embedded_bytes = Counter(), {}
+    doc_groups, complete_files, section_cache = {}, {}, {}
+
+    def section(origin):
+        if origin.file not in section_cache:
+            original = complete_files.get(origin.file)
+            section_cache[origin.file] = {} if original is None else _original_sections(*original)
+        return section_cache[origin.file].get(origin.line)
+
+    def duplicate(first, second, *, next_step="select_matching_declared_document"):
+        gap = _document_conflict("duplicate_document_uuid", first, second, next_step=next_step)
+        kind = gap.conflict_kind
+        duplicate_kinds[kind] += 1
+        doc_groups.setdefault(second[1], [headers[second[1]]]).append(second)
+        if kind == "shared_embedded_library":
+            a, b = map(section, gap.sources)
+            relation = "NOT_COMPARED" if a is None or b is None else "IDENTICAL" if a == b else "DIFFERENT"
+            embedded_bytes.setdefault(gap.sources[0].document_type, Counter())[relation] += 1
+            gap = replace(gap, section_byte_relation=relation)
+        diagnostic(gap)
 
     def diagnostic(gap):
         nonlocal blocking_total, advisory_total
@@ -363,17 +479,24 @@ def _inspect_captured(rows, identity):
             else:
                 observed.add(tag)
             parsed.append(replace(row, document_id=valid_uid))
+            reached = [where for _, where in seen_headers.values()]
+            reached.extend(second[2] for _, _, second in evidence.document_conflicts)
+            lines = {int(where.rpartition(":")[2]) for where in reached}
+            complete_files[row.relative_path] = raw, lines
         # A failed parse still withholds its primary document and snapshot;
         # only already-encountered DOCHEAD origins can explain a conflict.
         for doc_id, (kind, where) in seen_headers.items():
             current = kind, doc_id, where
             if doc_id in headers:
                 structural = False
-                diagnostic(_document_conflict("duplicate_document_uuid", headers[doc_id], current))
+                duplicate(headers[doc_id], current)
             else:
                 headers[doc_id] = current
         for reason, first, second in evidence.document_conflicts:
-            diagnostic(_document_conflict(reason, first, second, next_step="review_original_native_record"))
+            if reason == "duplicate_document_uuid":
+                duplicate(first, second, next_step="review_original_native_record")
+            else:
+                diagnostic(_document_conflict(reason, first, second, next_step="review_original_native_record"))
         for index, issue in enumerate(evidence.gaps):
             if issue.reason in _STRUCTURE_GAPS:
                 structural = False
@@ -390,6 +513,20 @@ def _inspect_captured(rows, identity):
     # Keep known paired blockers ahead of single-sided consequences and
     # ordinary parser notices, including when the earlier file filled the cap.
     gaps = (conflicts + blockers + advisory)[:_GAP_LIMIT]
+    duplicate_document_counts = None
+    if duplicate_kinds:
+        total = duplicate_kinds.total()
+        group_counts, first_by_kind = Counter(), {}
+        for group in doc_groups.values():
+            for kind, sources in _group_witnesses(group).items():
+                group_counts[kind] += 1
+                first_by_kind.setdefault(kind, tuple(map(asdict, sources)))
+        duplicate_document_counts = dict(
+            total=total, omitted=total - sum(gap.reason == "duplicate_document_uuid" for gap in gaps),
+            by_kind=dict(duplicate_kinds), groups_by_kind=dict(group_counts), first_by_kind=first_by_kind,
+            embedded_by_type={domain: dict(total=counts.total(), identical=counts["IDENTICAL"],
+                                          different=counts["DIFFERENT"], not_compared=counts["NOT_COMPARED"])
+                              for domain, counts in sorted(embedded_bytes.items())})
     native_gap_counts = None
     if (total := blocking_total + advisory_total) > len(gaps):
         native_gap_counts = NativeGapCounts(total, total - len(gaps), blocking_total,
@@ -427,7 +564,7 @@ def _inspect_captured(rows, identity):
     domains = ("file_bytes", "declared_document_set") if structural else ("file_bytes",)
     report = NativeFilesReport(state, bound, name, matched.project_id if matched else None,
                                matched.revision if matched else None, fingerprint, facts, domains, tuple(gaps),
-                               native_gap_counts=native_gap_counts)
+                               native_gap_counts=native_gap_counts, duplicate_document_counts=duplicate_document_counts)
     if state != "OBSERVED":
         return report, None
     return report, NativeFileSnapshot(name, entry, tuple(r for r in parsed if r.role == "SCHEMATIC"),
