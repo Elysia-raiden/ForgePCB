@@ -108,6 +108,15 @@ def hosted_trigger_direction_reader(*, authorize):
     return lambda service: read_triggers(service, authorize=authorize)
 
 
+def hosted_requested_direction_reader(*, observe):
+    """Install an explicit read-only adapter to existing trusted host observations."""
+    from .logical_requested import read_requested
+
+    if not callable(observe):
+        raise TypeError("requested direction reader requires an independent host callback")
+    return lambda service: read_requested(service, observe=observe)
+
+
 def _trigger_projection(report, snapshot):
     # Import locally so using the basic workbench does not require a trigger host.
     try:
@@ -389,23 +398,46 @@ class DecisionPage:
 
     def read_current_request(self):
         from .logical_direction_triggers import TriggerFollowup
+        from .logical_requested import RequestedRead, RequestedSubject
 
         snapshot, service = self.app.snapshot, self.app.service
         self._write("主动请求：读取中 · 尚未核。")
         if snapshot is None or service is None or not self._check_window_pin(service, snapshot):
             return False
+        notice = "仍只读，不支持续签或记录处理。"
         try:
             observed = self.current_request_reader(service)
-            exact = (type(observed) is TriggerFollowup and observed.periodic is None and observed.progress_cut is None
-                     and type(observed.review.causes) is tuple and bool(observed.review.causes)
-                     and all(row.kinds == ("REQUESTED",) for row in observed.review.causes))
-            text, visible = _trigger_projection(observed, snapshot) if exact else ("", False)
+            versioned = type(observed) is RequestedRead
+            subject = observed.subject if versioned else None
+            report = observed.followup if versioned else observed
+            exact = (type(report) is TriggerFollowup and report.state == "CURRENT"
+                     and report.periodic is None and report.progress_cut is None
+                     and type(report.review.causes) is tuple and bool(report.review.causes)
+                     and all(row.kinds == ("REQUESTED",) for row in report.review.causes))
+            if versioned:
+                exact = (exact and type(subject) is RequestedSubject and subject.cut == report.review.cut
+                         and subject.round_id == report.review.round_id and len(report.review.causes) == 1
+                         and type(subject.issued_generations) is int
+                         and ((subject.state == "INITIAL" and subject.issued_generations == 1)
+                              or (subject.state == "CONTINUED" and subject.issued_generations > 1)))
+                if exact:
+                    notice = ("宿主独立续签已核，按当前切点重算建议。"
+                              if subject.state == "CONTINUED" else "宿主独立登记的新请求已核。")
+                    notice += " 此入口只读，不记录处理。"
+            if exact and versioned:
+                exact = (report.reason == "verified_requested_recomputed"
+                         and report.consumption_state == "UNVERIFIED_NO_CONSUMER_LEDGER")
+                text, visible = _decision_projection("direction", report.review, snapshot) if exact else ("", False)
+            else:
+                text, visible = _trigger_projection(report, snapshot) if exact else ("", False)
         except Exception:
             text, visible = "", False
         if not self._window_is(service, snapshot):
             return False
-        if not visible or observed.state != "CURRENT":
+        if not visible:
+            if not self._check_window_pin(service, snapshot):
+                return False
             self._write("主动请求：未核。处理未核；请单独核对当前宿主。")
             return False
-        self._write(text + "\n主动请求处理：未核。仍只读，不支持续签或记录处理。")
+        self._write(text + "\n主动请求处理：未核。" + notice)
         return True
