@@ -10,10 +10,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 import re
 
-from . import configuration_query, logical_continuation as p04, logical_direction_review as p05
+from . import configuration_query, configuration_workflow
+from . import logical_continuation as p04, logical_direction_review as p05
 from . import logical_direction_triggers as triggers
 from .configuration_service import ConfigurationService
 from .project import canonical, digest
+from .source_checks import Source
+from .transaction_inputs import _sources
 from .transactions import WorkspacePinMismatch
 
 
@@ -87,6 +90,13 @@ class PeriodicSubject:
 
 
 @dataclass(frozen=True)
+class PeriodicBasisEvidence:
+    """How today's comparison tracked sources, not a past-to-current diff."""
+    state: str  # PROVEN, CONSERVATIVE, UNVERIFIED
+    reason: str
+
+
+@dataclass(frozen=True)
 class PeriodicRead:
     state: str  # CURRENT, HOLD, REASSESS; none imply processing permission
     reason: str
@@ -95,6 +105,7 @@ class PeriodicRead:
     windows: tuple[PeriodicWindow, ...] = ()
     coverage: PeriodicCoverage | None = None
     subject: PeriodicSubject | None = None
+    basis_evidence: PeriodicBasisEvidence | None = None
 
 
 def _withheld(reason=_UNAVAILABLE, *, moved=False):
@@ -201,29 +212,133 @@ def _action_behavior(request):
     return type(request.action).__name__, action, request.require
 
 
-def _comparison_seal(store, state, allowed, review, cut, cause):
+def _source_relevance(state, allowed, related, periodic_source):
+    """Closed read set for the current logical configuration comparison.
+
+    Outside the explicitly understood path retain the entire registered
+    roster. No Source is dropped by reference prefix, display category or
+    the absence of its identifier in the rendered output.
+    """
+    task, basis = state["task"], allowed.basis
+    full = sorted((s.reference, s.revision, s.sha256) for s, _ in task.sources)
+
+    def conservative(reason):
+        return full, PeriodicBasisEvidence("CONSERVATIVE", reason)
+
+    if len({ref for ref, _, _ in full}) != len(full):
+        # Exact selectors do not make a competing revision irrelevant.
+        return conservative("source_reference_ambiguous")
+
+    scoped, facts, locks = related
+    if (any(not target.startswith(("port/", "check/")) for target, _, _ in scoped)
+            or any(key not in ("configuration", "title") for key, _, _ in facts)
+            or any(key not in ("configuration", "title") for _, _, keys in locks for key in keys)
+            or any(entry.get("action") not in ("initialize", "task", "configuration")
+                   for entry in state["evidence"][1:])):
+        # Only these two exact fact constructors are source-free/inline
+        # outside the registered configuration selectors below. Other
+        # protected/upstream facts or logical approval chains are not
+        # certified here, even when every displayed option agrees.
+        return conservative("source_dependency_scope_not_closed")
+
+    def pin(row):
+        return Source(row["reference"], row["revision"], row["sha256"])
+
+    try:
+        registry = configuration_workflow._source_index(task)
+        required = _sources(state["inputs"]["logical"])  # Actual TaskPackage.check read set.
+        if len(state["inputs"]) != 1:
+            return conservative("source_dependency_scope_not_closed")
+        config = state["configuration"]
+        policy = pin(config["policy"])
+        library = pin(config["library"])
+        if policy.reference != configuration_workflow.POLICY_REFERENCE:
+            return conservative("source_membership_unverified")
+
+        def original(source):
+            found, text = registry[(source.reference, source.revision)]
+            if found != source:
+                raise ValueError("source pin mismatch")
+            return text
+
+        # Check the very same configuration policy selector and bound
+        # library read by the committed configuration/P05 comparison.
+        policy_document = configuration_workflow._strict_object(original(policy))
+        if configuration_workflow._policy(policy_document) != library:
+            return conservative("source_membership_unverified")
+        library_document = configuration_workflow._strict_object(original(library))
+        upstream = library_document["source"]
+        authority = basis.authority
+        if (Source(upstream["url"], upstream["revision"], upstream["sha256"]) != authority.library_source
+                or digest(library_document) != authority.library_sha256):
+            return conservative("source_membership_unverified")
+        required.update((policy, library, basis.objective_source))
+        # A saved lock can still point to the library that originally
+        # established its upstream resource binding, even after the
+        # current configuration pins an equivalent replacement library.
+        for persisted_lock in config.get("resource_locks", {}).values():
+            required.add(pin(persisted_lock["library"]))
+
+        virtual = set()
+        for _, _, sources in scoped:
+            for row in sources:
+                source = pin(row)
+                if row.get("basis") == "workspace_confirmation":
+                    if source.reference != configuration_query.LOCK_INTENT or not p05._sha(row.get("event_id")):
+                        return conservative("source_membership_unverified")
+                    virtual.add((source, row["locator"]))
+                elif "basis" not in row:
+                    required.add(source)
+                else:
+                    return conservative("source_dependency_scope_not_closed")
+        for lock in (*authority.user_locks, *(row for case in authority.cases for row in case.locks)):
+            if lock.source.reference == configuration_query.LOCK_INTENT:
+                if (lock.source, lock.locator) not in virtual:
+                    return conservative("source_membership_unverified")
+            else:
+                required.add(lock.source)
+        for source in required:
+            original(source)
+
+        # These are independently supplied to actual readers, not resolved
+        # from task.sources. Keep any matching registered family rather than
+        # falsely saying that a competing local original is unrelated.
+        references = ({source.reference for source in required}
+                      | {periodic_source.reference, authority.library_source.reference,
+                         configuration_query.LOCK_INTENT}
+                      | {fact.source for fact in basis.limits.facts})
+        return [row for row in full if row[0] in references], PeriodicBasisEvidence(
+            "PROVEN", "related_source_membership_verified")
+    except _ERRORS:
+        return conservative("source_membership_unverified")
+
+
+def _comparison_seal(store, state, allowed, review, cut, cause, periodic_source):
     """Prove a version-independent comparison basis only for determinate, scoped inputs."""
     if (review.state not in _SEALABLE_STATES or review.cut != cut or not review.round_id
             or len(review.options) != 2
             or review.causes != p05._causes((cause,), cut.pin)):
-        return None
+        return None, PeriodicBasisEvidence("UNVERIFIED", "current_comparison_unverified")
     access, basis = allowed.continuation, allowed.basis
     context = p04.read(store, current_authorization=lambda: access)
     if (context.state != "CONTEXT" or context.cut != cut or context.reasons
             or any(row.state != "CURRENT" or set(row.gaps) - _OUTSIDE_LOGICAL_REVIEW
                    for row in context.targets)):
-        return None
+        return None, PeriodicBasisEvidence("UNVERIFIED", "related_fact_or_lock_unverified")
     # P04 proves the current comparison prerequisites; independently
     # recover the underlying relationship and lock scope, not its display.
     related = _related_basis(state, access)
     if related is None:
-        return None
+        return None, PeriodicBasisEvidence("UNVERIFIED", "related_fact_or_lock_unverified")
+    sources, evidence = _source_relevance(state, allowed, related, periodic_source)
     task, authority = state["task"], basis.authority
     actions = sorted(map(_action_behavior, authority.required_actions), key=canonical)
     configuration = state["configuration"]
-    return digest(["forgepcb.periodic-direction-comparison/2", task.mode,
+    # Legacy rows are not migrated or reinterpreted as equivalent. They
+    # remain readable history until a fresh explicit comparison is handled.
+    return digest(["forgepcb.periodic-direction-comparison/3", task.mode,
                    asdict(basis.objective_source), _sort_records(context.goals), related,
-                   sorted((s.reference, s.revision, s.sha256) for s, _ in task.sources),
+                   (evidence.state, evidence.reason, sources),
                    task.tool_version, sorted(task.rules),
                    configuration["policy"], configuration["library"], configuration["assignment"]["assignments"],
                    authority.reference_sha256, authority.library_sha256, asdict(authority.library_source),
@@ -231,7 +346,7 @@ def _comparison_seal(store, state, allowed, review, cut, cause):
                    _sort_records(basis.limits.facts), digest(basis.alternate.requirements),
                    cause.fact_id, cause.evidence_sha256, review.goal_id, review.objective_pads,
                    review.state, review.reason,
-                   [(row.state, row.resource_reason, row.free_requested_pads) for row in review.options]])
+                   [(row.state, row.resource_reason, row.free_requested_pads) for row in review.options]]), evidence
 
 
 def _windows(authority, policy_source, objective_source, current, goal, history, progress, review, basis_seal):
@@ -291,7 +406,7 @@ def read_periodic(service: ConfigurationService, *, authorize, final_authorize=N
             cause, progress = triggers._periodic_cause(policy, current, history)
             cut = p04._current_cut(state, state["inputs"]["logical"], allowed.continuation)
             review = p05.Review("HOLD", "periodic_threshold_not_reached")
-            basis_seal = None
+            basis_seal = basis_evidence = None
             if cause is not None:
                 def current_review_authorization():
                     try:
@@ -309,12 +424,14 @@ def read_periodic(service: ConfigurationService, *, authorize, final_authorize=N
                         or review.causes != p05._causes((cause,), pin))):
                     return _withheld("periodic_review_binding_unverified")
                 try:
-                    basis_seal = _comparison_seal(store, state, allowed, review, cut, cause)
+                    basis_seal, basis_evidence = _comparison_seal(
+                        store, state, allowed, review, cut, cause, policy.source)
                 except _ERRORS:
                     # The interval and its original events are separately
                     # verified; a failed related comparison is not a false
                     # equivalence and does not erase the observed windows.
                     basis_seal = None
+                    basis_evidence = PeriodicBasisEvidence("UNVERIFIED", "related_fact_or_lock_unverified")
             windows, coverage = _windows(raw.authority, policy.source, allowed.basis.objective_source, current,
                                          objective["goal_id"], history, progress, review, basis_seal)
             newest = windows[-1] if windows and windows[-1].current else None
@@ -328,7 +445,7 @@ def read_periodic(service: ConfigurationService, *, authorize, final_authorize=N
             reason = ("periodic_threshold_not_reached" if cause is None else
                       "periodic_current_review_verified" if basis_seal is not None else
                       "periodic_current_comparison_not_comparable")
-            return PeriodicRead("CURRENT", reason, review, progress, windows, coverage, subject)
+            return PeriodicRead("CURRENT", reason, review, progress, windows, coverage, subject, basis_evidence)
         except WorkspacePinMismatch:
             return _withheld("review_basis_not_current", moved=True)
         except triggers._Unverified as exc:

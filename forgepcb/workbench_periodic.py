@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from .logical_direction_matters import PeriodicCoverage, PeriodicRead, PeriodicSubject
+from .logical_direction_matters import PeriodicBasisEvidence, PeriodicCoverage, PeriodicRead, PeriodicSubject
 from .logical_direction_triggers import PeriodicProgress
 from .logical_periodic_consumption import (
     PeriodicActionResult, PeriodicConsumption, PeriodicItemView, PeriodicTicket, PeriodicView,
@@ -61,6 +61,9 @@ def _project(view, snapshot):
         if counted is None:
             return None
         summary = counted + "\n" + summary
+    evidence = _basis_note(view.basis_evidence)
+    if evidence:
+        summary += "\n" + evidence
     return item, summary, rendered
 
 
@@ -84,7 +87,26 @@ def _progress_projection(value, snapshot):
     if (type(cut.generation) is not int
             or (cut.project_id, cut.pin, cut.revision, cut.generation, cut.event_checkpoint) != _stamp(snapshot)):
         return None
-    return _count_projection(progress, coverage)
+    text = _count_projection(progress, coverage)
+    evidence = _basis_note(value.basis_evidence)
+    return text + "\n" + evidence if text and evidence else text
+
+
+def _basis_note(evidence):
+    if type(evidence) is not PeriodicBasisEvidence:
+        return None
+    return {
+        ("CONSERVATIVE", "source_reference_ambiguous"):
+            "来源范围不能证实：同一引用存在多个版本，需要复核其是否参与比较。",
+        ("CONSERVATIVE", "source_dependency_scope_not_closed"):
+            "相关依赖范围没有核齐，不能假定旧处理适用于当前版本。",
+        ("CONSERVATIVE", "source_membership_unverified"):
+            "关联资料的取用范围未核清，暂不能排除对比较的影响。",
+        ("UNVERIFIED", "related_fact_or_lock_unverified"):
+            "相关事实或锁的依据未核齐，不沿用旧的比较结论。",
+        ("UNVERIFIED", "current_comparison_unverified"):
+            "当前比较依据未核齐，需要重新读取或补证。",
+    }.get((evidence.state, evidence.reason))
 
 
 def _count_projection(progress, coverage):

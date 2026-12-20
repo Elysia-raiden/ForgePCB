@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 import os
 import re
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from .configuration_service import ConfigurationService
@@ -20,6 +21,9 @@ from .logical_direction_consumption import (
 from .logical_direction_review import Reason, Review
 from .logical_direction_triggers import PeriodicProgress
 from .project import digest
+
+if TYPE_CHECKING:
+    from .logical_direction_matters import PeriodicBasisEvidence
 
 
 _FORMAT = "forgepcb.periodic-host-consumption/1"
@@ -132,6 +136,7 @@ class PeriodicView:
     review: Review | None = None
     coverage: object | None = None
     progress: PeriodicProgress | None = None
+    basis_evidence: "PeriodicBasisEvidence | None" = None
 
 
 @dataclass(frozen=True)
@@ -419,8 +424,10 @@ class PeriodicConsumption:
                     return view("HOLD", "periodic_delivery_authority_or_cut_changed")
                 if reading:
                     progress = first.progress if type(first.progress) is PeriodicProgress else None
+                    evidence = (first.basis_evidence
+                                if type(first.basis_evidence) is native.PeriodicBasisEvidence else None)
                     return PeriodicView("CURRENT", "periodic_processing_state_verified", item, first.review,
-                                        first.coverage, progress)
+                                        first.coverage, progress, evidence)
                 duplicate = operations.get(operation_id)
                 if duplicate is not None:
                     if duplicate.ticket == digest(asdict(expected)) and duplicate.action == action:
