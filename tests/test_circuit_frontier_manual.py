@@ -355,6 +355,14 @@ class MixedIssuedFrontierTests(TestCase):
                 self.assertIsNone(independent["worst_margin_by_unit"])  # Old timing positive has no recorded margin.
             self.assertEqual({row["check_id"] for row in independent["verified_failures"]},
                              {"circuit.early_sim", "power.timing"})
+            comparison = independent["review_inventory"]
+            self.assertEqual(comparison["state"], "VERIFIED", comparison)
+            baseline, = (row["full"] for row in comparison["not_compared"]
+                         if row["reason"] == "baseline_without_predecessor")
+            actual_old = [row for item in baseline["items"] for row in item["verified_failures"]]
+            self.assertEqual({(row["finding_id"], row["record_id"], row["result_sha256"]) for row in actual_old},
+                             {(row["finding_id"], row["record_id"], row["result_sha256"])
+                              for row in independent["verified_failures"]})
             self.assertEqual({(row["check_id"], row["closure_verified"]) for row in independent["later_observations"]},
                              {("circuit.early_sim", False), ("power.timing", False)})
 
@@ -426,5 +434,20 @@ class MixedIssuedFrontierTests(TestCase):
             self.assertEqual([(gap["reason"], gap["scope"], gap["object_id"]) for gap in new["gaps"]],
                              [("missing_receipt", two, SECOND_CASE)])
             self.assertIsNone(audited["worst_margin_by_unit"])
+            inventory = audited["review_inventory"]
+            self.assertEqual((inventory["state"], inventory["cut"]["workspace_pin"]),
+                             ("VERIFIED", tail["pin"]), inventory)
+            self.assertEqual(len(inventory["full"]), len(inventory["incremental"]))
+            full = inventory["full"][-1]
+            incremental = inventory["incremental"][-1]
+            self.assertEqual(full["items"], incremental["items"])
+            rc_items = {row["scope"]: row for row in full["items"] if row["check_id"] == VALIDATOR}
+            self.assertEqual((rc_items[one]["case"], rc_items[one]["coverage_state"]), (CASE, "VERIFIED_PASS"))
+            self.assertIsInstance(rc_items[one]["verified_margin"], int)
+            self.assertEqual((rc_items[two]["case"], rc_items[two]["reason"], rc_items[two]["originals"]),
+                             (SECOND_CASE, "missing_receipt", []))
+            self.assertIsNone(full["worst_margin_by_unit"])
+            timing_row, = (row for row in full["items"] if row["check_id"] == "power.timing")
+            self.assertEqual((timing_row["unit"], timing_row["verified_margin"]), ("us", 0))
         self.assertEqual(f.ledger.audit(), before)
         self.assertEqual(before["calls"], 3)

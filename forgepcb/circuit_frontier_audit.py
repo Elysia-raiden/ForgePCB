@@ -260,7 +260,7 @@ def _known_receipts(admitted, required, point):
         view = assess_evidence(ticket, revision=point["revision"], key=ticket.key, input_hash=row["input_hash"])
         binding = {key: row[key] for key in _SCOPE_FIELDS} | _loc(point) | dict(
             record_id=original_id, input_hash=ticket.input_hash, job_id=_source_job(ticket),
-            output_hash=ticket.output_hash)
+            output_hash=ticket.output_hash, result_sha256=digest(asdict(ticket)))
         if margin is not None and view.coverage == "COMPLETE" and margin["unit"] == row["unit"]:
             binding["measured_margin"] = margin
         if view.effective_verdict == "FAIL":
@@ -513,18 +513,25 @@ def _walk(frames, doc, log, result, passed_originals):
     return result | dict(status="VERIFIED_HISTORY", reason=None, history_evidence_status="COMPLETE")
 
 
+def _review_unavailable(reason="review_inventory_unavailable"):
+    return dict(state="HOLD", reason=reason, cut=None, full=[], incremental=[], first_difference=None, not_compared=[],
+                verified_margins_by_unit={}, worst_margin_by_unit=None)
+
+
 def _initial(reason=None):
     return dict(status="HOLD", reason=reason, verdict="UNKNOWN", not_audited_before=[],
                 cuts=[], frontier=None, verified_through=None, first_stop=None, first_evidence_gap=None,
                 first_verified_failure=None, history_evidence_status="INCOMPLETE",
                 verified_failures=[], later_observations=[], verified_rechecks=[], recheck_gaps=[],
                 recheck_evidence_status="NOT_SUPPLIED", verified_margins_by_unit={}, worst_margin_by_unit=None,
+                review_inventory=_review_unavailable(reason or "review_inventory_unavailable"),
                 authorizes_dispatch=False, authorizes_release=False)
 
 
 def _global_stop(result, reason):
     marker = dict(generation=None, sequence=None, status="UNVERIFIED", reason=reason)
-    return result | dict(reason=reason, first_stop=marker, first_evidence_gap=marker)
+    return result | dict(reason=reason, first_stop=marker, first_evidence_gap=marker,
+                         review_inventory=_review_unavailable(reason))
 
 
 def audit_workspace(workspace, *, expected_pin, evidence=None, recheck_authority=None):
@@ -577,6 +584,13 @@ def audit_workspace(workspace, *, expected_pin, evidence=None, recheck_authority
                     _project_rechecks(workspace, expected_pin, log, outcome, passed_originals, recheck_authority)
                 except _ERRORS:
                     outcome = _global_stop(result, "cut_evidence_invalid")
+                # Qualification inventory is an independent read, not a
+                # replacement for the existing strict history outcome.
+                try:
+                    from . import circuit_frontier_review as review
+                    outcome["review_inventory"] = review.compare(frames, doc, log)
+                except (ImportError, *_ERRORS):
+                    outcome["review_inventory"] = _review_unavailable("review_inventory_unverified")
     except _MixedDomainHistory:
         outcome = _global_stop(result, "mixed_domain_history_unsupported")
     except _ERRORS:

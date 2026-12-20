@@ -35,7 +35,8 @@ class _Fixture:
     planning_original = rebinding_fixture.ConfigurationRebindingTests.planning_original
     initial_original = rebinding_fixture.ConfigurationRebindingTests.initial_original
 
-    def __init__(self, test):
+    def __init__(self, test, *, zero_interval=False):
+        self.zero_interval = zero_interval
         self.addCleanup = test.addCleanup
         self.assertEqual = test.assertEqual
 
@@ -57,7 +58,7 @@ class _Fixture:
         rows = [channel | {"hard": False}]
         for name in (rule_id, "kept-floor"):
             rule = circuit | dict(rule_id=name, hard=True, require_match=not no_case,
-                                  interval={"lower": None, "upper": 500 if name == "kept-floor" else 450})
+                                  interval={"lower": 0 if self.zero_interval else None, "upper": 500 if name == "kept-floor" else 450})
             if no_case:
                 rule["selector"] = rule["selector"] | {"objects": ("case/test/absent",)}
             rows.append(rule)
@@ -89,8 +90,8 @@ class _Fixture:
 
 
 class WorkspaceCaseFrontierTests(TestCase):
-    def make(self, *, no_case=False):
-        fixture = _Fixture(self)
+    def make(self, *, no_case=False, zero_interval=False):
+        fixture = _Fixture(self, zero_interval=zero_interval)
         fixture.setUp()
         fixture.confirm()
         fixture.register(fixture.catalog_document(fixture.ws.recover(), "retired-floor"))
@@ -161,6 +162,154 @@ class WorkspaceCaseFrontierTests(TestCase):
         self.assertEqual(next(row["input_hash"] for row in baseline["required"] if row["scope"] == scope("kept-floor")),
                          next(row["input_hash"] for row in last["required"] if row["scope"] == scope("kept-floor")))
 
+    def test_distinct_full_and_hot_delta_replay_and_precise_first_missing_scope(self):
+        fixture, _, current, _, bundle = self.make()
+        result = self.run_cold(fixture, current, bundle)
+        review = result["review_inventory"]
+        self.assertEqual(review["state"], "VERIFIED", review)
+        self.assertEqual(review["cut"]["workspace_pin"], current["pin"])
+        self.assertEqual([row["reason"] for row in review["not_compared"]],
+                         ["baseline_without_predecessor", "registration_for_next_commit"])
+        full, = review["full"]
+        delta, = review["incremental"]
+        self.assertEqual((full["source"], delta["source"]), ("WORKSPACE_STAGE_FULL", "SEALED_COMMITTED_REPLAY"))
+        self.assertEqual(full["items"], delta["items"])
+        self.assertEqual({(row["scope"], row["case"], row["coverage_state"]) for row in full["items"]},
+                         {(scope(name), CASE, "VERIFIED_PASS") for name in ("fresh-floor", "kept-floor")})
+        self.assertIsNone(full["worst_margin_by_unit"])
+        self.assertEqual(review, self.run_cold(fixture, current, bundle)["review_inventory"])
+
+        # Leave the after table and event hashes untouched. Omitting the real
+        # scope update is invisible to checks that copy COMMITTED.activations.
+        altered = deepcopy(bundle)
+        original = altered["cuts"][-1]["incremental"]
+        original["reconsider"] = [row for row in original["reconsider"] if row["scope"] != scope("fresh-floor")]
+        self.assertEqual(original["activations"], bundle["cuts"][-1]["incremental"]["activations"])
+        broken = self.run_cold(fixture, current, altered)["review_inventory"]
+        self.assertEqual((broken["state"], broken["reason"]), ("HOLD", "review_scope_missing"))
+        self.assertEqual({key: broken["first_difference"][key] for key in
+                          ("workspace_pin", "sequence", "domain", "scope", "case", "field")},
+                         dict(workspace_pin=current["pin"], sequence=2, domain="logical",
+                              scope=scope("fresh-floor"), case=CASE, field="replayed_activations"))
+        self.assertNotEqual(broken["full"][0]["items"], broken["incremental"][0]["items"])
+        self.assertTrue(broken["first_difference"]["full_value"]["present"])
+        self.assertEqual(broken["first_difference"]["full_value"]["source"], "WORKSPACE_STAGE_FULL")
+        self.assertEqual(broken["first_difference"]["incremental_value"],
+                         dict(source="SEALED_COMMITTED_REPLAY", present=False))
+
+    def test_first_difference_keeps_both_proven_values_but_never_discloses_an_original(self):
+        fixture, _, current, _, bundle = self.make()
+
+        def difference(change):
+            copied = deepcopy(bundle)
+            actual = copied["cuts"][-1]["incremental"]
+            fresh, = [row for row in actual["reconsider"] if row["scope"] == scope("fresh-floor")]
+            change(actual, fresh)
+            return self.run_cold(fixture, current, copied)["review_inventory"]["first_difference"]
+
+        exact = difference(lambda actual, row: row.update(unit="ns"))
+        self.assertEqual(exact["field"], "replayed_activations.unit")
+        self.assertEqual((exact["full_value"]["value"], exact["incremental_value"]["value"]), ("us", "ns"))
+        self.assertNotEqual(exact["full_value"]["sha256"], exact["incremental_value"]["sha256"])
+
+        private = "fixture:retained-sensitive-original-that-must-not-be-echoed"
+        summarized = difference(lambda actual, row: row.update(source=private))
+        self.assertEqual(summarized["field"], "replayed_activations.source")
+        self.assertNotIn(private, canonical(summarized))
+        self.assertNotIn("value", summarized["incremental_value"])
+        self.assertEqual(summarized["incremental_value"]["sha256"], digest(private))
+
+        effect = difference(lambda actual, row: actual["observe_ids"].append("not-an-authored-object"))
+        self.assertEqual(effect["field"], "observe_ids")
+        self.assertEqual(effect["full_value"]["source"], "WORKSPACE_EVENT_RECOMPUTATION")
+        self.assertEqual(effect["incremental_value"]["source"], "SEALED_COMMITTED.observe_ids")
+        self.assertNotIn("not-an-authored-object", canonical(effect))
+        self.assertEqual(effect["incremental_value"]["size"], effect["full_value"]["size"] + 1)
+
+        binding = difference(lambda actual, row: actual.update(event_id="1" * 64))
+        self.assertEqual(binding["reason"], "review_incremental_cut_binding_mismatch")
+        self.assertEqual((binding["full_value"], binding["incremental_value"]), (None, None))
+
+    def test_public_scalar_fields_are_typed_and_unrecognized_keys_are_never_echoed(self):
+        fixture, _, current, _, bundle = self.make(zero_interval=True)
+
+        def difference(change):
+            packet = deepcopy(bundle)
+            actual = packet["cuts"][-1]["incremental"]
+            row, = [item for item in actual["reconsider"] if item["scope"] == scope("fresh-floor")]
+            change(actual, row)
+            review = self.run_cold(fixture, current, packet)["review_inventory"]
+            self.assertEqual(review["state"], "HOLD")
+            return review["first_difference"]
+
+        zero = difference(lambda actual, row: row["interval"].update(lower=-7))
+        self.assertEqual(zero["field"], "replayed_activations.interval.lower")
+        self.assertEqual((zero["full_value"]["value"], zero["incremental_value"]["value"]), (0, -7))
+        nullable = difference(lambda actual, row: row["interval"].update(lower=None))
+        self.assertEqual(nullable["incremental_value"]["kind"], "null")
+        self.assertIsNone(nullable["incremental_value"]["value"])
+        absent = difference(lambda actual, row: row["interval"].pop("lower"))
+        self.assertEqual(absent["incremental_value"], dict(source="SEALED_COMMITTED_REPLAY", present=False))
+        out_of_range = difference(lambda actual, row: row["interval"].update(lower=1 << 40))
+        self.assertNotIn("value", out_of_range["incremental_value"])
+        wrong_type = difference(lambda actual, row: row["interval"].update(lower=True))
+        self.assertNotIn("value", wrong_type["incremental_value"])
+
+        mode = difference(lambda actual, row: row.update(mode="sleep"))
+        self.assertEqual((mode["full_value"]["value"], mode["incremental_value"]["value"]), ("run", "sleep"))
+        for raw in (918273645, True, "run"):
+            hidden = difference(lambda actual, row: row.update(source=raw))
+            self.assertEqual(hidden["field"], "replayed_activations.source")
+            self.assertNotIn("value", hidden["incremental_value"])
+            self.assertEqual(hidden["incremental_value"]["sha256"], digest(raw))
+
+        shadow_key = "secret-prefix.interval.lower"
+        shadow = difference(lambda actual, row: row.update({shadow_key: -2345678}))
+        self.assertEqual(shadow["field"], "unrecognized_field")
+        self.assertEqual(shadow["field_key_sha256"], sha256(shadow_key.encode()).hexdigest())
+        self.assertNotIn(shadow_key, canonical(shadow))
+        self.assertEqual(shadow["full_value"], dict(source="WORKSPACE_STAGE_FULL", present=False))
+        self.assertNotIn("value", shadow["incremental_value"])
+
+        nested_key = "opaque-key.lower"
+        nested = difference(lambda actual, row: row["interval"].update({nested_key: -8}))
+        self.assertEqual(nested["field"], "unrecognized_field")
+        self.assertEqual(nested["field_key_sha256"], sha256(nested_key.encode()).hexdigest())
+        self.assertNotIn(nested_key, canonical(nested))
+        self.assertNotIn("value", nested["incremental_value"])
+
+        private_scope, private_object = "00-private-retained-name", "confidential-unverified-object"
+        unsupported = difference(lambda actual, row: actual["reconsider"].append(
+            row | dict(scope=private_scope, object_id=private_object)))
+        self.assertEqual(unsupported["reason"], "review_scope_extra")
+        self.assertNotIn(private_scope, canonical(unsupported))
+        self.assertNotIn(private_object, canonical(unsupported))
+        self.assertEqual(unsupported["scope_sha256"], sha256(private_scope.encode()).hexdigest())
+
+    def test_missing_commit_and_report_are_never_tolerated_as_registrations(self):
+        fixture, _, current, _, bundle = self.make()
+        for reason in ("review_cut_missing", "review_incremental_report_missing"):
+            changed = deepcopy(bundle)
+            if reason == "review_cut_missing":
+                changed["cuts"].pop()
+            else:
+                changed["cuts"][-1]["incremental"] = None
+            result = self.run_cold(fixture, current, changed)["review_inventory"]
+            self.assertEqual((result["state"], result["reason"]), ("HOLD", reason))
+            self.assertEqual(result["first_difference"]["workspace_pin"], current["pin"])
+            self.assertEqual({item["generation"] for item in result["not_compared"]}, {3, 4})
+            self.assertEqual(result["incremental"], [])
+
+    def test_review_failure_does_not_relax_or_replace_old_history(self):
+        from forgepcb import circuit_frontier_review as review
+        fixture, _, current, _, bundle = self.make()
+        with patch.object(review, "compare", side_effect=ValueError("review exceeds bound")):
+            result = self.run_cold(fixture, current, bundle)
+        self.assertEqual((result["status"], result["history_evidence_status"]), ("VERIFIED_HISTORY", "COMPLETE"))
+        self.assertEqual(result["frontier"]["workspace_pin"], current["pin"])
+        self.assertEqual((result["review_inventory"]["state"], result["review_inventory"]["reason"]),
+                         ("HOLD", "review_inventory_unverified"))
+
     def test_fixed_authority_and_real_transaction_gap_do_not_report_coverage(self):
         fixture, _, current, _, bundle = self.make()
         grant = audit.Authority(current["origin"], current["pin"], sha256(canonical(bundle).encode()).hexdigest())
@@ -224,6 +373,8 @@ class WorkspaceCaseFrontierTests(TestCase):
         value = self.run_cold(fixture, current, bundle)
         self.assertEqual((value["reason"], value["frontier"]["generation"]), ("no_required_circuit_coverage", 3))
         self.assertEqual(value["cuts"][-1]["required"], [])
+        self.assertEqual((value["review_inventory"]["state"], value["review_inventory"]["reason"]),
+                         ("HOLD", "review_required_inventory_empty"))
 
     def make_margin(self, margins):
         from forgepcb.receipts import CheckResult, Finding

@@ -122,7 +122,7 @@ def _frontier(args, workspace, origin, *, recheck_cut=None):
                          manual_required=requires_manual, _timing_store_identity=timing_identity)
 
 
-def _finding(args, workspace, origin):
+def _finding(args, workspace, origin, *, review=False):
     if not all((args.local, args.ledger, args.artifacts, args.finding_index, args.finding_control)):
         return _blocked("finding_external_checkpoint_or_originals_missing")
     from .circuit_session import _open_ledger, load_local
@@ -134,7 +134,8 @@ def _finding(args, workspace, origin):
     ledger, _ = _open_ledger(args.ledger, budget, write=False, create=False, allow_missing=False)
     return read_issued_history(workspace, ledger, args.artifacts.resolve(strict=True),
                                args.finding_index.resolve(strict=True),
-                               control_path=control, expected_origin=origin, expected_pin=args.pin, include_cut=True)
+                               control_path=control, expected_origin=origin, expected_pin=args.pin, include_cut=True,
+                               **({"include_recheck_proof": True} if review else {}))
 
 
 def _timing(args, workspace, _origin):
@@ -175,10 +176,14 @@ def _timing(args, workspace, _origin):
     edge = decode(Source, parse(_read(edge_file).decode("utf-8", errors="strict")))
     trusted = read_timing_input(args.frontier_timing_input, _read_input(owner_path, Owner),
                                (*observed_roles, owner_path, edge_file), forbidden)
+    timing_identity = _identity(trusted.authority.store_path)
     attested = verify_current_admission(
         workspace, authority=trusted.authority, expected_head=trusted.head, expected_pin=args.pin,
         clock=TimingClock(trusted.authority.clock_domain, trusted.as_of), anchor_source=source,
         edge_source=edge, edge_bytes=raw)
+    if _identity(trusted.authority.store_path) != timing_identity:
+        return projected | dict(state="HOLD", verdict="UNKNOWN",
+                                reason="timing_independent_control_file_moved", receipt=None)
     if attested.get("state") != "VERIFIED_CURRENT":
         return projected | dict(state="HOLD", verdict="UNKNOWN",
                                 reason=attested.get("reason") or "timing_hot_admission_unverified",
@@ -187,7 +192,10 @@ def _timing(args, workspace, _origin):
     if observation is None or attested.get("receipt") != projected.get("receipt"):
         return projected | dict(state="HOLD", verdict="UNKNOWN",
                                 reason="timing_hot_admission_result_mismatch", receipt=None)
-    return projected | dict(independent_edge_source=edge, independent_observation=observation.record_id)
+    return projected | dict(independent_edge_source=edge, independent_observation=observation.record_id,
+                            _review_timing_admission=observation,
+                            _review_timing_boundary=(trusted.authority.store_id, trusted.authority.clock_domain,
+                                                     trusted.head, trusted.as_of, timing_identity))
 
 
 def _manual_admission(timing, frontier, pin):
@@ -257,7 +265,7 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
     ledger, _ = _open_ledger(args.ledger, load_local(args.local).budget,
                              write=False, create=False, allow_missing=False)
     compare_cut = historical.get("trusted_cut")
-    results, receipts, current_cut = [], [], None
+    results, receipts, current_rc_originals, current_cut = [], [], [], None
     current_rc_complete = True
     for row in rows:
         request = from_activation(design.snapshot(), task.generation, full_input, row, **execution[row["check_id"]])
@@ -287,6 +295,7 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
             if item.target != target or type(item.result) is not CheckResult:
                 return held("current_rc_original_binding_mismatch", marks=results)
             receipts.append(item.result)  # duplicates remain visible to the full stage
+            current_rc_originals.append(item)
 
     timing_receipt = timing.get("receipt")
     manual = None
@@ -317,7 +326,8 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
     if manual is None:
         return held("current_manual_not_independently_admitted", stage=stage, marks=results)
     return dict(state="VERIFIED", gate="READY", reason=None, stage=stage, rc=results,
-                externally_verified_cut=current_cut, manual_admission=manual)
+                externally_verified_cut=current_cut, manual_admission=manual,
+                _review_rc_originals=tuple(current_rc_originals))
 
 
 def _wire_value(value):
@@ -349,7 +359,167 @@ def _database_files(args):
     return identities
 
 
-def _composed_cut(args, workspace, origin, parts, current):
+def _review_status(reason=None, *, closure=None):
+    return dict(state="ELIGIBLE" if reason is None else "HOLD", reason=reason,
+                read_only=True, authorizes_dispatch=False, authorizes_hardware=False,
+                authorizes_freeze=False, authorizes_release=False, closure=closure)
+
+
+def _without_review_internals(part):
+    return {key: value for key, value in part.items() if not key.startswith("_review_")}
+
+
+def _public_frontier(frontier):
+    """Never print one-sided failed incremental content as validated evidence."""
+    shown = frontier.copy()
+    shown.pop("_timing_store_identity", None)
+    archive = shown.get("history_at_seal")
+    if type(archive) is dict:
+        shown["history_at_seal"] = _public_frontier(archive)
+    compared = shown.get("review_inventory")
+    if type(compared) is not dict or compared.get("state") != "HOLD":
+        return shown
+    actual = compared.get("incremental")
+    if type(actual) is not list or not actual:
+        return shown
+    # Only the prefix through the last successfully matched cut can be shown.
+    # Any pending/unmatched input is described by the bounded first difference.
+    cut = compared.get("cut")
+    keys = ("workspace_pin", "generation", "sequence", "event_id")
+    prefix = []
+    if type(cut) is dict and all(key in cut for key in keys):
+        last = next((i for i, panel in enumerate(actual)
+                     if type(panel) is dict and all(panel.get(key) == cut[key] for key in keys)), None)
+        if last is not None:
+            prefix = actual[:last+1]
+    if len(prefix) != len(actual):
+        shown["review_inventory"] = compared | dict(
+            incremental=prefix, unmatched_incremental_withheld=True)
+    return shown
+
+
+def _review_closure(args, workspace, frontier, history, current, timing):
+    from .circuit_recheck_gate import review_closure
+
+    return review_closure(workspace, expected_pin=args.pin, frontier=frontier,
+                          history=history, current=current, timing=timing)
+
+
+def _review_inventory_complete(inventory, through):
+    """Require compared engineering cuts, not merely equal totals or empty tables."""
+    if (type(inventory) is not dict or inventory.get("state") != "VERIFIED"
+            or "first_difference" not in inventory or inventory["first_difference"] is not None
+            or type(inventory.get("full")) is not list or not inventory["full"]
+            or type(inventory.get("incremental")) is not list or not inventory["incremental"]
+            or type(inventory.get("not_compared")) is not list
+            or type(inventory.get("cut")) is not dict):
+        return False
+    cut_keys = ("workspace_pin", "generation", "sequence", "revision", "domain", "event_id")
+    if any(inventory["cut"].get(key) != through.get(key) for key in cut_keys[:4]):
+        return False
+    if (not all(type(panel) is dict for panel in (*inventory["full"], *inventory["incremental"]))
+            or len(inventory["full"]) != len(inventory["incremental"])):
+        return False
+    for actual, retained in zip(inventory["full"], inventory["incremental"]):
+        if (actual.get("source") != "WORKSPACE_STAGE_FULL"
+                or retained.get("source") != "SEALED_COMMITTED_REPLAY"
+                or any(actual.get(key) != retained.get(key) for key in cut_keys)
+                or type(actual.get("items")) is not list or not actual["items"]
+                or actual["items"] != retained.get("items")
+                or not _SHA256.fullmatch(retained.get("original_sha256") or "")):
+            return False
+    # One seed exists only because it has no engineering predecessor. Each
+    # other non-compared cut must name the next actual compared event/pin.
+    baseline, compared = [], {(row["workspace_pin"], row["event_id"]) for row in inventory["full"]}
+    for row in inventory["not_compared"]:
+        if type(row) is not dict:
+            return False
+        if row.get("reason") == "baseline_without_predecessor":
+            if type(row.get("full")) is not dict or not row["full"].get("items"):
+                return False
+            baseline.append(row["full"])
+        elif (row.get("reason") != "registration_for_next_commit"
+              or (row.get("next_commit_pin"), row.get("next_commit_event_id")) not in compared):
+            return False
+    if len(baseline) != 1 or any(inventory["full"][-1].get(key) != inventory["cut"].get(key) for key in cut_keys):
+        return False
+    def admitted_original(item, bounds):
+        if (type(item) is not dict or type(item.get("verified_margin")) is not int
+                or item.get("unit") not in bounds):
+            return False
+        verdict = {"VERIFIED_PASS": "PASS", "VERIFIED_FAILURE": "FAIL"}.get(item.get("coverage_state"))
+        rows = item.get("originals")
+        if verdict is None or type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict:
+            return False
+        original = rows[0]
+        return (original.get("coverage") == "COMPLETE" and original.get("verdict") == verdict
+                and original.get("input_hash") == item.get("input_hash")
+                and all(type(original.get(key)) is str and _SHA256.fullmatch(original[key])
+                        for key in ("record_id", "result_sha256", "input_hash")))
+
+    def covered_with_margin(panel):
+        items, bounds = panel.get("items"), panel.get("worst_margin_by_unit")
+        return (type(items) is list and bool(items) and type(bounds) is dict and bool(bounds)
+                and all(admitted_original(item, bounds) for item in items))
+
+    margins = inventory.get("worst_margin_by_unit")
+    return (type(margins) is dict and bool(margins)
+            and all(covered_with_margin(row) for row in (*baseline, *inventory["full"], *inventory["incremental"])))
+
+
+def _review_candidate(args, workspace, state, origin, parts, current):
+    frontier, finding, timing = (parts[name] for name in ("frontier", "finding", "timing"))
+    history_state = frontier.get("history_evidence_status")
+    if (frontier.get("frontier_provenance") != "INDEPENDENT_ISSUER_SEAL"
+            or history_state not in ("COMPLETE", "COMPLETE_WITH_FAILURES")
+            or "first_evidence_gap" not in frontier or frontier["first_evidence_gap"] is not None):
+        return _review_status("review_history_incomplete")
+    expected_history_status = "VERIFIED_HISTORY" if history_state == "COMPLETE" else "HOLD"
+    passed_through = frontier.get("verified_through")
+    if (frontier.get("status") != expected_history_status or type(passed_through) is not dict
+            or (passed_through.get("workspace_pin"), passed_through.get("generation"),
+                passed_through.get("sequence")) != (args.pin, state["task"].generation, len(state["events"]))):
+        return _review_status("review_historical_tail_unverified")
+    if not _review_inventory_complete(frontier.get("review_inventory"), passed_through):
+        return _review_status("review_full_and_incremental_inventory_unverified")
+    if (current.get("state") != "VERIFIED" or current.get("gate") != "READY"
+            or not current.get("_review_rc_originals")
+            or type(current.get("manual_admission")) is not dict
+            or timing.get("_review_timing_admission") is None
+            or timing.get("_review_timing_boundary") is None):
+        return _review_status("review_current_originals_unverified")
+    if finding.get("state") != "VERIFIED_HISTORY" or type(finding.get("open_findings")) not in (list, tuple):
+        return _review_status("review_findings_unverified")
+    try:
+        proof = _finding(args, workspace, origin, review=True)
+        if _wire_value(_without_review_internals(proof)) != _wire_value(finding):
+            return _review_status("review_independent_history_changed")
+        closure = _review_closure(args, workspace, frontier, proof, current, timing)
+        if (type(closure) is not dict or closure.get("state") != "VERIFIED"
+                or closure.get("unresolved") not in ([], ())):
+            reason = closure.get("reason") if type(closure) is dict else None
+            return _review_status(reason or "review_historical_closure_unverified", closure=closure)
+    except _INPUT_ERRORS:
+        return _review_status("review_independent_closure_unavailable")
+    # The cold closure auditor owns matching. The composition still checks
+    # that neither side's typed occurrence list dropped or double-used an item.
+    observed = closure.get("occurrences")
+    linked = closure.get("closed")
+    failures = frontier.get("verified_failures")
+    if (type(failures) is not list or type(observed) not in (tuple, list) or type(linked) not in (tuple, list)
+            or len(observed) != len(failures) or len(linked) != len(failures)
+            or any(type(row) is not dict or type(row.get("occurrence_id")) is not str or not row["occurrence_id"]
+                   for row in (*observed, *linked))):
+        return _review_status("review_failure_occurrences_not_exactly_covered", closure=closure)
+    source_set = {row["occurrence_id"] for row in observed}
+    if len(source_set) != len(observed) or source_set != {row["occurrence_id"] for row in linked}:
+        return _review_status("review_failure_occurrences_not_exactly_covered", closure=closure)
+    if finding["open_findings"]:
+        return _review_status("review_findings_still_open", closure=closure)
+    return _review_status(closure=closure)
+
+
+def _composed_cut(args, workspace, origin, parts, current, *, review=None):
     """Check the common cut at the end of a prospective positive composition."""
     from .circuit_session import _open_ledger, load_local
     cut = _wire_value(current.get("externally_verified_cut"))
@@ -363,11 +533,14 @@ def _composed_cut(args, workspace, origin, parts, current):
         ledger, _ = _open_ledger(args.ledger, load_local(args.local).budget,
                                  write=False, create=False, allow_missing=False)
         before = ledger.audit()
-        latest_finding = _finding(args, workspace, origin)
+        latest_finding = _finding(args, workspace, origin, **({"review": True} if review is not None else {}))
+        if review is not None and getattr(args, "frontier_timing_input", None) is None:
+            return "review_manual_control_cut_unverified"
         if getattr(args, "frontier_timing_input", None) is not None:
             final_frontier = _frontier(args, workspace, origin, recheck_cut=latest_finding.get("trusted_cut"))
             final_timing = _timing(args, workspace, origin)
-            if (final_frontier.get("status") != "VERIFIED_HISTORY"
+            expected_status = ("VERIFIED_HISTORY" if review is None else parts["frontier"].get("status"))
+            if (final_frontier.get("status") != expected_status
                     or final_frontier.get("issuer_head") != parts["frontier"].get("issuer_head")
                     or final_frontier.get("ledger_checkpoint") != checkpoint
                     or final_frontier.get("_timing_store_identity") != parts["frontier"].get("_timing_store_identity")
@@ -375,6 +548,28 @@ def _composed_cut(args, workspace, origin, parts, current):
                     or _manual_admission(final_timing, final_frontier, args.pin)
                        != current.get("manual_admission")):
                 return "shared_manual_or_frontier_cut_moved"
+            if review is not None:
+                # For the extra qualification reread the exact independent
+                # history, both inventories and every current original, not
+                # merely READY or the old history status.
+                if (_wire_value(final_frontier) != _wire_value(parts["frontier"])
+                        or _wire_value(_without_review_internals(latest_finding)) != _wire_value(parts["finding"])
+                        or _wire_value(final_timing) != _wire_value(parts["timing"])):
+                    return "review_same_cut_evidence_changed"
+                stable_state = workspace.recover(expected=args.pin)
+                final_current = _combined(args, workspace, stable_state, origin, latest_finding, final_timing,
+                                          frontier=final_frontier)
+                if _wire_value(final_current) != _wire_value(current):
+                    return "review_current_originals_changed"
+                closure = _review_closure(args, workspace, final_frontier, latest_finding, final_current, final_timing)
+                if _wire_value(closure) != _wire_value(review["closure"]):
+                    return "review_closure_changed"
+                # Check newer control epochs/admissions after the cross-checks.
+                # Keeping one stable ledger or file name is not enough when
+                # an authority can independently revoke or relink evidence.
+                if (_wire_value(_finding(args, workspace, origin, review=True)) != _wire_value(latest_finding)
+                        or _wire_value(_timing(args, workspace, origin)) != _wire_value(final_timing)):
+                    return "review_authority_changed_after_composition"
         if (latest_finding.get("state") != "VERIFIED_HISTORY"
                 or _wire_value(latest_finding.get("trusted_cut")) != cut
                 or before["checkpoint"] != checkpoint or ledger.audit() != before):
@@ -384,7 +579,7 @@ def _composed_cut(args, workspace, origin, parts, current):
     return None
 
 
-def command(args):
+def _command(args):
     try:
         if not _SHA256.fullmatch(args.pin):
             return _blocked("workspace_external_pin_invalid")
@@ -433,13 +628,29 @@ def command(args):
                 reason = "verified_historical_failures_retained"
             else:
                 reason = "si3_verified_inputs_incomplete"
-            end = workspace.recover(expected=args.pin)
+            try:
+                review = _review_candidate(args, workspace, start, origin, parts, current)
+            except _INPUT_ERRORS:
+                review = _review_status("review_inputs_unverified")
+            if review["state"] == "ELIGIBLE":
+                moved = (reason if eligible and reason is not None else
+                         _composed_cut(args, workspace, origin, parts, current, review=review))
+                if moved is not None:
+                    review = _review_status(moved)
+            try:
+                end = workspace.recover(expected=args.pin)
+            except WorkspacePinMismatch:
+                # Keep the existing strict result wording; distinguish a
+                # disqualified known move on the independent review lane.
+                return _blocked("workspace_origin_or_pin_unverified") | dict(
+                    review_eligibility=_review_status("review_workspace_head_moved"))
             try:
                 if _database_files(args) != identities:
                     return _blocked("shared_database_file_moved")
             except (OSError, ValueError):
                 return _blocked("shared_database_file_moved")
-            if end["pin"] != start["pin"] or end["task"].generation != start["task"].generation:
+            if (end["pin"], end["task"].generation, end.get("checkpoint")) != (
+                    start["pin"], start["task"].generation, start.get("checkpoint")):
                 return _blocked("workspace_head_moved")
     except _INPUT_ERRORS:
         return _blocked("workspace_origin_or_pin_unverified")
@@ -447,10 +658,19 @@ def command(args):
     # Positive composition means verified coverage and no open blocker on the
     # same pinned read; it never changes a gate, issues a receipt, or grants runs.
     complete = reason is None
-    parts["frontier"].pop("_timing_store_identity", None)
+    parts["frontier"] = _public_frontier(parts["frontier"])
+    parts["timing"] = _without_review_internals(parts["timing"])
+    current = _without_review_internals(current)
     state = "VERIFIED" if complete else "HOLD"
     return _wire_value(dict(state=state, status=state, verdict="UNKNOWN",
                             reason=reason,
                             pin=start["pin"], generation=start["task"].generation, parts=parts,
-                            current_full_rule_stage=current,
+                            current_full_rule_stage=current, review_eligibility=review,
                             authorizes_dispatch=False, authorizes_release=False))
+
+
+def command(args):
+    answer = _command(args)
+    if "review_eligibility" not in answer:
+        answer["review_eligibility"] = _review_status(answer["reason"])
+    return answer

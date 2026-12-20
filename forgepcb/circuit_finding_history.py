@@ -42,6 +42,53 @@ class Authority:
             raise ValueError("independent history authority is missing")
 
 
+@dataclass(frozen=True, repr=False)
+class ReviewOriginal:
+    """A literal admitted RC original at the independently checked history cut."""
+
+    job_id: str
+    workspace_pin: str
+    generation: int
+    revision: str
+    acceptance_order: int
+    domain: str
+    mode: str
+    check_id: str
+    checker_version: str
+    scope: str
+    roots: tuple[str, ...]
+    rule_id: str
+    object_id: str
+    unit: str
+    input_hash: str
+    result_sha256: str
+    coverage: str
+
+
+@dataclass(frozen=True, repr=False)
+class ReviewFailure:
+    finding_id: str
+    original: ReviewOriginal
+
+
+@dataclass(frozen=True, repr=False)
+class ReviewClosure:
+    failure: ReviewFailure
+    recheck: ReviewOriginal
+    repair_event_id: str
+
+
+def _review_original(original):
+    domain, check_id, scope, roots, mode = original["scope"]
+    rule, receipt = original["rule"], original["result"]
+    return ReviewOriginal(original["job"], original["summary"]["workspace_pin"],
+                          original["summary"]["task_generation"], receipt.revision,
+                          original["admission_order"], domain, mode, check_id, rule["validator_version"],
+                          scope, roots,
+                          rule["rule_id"], rule["object_id"], rule["unit"], receipt.input_hash,
+                          digest(asdict(receipt)), original["coverage"])
+
+
 def _load_bytes(path, expected, limit):
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode)
@@ -128,7 +175,8 @@ def _original(state, contexts, plans, rows, folder, record):
     assessment = assess_evidence(queue)
     return dict(job=job, scope=scope, summary=summary, result=queue, verdict=assessment.effective_verdict,
                 complete=assessment.coverage == "COMPLETE", generation=generation,
-                observed_generation=observed_generation, rule={k: v for k, v in rule.items() if k != "input_hash"},
+                observed_generation=observed_generation, admission_order=record["sequence"],
+                coverage=assessment.coverage, rule={k: v for k, v in rule.items() if k != "input_hash"},
                 snapshot=logical.snapshot(), facts=claim["facts"])
 
 
@@ -159,7 +207,7 @@ def _close(state, active, original_jobs, record, current):
     return issue | dict(rechecked_by=current["job"], repair_event_id=event.event_id)
 
 
-def _project(state, audit, index, folder):
+def _project(state, audit, index, folder, *, review=None):
     _exact_keys(index, "format origin workspace_pin ledger_checkpoint records")
     if ((index["format"], index["origin"], index["workspace_pin"], index["ledger_checkpoint"]) !=
             (FORMAT, state["origin"], state["pin"], audit["checkpoint"]) or type(index["records"]) is not list):
@@ -188,9 +236,16 @@ def _project(state, audit, index, folder):
             archive.append(dict(job_id=job, disposition=record["disposition"]))
             continue
         if record["recheck"] is not None:
-            closed.append(_close(state, active, original_jobs, record, current))
+            issue = _close(state, active, original_jobs, record, current)
+            closed.append(issue)
+            source = original_jobs[issue["source_job_id"]]
+            if review is not None and source["rule"]["hard"] is True:
+                review[1].append(ReviewClosure(ReviewFailure(issue["finding_id"], _review_original(source)),
+                                               _review_original(current), issue["repair_event_id"]))
         if current["verdict"] == "FAIL":
             for issue in current["result"].findings:
+                if review is not None and current["rule"]["hard"] is True:
+                    review[0].append(ReviewFailure(issue.finding_id, _review_original(current)))
                 key = current["scope"] + (issue.finding_id,)
                 active.setdefault(key, (dict(
                     finding_id=issue.finding_id, rule=issue.rule, objects=list(issue.objects), mode=issue.mode,
@@ -203,7 +258,8 @@ def _project(state, audit, index, folder):
     return [active[key][0] for key in sorted(active)], closed, archive
 
 
-def read_history(workspace, ledger, artifacts: Path, index_file: Path, *, authority: Authority):
+def read_history(workspace, ledger, artifacts: Path, index_file: Path, *,
+                 authority: Authority, include_recheck_proof=False):
     """Verify a complete externally pinned circuit cut, with zero execution effects.
 
     HOLD exposes no claim of absence or closure. VERIFIED_HISTORY is only an
@@ -224,7 +280,8 @@ def read_history(workspace, ledger, artifacts: Path, index_file: Path, *, author
                 or audit["checkpoint"] != authority.ledger_checkpoint):
             return result | dict(reason="issue_history_cut_unavailable")
         index = _load_bytes(index_file, authority.index_sha256, _MAX_INDEX_BYTES)
-        opened, closed, archived = _project(state, audit, index, artifacts.resolve(strict=True))
+        review = ([], []) if include_recheck_proof else None
+        opened, closed, archived = _project(state, audit, index, artifacts.resolve(strict=True), review=review)
         if workspace.recover(expected=authority.workspace_pin)["blockers"] or ledger.audit() != audit:
             return result | dict(reason="issue_history_cut_moved")
     except FileNotFoundError:
@@ -232,5 +289,8 @@ def read_history(workspace, ledger, artifacts: Path, index_file: Path, *, author
     except (AttributeError, IndexError, KeyError, OSError, OverflowError, RecursionError, RuntimeError,
             sqlite3.Error, StopIteration, TypeError, ValueError):
         return result
-    return result | dict(state="VERIFIED_HISTORY", reason=None, open_findings=opened,
-                         closed_findings=closed, archive=archived)
+    verified = result | dict(state="VERIFIED_HISTORY", reason=None, open_findings=opened,
+                             closed_findings=closed, archive=archived)
+    if review is not None:
+        verified |= dict(_review_rc_failures=tuple(review[0]), _review_rc_closures=tuple(review[1]))
+    return verified

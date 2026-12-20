@@ -147,7 +147,7 @@ class IssuedCut:
 
 
 def read_issued_history(workspace, ledger, artifacts, index_directory, *,
-                        control_path, expected_origin, expected_pin, include_cut=False):
+                        control_path, expected_origin, expected_pin, include_cut=False, include_recheck_proof=False):
     """Read a cut exclusively from an independently supplied, read-only control store."""
     try:
         if (type(ledger) is not Ledger or type(workspace) is not Workspace
@@ -170,7 +170,10 @@ def read_issued_history(workspace, ledger, artifacts, index_directory, *,
                 return _hold("issue_history_replica_alias")
         except FileNotFoundError:
             return _hold("issue_history_original_missing")
-        answer = read_history(workspace, ledger, archives, replica, authority=authority)
+        if include_recheck_proof and not include_cut:
+            return _hold("issue_history_review_requires_trusted_cut")
+        answer = read_history(workspace, ledger, archives, replica, authority=authority,
+                              include_recheck_proof=include_recheck_proof)
         with _transaction(control) as db:
             again = _binding(db, expected_origin, ledger)
             if dict(again) != dict(slot) or db.execute("SELECT 1 FROM attempts WHERE phase <> 'COMPLETE'").fetchone():
