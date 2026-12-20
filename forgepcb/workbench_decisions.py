@@ -224,11 +224,12 @@ class DecisionPage:
     periodic_actions = None
     reason_shelf = None
     continuation_controls = None
+    requested_status = None
 
     def __init__(self, app, pane, *, continuation_reader, direction_reader,
                  milestone_processing=None, periodic_processing=None, periodic_reader=None,
                  reason_shelf=False, anomaly_reader=None, continuation_authorize=None,
-                 current_request_reader=None):
+                 current_request_reader=None, current_request_status_reader=None):
         self.app = app
         self.anomaly_reader = anomaly_reader
         self.current_request_reader = current_request_reader
@@ -271,6 +272,11 @@ class DecisionPage:
             if callable(current_request_reader):
                 readers["requested"] = read_only["requested"] = self.read_current_request
             self.reason_shelf = ReasonShelf(self, pane, readers=readers, processing=processing, read_only=read_only)
+            if callable(current_request_reader) and current_request_status_reader is not None:
+                from .workbench_requested_status import RequestedStatusControls
+
+                self.requested_status = RequestedStatusControls.connect(
+                    self, self.reason_shelf, current_request_status_reader)
         self.reset()
 
     def _write(self, message, *, kind=None):
@@ -280,6 +286,8 @@ class DecisionPage:
         self._set_detail(f"{_ADVISORY}{notice}\n\n{message}", kind=kind)
 
     def _set_detail(self, text, *, kind):
+        if self.requested_status is not None and kind != "requested":
+            self.requested_status.clear()
         self._detail_kind = kind
         self.app._write(self.detail, text)
 
@@ -396,14 +404,12 @@ class DecisionPage:
         self._write(render(view))
         return view.state == "VERIFIED"
 
-    def read_current_request(self):
+    def _request_advice(self, service, snapshot):
         from .logical_direction_triggers import TriggerFollowup
         from .logical_requested import RequestedRead, RequestedSubject
+        from .logical_requested_status import selection_from
+        from .workbench_requested_status import RequestedAdvice
 
-        snapshot, service = self.app.snapshot, self.app.service
-        self._write("主动请求：读取中 · 尚未核。")
-        if snapshot is None or service is None or not self._check_window_pin(service, snapshot):
-            return False
         notice = "仍只读，不支持续签或记录处理。"
         try:
             observed = self.current_request_reader(service)
@@ -430,14 +436,33 @@ class DecisionPage:
                 text, visible = _decision_projection("direction", report.review, snapshot) if exact else ("", False)
             else:
                 text, visible = _trigger_projection(report, snapshot) if exact else ("", False)
+            if visible:
+                return RequestedAdvice(text, notice, subject, selection_from(observed) if versioned else None)
         except Exception:
-            text, visible = "", False
+            pass
+        return None
+
+    def _set_requested_detail(self, advice, status):
+        if advice is None:
+            message = "主动请求：未核。处理未核；请显式重读当前请求。"
+        else:
+            message = advice.text + "\n主动请求处理：" + status + "。" + advice.notice
+        self._set_detail(f"{_ADVISORY}\n\n{message}", kind="requested")
+
+    def read_current_request(self):
+        snapshot, service = self.app.snapshot, self.app.service
+        self._write("主动请求：读取中 · 尚未核。")
+        if snapshot is None or service is None or not self._check_window_pin(service, snapshot):
+            return False
+        advice = self._request_advice(service, snapshot)
         if not self._window_is(service, snapshot):
             return False
-        if not visible:
+        if advice is None:
             if not self._check_window_pin(service, snapshot):
                 return False
             self._write("主动请求：未核。处理未核；请单独核对当前宿主。")
             return False
-        self._write(text + "\n主动请求处理：未核。" + notice)
+        self._set_requested_detail(advice, "未核")
+        if self.requested_status is not None:
+            self.requested_status.bind(service, snapshot, advice)
         return True
