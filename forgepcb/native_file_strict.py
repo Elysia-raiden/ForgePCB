@@ -633,7 +633,7 @@ def _saved_clearance(report):
             continue
         issue = _bounded_projection(row, default_input="saved_clearance",
                                     next_step="review_original_saved_copper_and_applicable_clearance_rule")
-        for key in ("objects", "measured_mil", "required_mil", "margin_mil", "precision", "exact",
+        for key in ("objects", "measured_mil", "required_mil", "margin_mil", "margin_sign", "precision", "exact",
                     "actual_mil", "source"):
             if row.get(key) is not None:
                 issue[key] = row[key]
@@ -643,6 +643,42 @@ def _saved_clearance(report):
     if not issues and state != "MATCH":
         issues.append(_issue("UNVERIFIED", "supported_saved_clearance_scope_unverified", input="saved_clearance",
                              next_step="review_original_saved_copper_and_applicable_clearance_rule"))
+    return dict(scope, **_result(state, issues))
+
+
+def _saved_copper_path(report):
+    raw, blocked = _native_checks(report, "saved_copper_path")
+    scope = dict(scope="one_independently_declared_saved_bare_copper_terminal_pair",
+                 outside_scope=("clearance", "drc", "assembly", "signal_integrity", "manufacturing"),
+                 terminal_evidence={"state": "UNVERIFIED"},
+                 copper_path={"state": "UNKNOWN", "evaluated": False})
+    if blocked is not None:
+        return dict(scope, **blocked)
+    terminal = raw.get("terminal_evidence", {})
+    scope["terminal_evidence"].update({key: terminal[key] for key in ("state", "source", "terminals") if key in terminal})
+    scope["copper_path"] = raw.get("copper_path", scope["copper_path"])
+    if raw.get("coverage") is not None:
+        scope["coverage"] = raw["coverage"]
+    for field in ("possible_contacts", "incompatible_contacts"):
+        items = raw.get(field, ())
+        if items:
+            scope[field] = dict(total=len(items), items=tuple(items[:_LIMIT]), omitted=max(0, len(items)-_LIMIT))
+    issues = []
+    for row in terminal.get("issues", ()):
+        step = ("select_same_cut_evidence" if row.get("input") == "evidence"
+                else "select_independently_retained_same_cut_copper_terminals")
+        issue = _bounded_projection(row, default_input="copper_terminals", next_step=step)
+        if row.get("expected_location") is not None:
+            issue["expected_location"] = row["expected_location"]
+        issues.append(issue)
+    issues.extend(_bounded_projection(row, default_input="saved_copper_path",
+                                      next_step="review_saved_copper_sources_and_contact_coverage")
+                  for row in raw.get("issues", ()))
+    path_state = scope["copper_path"]["state"]
+    state = {"CONNECTED": "MATCH", "DISCONNECTED": "MISMATCH"}.get(path_state, "UNVERIFIED")
+    if not issues and state != "MATCH":
+        issues.append(_issue("UNVERIFIED", "supported_saved_copper_path_scope_unverified", input="saved_copper_path",
+                             next_step="review_saved_copper_sources_and_contact_coverage"))
     return dict(scope, **_result(state, issues))
 
 
@@ -665,7 +701,8 @@ _CHECKS = {"dual-netlist": (_dual_netlist, _PAIR_PATHS),
            "rectangular-copper": (_rectangle_copper, ("evidence_path", "board_outline_path")),
            "layer-thickness": (_layer_thickness, ("evidence_path",)),
            "clearance-inputs": (_clearance_inputs, ("evidence_path", "board_outline_path")),
-           "saved-clearance": (_saved_clearance, ("evidence_path", "board_outline_path", "clearance_rules_path"))}
+           "saved-clearance": (_saved_clearance, ("evidence_path", "board_outline_path", "clearance_rules_path")),
+           "saved-copper-path": (_saved_copper_path, ("evidence_path", "copper_terminals_path"))}
 DOMAINS = tuple(_CHECKS)
 _DOMAIN_ORDER = {domain: index for index, domain in enumerate(DOMAINS)}
 
@@ -707,7 +744,8 @@ def inspect(files, *, required, identity_path=None, **evidence_paths):
                                                    crosscheck_pads="endpoint-pad-crosscheck" in selected,
                                                    layer_thickness="layer-thickness" in selected,
                                                    clearance_inputs="clearance-inputs" in selected,
-                                                   saved_clearance="saved-clearance" in selected, **paths))
+                                                   saved_clearance="saved-clearance" in selected,
+                                                   saved_copper_path="saved-copper-path" in selected, **paths))
     return record(observed, required=selected)
 
 

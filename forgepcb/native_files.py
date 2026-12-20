@@ -409,6 +409,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      pad_compare: tuple[str, ...] = (), crosscheck_pads: bool = False,
                      layer_thickness: bool = False, clearance_inputs: bool = False, saved_clearance: bool = False,
                      board_outline_path: Path | None = None, clearance_rules_path: Path | None = None,
+                     saved_copper_path: bool = False, copper_terminals_path: Path | None = None,
                      verification_report_path: Path | None = None, bom_path: Path | None = None,
                      positions_path: Path | None = None, assembly_bom_path: Path | None = None,
                      assembly_positions_path: Path | None = None) -> NativeFilesReport:
@@ -427,9 +428,11 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
     pads_requested = embedded_pads or bool(pad_compare) or crosscheck_pads
     optional_slots = {"board_outline": board_outline_path if embedded_pads or pad_compare or clearance_inputs or saved_clearance else None,
                       "verification_report": verification_report_path if assembly_tables or table_poses else None,
-                      "clearance_rules": clearance_rules_path if saved_clearance else None}
+                      "clearance_rules": clearance_rules_path if saved_clearance else None,
+                      "copper_terminals": copper_terminals_path if saved_copper_path else None}
     if (evidence_path is None and not any(evidence_slots.values()) and
-            not (assembly_tables or table_poses or pads_requested or layer_thickness or clearance_inputs or saved_clearance)):
+            not (assembly_tables or table_poses or pads_requested or layer_thickness
+                 or clearance_inputs or saved_clearance or saved_copper_path)):
         report = inspect(files, expected=expected)
     else:
         stored, unavailable = {}, []
@@ -454,6 +457,9 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
         table_input_gaps = {}
         optional_input_gaps = {}
 
+        def optional_limit(role):
+            return _RECORD_LIMIT if role == "copper_terminals" else _FILE_LIMIT
+
         def capture_optional_inputs():
             # An aliased optional witness is not a valid second source, but
             # it cannot revoke the distinct already selected common original.
@@ -462,20 +468,20 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                 if path is None:
                     continue
                 try:
-                    found[role] = _aux_source(path, limit=_FILE_LIMIT, suffix=".json")
+                    found[role] = _aux_source(path, limit=optional_limit(role), suffix=".json")
                 except _ERRORS:
                     unavailable.append(role)
             occupied = {retained[2][2], *(asset[2][2] for asset in stored.values())}
-            # New optional rules cannot steal an existing independent board or
-            # report original when the same physical file is selected twice.
-            # The historical behavior among the original optional roles stays
-            # fail-closed; simply adding the rule role does not revoke them.
-            if "clearance_rules" in found:
-                _, name, stamp = found["clearance_rules"]
-                if stamp[2] in {src[2][2] for role, src in found.items() if role != "clearance_rules"}:
-                    optional_input_gaps["clearance_rules"] = ("optional_consumer_source_alias",
-                                                              f"clearance_rules/{name}")
-                    del found["clearance_rules"]
+            # A new optional role cannot take another explicitly selected
+            # original away from an older domain, in either flag order.
+            lower_priority = ("copper_terminals", "clearance_rules")
+            for role in lower_priority:
+                if role not in found:
+                    continue
+                _, name, stamp = found[role]
+                if any(stamp[2] == asset[2][2] for other, asset in found.items() if other != role):
+                    optional_input_gaps[role] = ("optional_consumer_source_alias", f"{role}/{name}")
+                    del found[role]
             counts = Counter(stamp[2] for _, _, stamp in found.values())
             disjoint = {}
             for role, (root, name, stamp) in found.items():
@@ -483,23 +489,24 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     optional_input_gaps[role] = ("optional_consumer_source_alias", f"{role}/{name}")
                 else:
                     disjoint[role] = (root, name, stamp)
-            if (sum(stamp[3] for _, _, stamp in disjoint.values()) +
-                    sum(asset[2][3] for asset in stored.values()) > _SET_LIMIT and "clearance_rules" in disjoint):
-                _, name, _ = disjoint.pop("clearance_rules")
-                optional_input_gaps["clearance_rules"] = ("optional_consumer_capture_budget_exceeded",
-                                                          f"clearance_rules/{name}")
+            for role in lower_priority:
+                if (role in disjoint and sum(stamp[3] for _, _, stamp in disjoint.values())
+                        + sum(asset[2][3] for asset in stored.values()) > _SET_LIMIT):
+                    _, name, _ = disjoint.pop(role)
+                    optional_input_gaps[role] = ("optional_consumer_capture_budget_exceeded", f"{role}/{name}")
             if (sum(stamp[3] for _, _, stamp in disjoint.values()) +
                     sum(asset[2][3] for asset in stored.values()) > _SET_LIMIT):
                 for role, (_, name, _) in disjoint.items():
                     optional_input_gaps[role] = ("optional_consumer_capture_budget_exceeded", f"{role}/{name}")
                 disjoint.clear()
             for role, (root, name, stamp) in disjoint.items():
+                limit = optional_limit(role)
                 try:
-                    payload = _selected_bytes(root, name, stamp, limit=_FILE_LIMIT)
+                    payload = _selected_bytes(root, name, stamp, limit=limit)
                 except _ERRORS:
                     raise _Stop("consumer_input_drifted", role,
                                 next_step="reopen_same_complete_file_set") from None
-                stored[role] = root, name, stamp, payload, _FILE_LIMIT
+                stored[role] = root, name, stamp, payload, limit
 
         def load_tables(allowed_roles):
             nonlocal table_cache
@@ -548,7 +555,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                 capture_optional_inputs()
                 scope_inputs = {
                     role: (f"{role}/{asset[1]}", asset[3])
-                    for role, asset in stored.items() if role not in {"evidence", "board_outline", "clearance_rules"}
+                    for role, asset in stored.items()
+                    if role not in {"evidence", "board_outline", "clearance_rules", "copper_terminals"}
                 }
                 scopes = native_file_consumers.project(
                     snapshot, native_fingerprint=snapshot.observed_fingerprint,
@@ -585,6 +593,16 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     scopes["saved_clearance"] = native_file_consumers.project_saved_clearance(
                         snapshot, raw=evidence_raw, outline=source, rule=original,
                         rule_gap=optional_input_gaps.get("clearance_rules"))
+            if saved_copper_path:
+                terminal = stored.get("copper_terminals")
+                original = None if terminal is None else (f"copper_terminals/{terminal[1]}", terminal[3])
+                gap = optional_input_gaps.get("copper_terminals")
+                if gap is None and "copper_terminals" in unavailable:
+                    gap = ("copper_terminal_input_unavailable", f"copper_terminals/{Path(copper_terminals_path).name}")
+                evidence_gap = ("explicit_consumer_evidence_unavailable"
+                                if evidence_path is not None and evidence_raw is None else None)
+                scopes["saved_copper_path"] = native_file_consumers.project_saved_copper_path(
+                    snapshot, raw=evidence_raw, terminal=original, terminal_gap=gap, evidence_gap=evidence_gap)
             report_gap = optional_input_gaps.get("verification_report")
             if report_gap is not None:
                 table_input_gaps["verification_report"] = report_gap

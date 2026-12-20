@@ -5,6 +5,7 @@ The exact native file-set reader owns the pre/post observation fence. No
 consumer here opens a path, starts a client or grants a write/release action.
 """
 
+from dataclasses import asdict
 from hashlib import sha256
 import json
 import re
@@ -18,7 +19,7 @@ _FORMAT = "forgepcb.native-files-consumer-evidence/1"
 _KEYS = {"format", "project_id", "revision", "native_fingerprint", "editor",
          "frame", "pin_inventory", "netlists", "assembly_intent"}
 _POSE_KEYS = {"pose_observation", "pose_reference"}
-_TABLE_KEYS = {"verification_report", "board_outline", "clearance_rules"}
+_TABLE_KEYS = {"verification_report", "board_outline", "clearance_rules", "copper_terminals"}
 _FRAME_KEYS = {"origin_nm", "x_basis", "y_basis", "observed_face"}
 _SOURCE_KEYS = {"source_id", "sha256"}
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -329,3 +330,73 @@ def project_saved_clearance(snapshot, *, raw, outline, rule, rule_gap):
     evaluated = result.get("evaluated", False)
     return dict(result, rule_evidence=proof,
                 clearance_check=dict(state=result["state"] if evaluated else "UNVERIFIED", evaluated=evaluated))
+
+
+def project_saved_copper_path(snapshot, *, raw, terminal, terminal_gap, evidence_gap=None):
+    """Bind one external terminal pair, then analyze only the same saved bytes."""
+    def stop(code, *, input="copper_terminals", file=None):
+        return dict(terminal_evidence=dict(state="UNVERIFIED", issues=(
+                    dict(state="UNVERIFIED", code=code, input=input, file=file),)),
+                    copper_path=dict(state="UNKNOWN", evaluated=False), issues=())
+
+    if evidence_gap is not None:
+        return stop(evidence_gap, input="evidence")
+    if terminal_gap is not None:
+        return stop(terminal_gap[0], file=terminal_gap[1])
+    if terminal is None:
+        return stop("independent_copper_terminal_pair_missing")
+    location, data = terminal
+    try:
+        identity, evidence = _held_scope(raw, snapshot)
+    except _ERRORS:
+        return stop("copper_terminal_evidence_scope_unverified", input="evidence")
+    try:
+        source, expected = _source(evidence.get("copper_terminals"))
+    except _ERRORS:
+        return stop("copper_terminal_independent_binding_required", file=location)
+    from .native_file_expected_terminals import PinnedExpectedTerminalPair, TerminalSource, read_expected_pair
+
+    competing = []
+    for descriptor in (*_competing_originals(evidence), evidence.get("clearance_rules")):
+        try:
+            other_source, other_sha = _source(descriptor)
+        except _ERRORS:
+            continue
+        competing.append(TerminalSource(other_source, None, other_sha))
+    pair, proof = read_expected_pair(snapshot, supplied=PinnedExpectedTerminalPair(
+        source, location, data, expected, identity.project_id, identity.revision,
+        snapshot.observed_fingerprint, snapshot.pcb.document_id), competing_sources=tuple(competing))
+    if pair is None:
+        return dict(terminal_evidence=proof, copper_path=dict(state="UNKNOWN", evaluated=False), issues=())
+
+    from .native_file_copper_paths import analyze_pair, capture
+
+    read = capture(snapshot)
+    start, end = pair
+    analyzed = analyze_pair(read, start_pad_net_id=start.pad_net_source.object_id,
+                            end_pad_net_id=end.pad_net_source.object_id)
+    state = analyzed["state"]
+    coverage = read.report.get("coverage", {})
+    issues = list(analyzed["issues"])
+    witness, evaluated = analyzed.get("witness", ()), analyzed.get("evaluated") is True
+    if (not evaluated or (state == "CONNECTED" and not witness)
+            or (state == "DISCONNECTED" and coverage.get("complete") is not True)):
+        state = "UNKNOWN"
+    # Report only bounded, actual candidate-contact locations from this pair's
+    # traversal. No full graph, no suggestion that a possible contact is a path.
+    possible = set((analyzed.get("path") or {}).get("possible_only_edges", ()))
+    possible_contacts = tuple(row for row in read.report.get("contacts", ())
+                              if row["relation"] == "TANGENT" and row["edge"] in possible)
+    if state == "DISCONNECTED":
+        issues.append(dict(state="MISMATCH", code="EXPECTED_SAVED_COPPER_PATH_DISCONNECTED",
+                           input="saved_copper_path", location=asdict(start.pad_net_source),
+                           related=(asdict(end.pad_net_source),)))
+    elif state == "UNKNOWN":
+        issues.append(dict(state="UNVERIFIED", code="SAVED_COPPER_PATH_COVERAGE_OR_CONTACT_UNVERIFIED",
+                           input="saved_copper_path", location=asdict(start.pad_net_source),
+                           related=(asdict(end.pad_net_source),)))
+    result = dict(state=state, evaluated=evaluated)
+    if state == "CONNECTED":
+        result["witness"] = witness
+    return dict(terminal_evidence=proof, copper_path=result, coverage=coverage, issues=issues,
+                possible_contacts=possible_contacts, incompatible_contacts=read.report.get("incompatible_contacts", ()))

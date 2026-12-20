@@ -379,8 +379,11 @@ def _comparison(input_name, code, reason, measure, required, objects, *, equal=F
                 objects=[obj.public() for obj in objects],
                 comparison="EXACT_VALUE" if equal else "MINIMUM_NO_TOUCH" if no_touch else "MINIMUM",
                 measured_mil=measured, required_mil=required_text,
-                margin_mil=margin, precision=dict(places=12, measured_exact=measured_exact,
-                                                 required_exact=required_exact, margin_exact=margin_exact),
+                # Direction comes from the exact relation, not rounded text
+                # or the verdict (equality and no-touch have different rules).
+                margin_mil=margin, margin_sign=ordering,
+                precision=dict(places=12, measured_exact=measured_exact,
+                               required_exact=required_exact, margin_exact=margin_exact),
                 exact=dict(measure.expression(), required_mil=str(required), margin=delta.expression()))
 
 

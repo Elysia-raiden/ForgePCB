@@ -174,7 +174,8 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
                               "pose_observation", "pose_reference")}
         identity_path = None if args.identity is None else args.identity[0]
         if getattr(args, "require", None):
-            for name in ("verification_report", "bom", "positions", "assembly_bom", "assembly_positions", "board_outline", "clearance_rules"):
+            for name in ("verification_report", "bom", "positions", "assembly_bom", "assembly_positions",
+                         "board_outline", "clearance_rules", "copper_terminals"):
                 paths[name + "_path"] = (getattr(args, name) or [None])[0]
             from . import native_file_strict
             return native_file_strict.inspect(files, required=args.require, identity_path=identity_path, **paths)
@@ -283,6 +284,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     n.add_argument("--board-outline", action="append", type=Path, help="可选独立留存板框，不能替代厚度或工艺证据")
     n.add_argument("--clearance-rules", action="append", type=Path,
                    help="仅 saved-clearance 使用的独立同版有限净距规则原件；摘要由 --evidence 提供")
+    n.add_argument("--copper-terminals", action="append", type=Path,
+                   help="仅 saved-copper-path 使用的独立同版端点对原件；摘要由 --evidence 提供")
     from .native_file_strict import DOMAINS
     n.add_argument("--require", action="append", choices=DOMAINS,
                    help="只核指定域，可重复：dual-netlist 比对两份独立网表；saved-endpoints 核已存端点与独立网表。"
@@ -291,7 +294,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                         "embedded-pads 核局部关联，endpoint-pad-crosscheck 交叉核对保存端点与嵌入焊盘；"
                         "board-frame 核独立板框，rectangular-copper 核受支持的矩形焊盘铜形，"
                         "layer-thickness 只核保存逐层记录；clearance-inputs 只读保存走线/通孔，净距不判。"
-                        "saved-clearance 只核所选支持图元的板边、铜间距和贯通孔尺寸，不判连通或 DRC。"
+                        "saved-clearance 只核所选支持图元的板边、铜间距和贯通孔尺寸，不判连通或 DRC；"
+                        "saved-copper-path 只核独立声明的一对端点之间保存的裸铜路径。"
                         "缺证或矛盾返回非零；默认仅观察")
     p = commands.add_parser("fabrication", help="从定时器候选版本导出并核对本地制造资料")
     p.add_argument("source", type=Path, help="timer 原生模式输出目录")
@@ -361,7 +365,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                          args.assembly_intent, args.pose_observation, args.pose_reference)
         table_args = (args.verification_report, args.bom, args.positions, args.assembly_bom,
                       args.assembly_positions)
-        if any(len(value or ()) > 1 for value in (*evidence_args, *table_args, args.board_outline, args.clearance_rules)):
+        if any(len(value or ()) > 1 for value in (*evidence_args, *table_args, args.board_outline,
+                                                   args.clearance_rules, args.copper_terminals)):
             parser.error("每种补充原件至多显式指定一次")
         if ({"assembly-tables", "saved-position-tables"}.intersection(args.require or ()) and any(table_args) and
                 (not args.identity or not args.evidence)):
@@ -371,6 +376,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
             parser.error("板框原件需同版 --identity 及 --evidence")
         if "saved-clearance" in (args.require or ()) and args.clearance_rules and (not args.identity or not args.evidence):
             parser.error("独立净距规则需同版 --identity 及 --evidence")
+        if "saved-copper-path" in (args.require or ()) and args.copper_terminals and (not args.identity or not args.evidence):
+            parser.error("独立铜路径端点需同版 --identity 及 --evidence")
         if (any(evidence_args) and not args.identity) or (any(evidence_args[1:]) and not args.evidence):
             parser.error("补充原件需同版 --identity 及 --evidence")
     if args.command == "config" and args.config_action == "seed" and args.draft_only:
