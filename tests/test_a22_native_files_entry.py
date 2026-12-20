@@ -160,18 +160,21 @@ class A22NativeFilesEntryTests(TestCase):
 
     def test_independent_identity_replacement_withholds_comparison_even_with_stable_native_bytes(self):
         f = self.scene
-        inspect = native.inspect
+        inspect = native._inspect
+        replacement_revision = "later-retained-revision"
 
-        def ordinary_record_replacement(files, *, expected):
-            result = inspect(files, expected=expected)
+        def ordinary_record_replacement(files, **kwargs):
+            result = inspect(files, **kwargs)
             restated = json.loads(f.retained_raw)
-            restated["revision"] = "later-retained-revision"
+            restated["revision"] = replacement_revision
             f.retained_path.write_text(project.canonical(restated), encoding="utf-8")
             return result
 
         native_before = {path.name: path.read_bytes() for path in (f.files.entry, *f.files.pages, f.files.pcb)}
-        with patch.object(native, "inspect", side_effect=ordinary_record_replacement):
+        with patch.object(native, "_inspect", side_effect=ordinary_record_replacement) as capture:
             held = native.inspect_retained(f.files, identity_path=f.retained_path)
+        capture.assert_called_once()
+        self.assertEqual(json.loads(f.retained_path.read_bytes())["revision"], replacement_revision)
         self.assertEqual((held.state, held.identity_state, held.expected_revision, held.files),
                          ("HOLD", "UNVERIFIED", None, ()))
         self.assertEqual(held.gaps[0].reason, "retained_identity_drifted")

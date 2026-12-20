@@ -415,11 +415,12 @@ def _captured_assets(capture):
     return tuple((root, row.relative_path, stamps[row.relative_path], row.data, _FILE_LIMIT) for row in rows)
 
 
-def _close_paired_cut(selected):
-    # Both versions were already captured before projection. Compare bytes of
-    # every admitted original and then repeat the stamp census: a change to one
-    # side during the other's closing read cannot survive on a stale result.
-    for stamps_only in (False, True):
+def _close_captured_inputs(selected, *, verify_payloads):
+    # Close every admitted original together. In a current-only cut each
+    # payload has already been reread by its local fence; only its final file
+    # stamp needs checking after the other inputs' reads. Paired cuts retain
+    # their shared closing byte read as well as this final stamp census.
+    for stamps_only in ((False, True) if verify_payloads else (True,)):
         for role, asset in selected:
             root, name, stamp, _, limit = asset
             try:
@@ -465,13 +466,13 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                       "copper_terminals": copper_terminals_path if saved_copper_path or saved_residual else None,
                       "residual_relation": residual_relation_path if saved_residual else None,
                       "residual_intent": residual_intent_path if saved_residual else None}
-    current_captures, parent_assets = [], ()
+    current_captures, parent_assets, stored = [], (), {}
     if (evidence_path is None and not any(evidence_slots.values()) and
             not (assembly_tables or table_poses or pads_requested or layer_thickness
                  or clearance_inputs or saved_clearance or saved_copper_path or saved_residual)):
-        report = inspect(files, expected=expected)
+        report, _ = _inspect(files, expected=expected, _observe_capture=current_captures.append)
     else:
-        stored, unavailable = {}, []
+        unavailable = []
         if evidence_path is None:
             unavailable.append("evidence")
         else:
@@ -752,18 +753,18 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
             return scopes
 
         report, _ = _inspect(files, expected=expected, _project=bounded_projection,
-                             _observe_capture=current_captures.append if saved_residual else None)
+                             _observe_capture=current_captures.append)
     try:
         if not _still_current(retained):
             raise ValueError
     except _ERRORS:
         return _withheld(True, NativeFilesGap("retained_identity_drifted", None, None,
                                              "reselect_independently_retained_identity"))
-    if report.state == "OBSERVED" and parent_assets:
+    if report.state == "OBSERVED":
         current_assets = (("identity", retained), *stored.items(),
                           *(("current_native_files", row) for row in _captured_assets(current_captures[0])))
         try:
-            _close_paired_cut((*current_assets, *parent_assets))
+            _close_captured_inputs((*current_assets, *parent_assets), verify_payloads=bool(parent_assets))
         except _Stop as failure:
             return _withheld(True, failure.gap)
     return report
