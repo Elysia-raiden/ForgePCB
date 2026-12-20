@@ -12,7 +12,7 @@ import re
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .configuration_service import ConfigurationService
+from .configuration_service import ConfigurationService, _anchor
 from .logical_continuation import Cut
 from .logical_direction_consumption import (
     Binding, _BOUND, _LABEL, _connect, _identity, _independent_path,
@@ -119,6 +119,47 @@ class PeriodicReceipt:
     version: int
     state: str
     reason: str
+
+
+@dataclass(frozen=True, repr=False)
+class PeriodicReceiptClue:
+    """In-process selector only; never a ticket or disclosure permission."""
+
+    ledger_id: str
+    item_sha: str
+    basis_sha: str
+    cut: Cut
+    version: int
+    ticket_sha: str
+    action: str
+    operation_id: str
+    _controller: object
+
+
+@dataclass(frozen=True, repr=False)
+class PeriodicReceiptRequest:
+    binding: PeriodicBinding
+    clue: PeriodicReceiptClue
+    subject: object  # Exact native PeriodicSubject, rechecked on the terminal read.
+
+
+@dataclass(frozen=True, repr=False)
+class PeriodicReceiptDisclosure:
+    request: PeriodicReceiptRequest
+    direction: object  # Fresh raw native PeriodicAccess on the same Workspace.
+    receipt_permitted: bool
+
+
+@dataclass(frozen=True)
+class PeriodicReceiptRead:
+    state: str
+    reason: str
+    receipt: PeriodicReceipt | None = None
+    clue: PeriodicReceiptClue | None = None
+    read_only: bool = True
+
+
+_RECEIPT_UNVERIFIED = PeriodicReceiptRead("UNVERIFIED", "periodic_original_receipt_unverified")
 
 
 @dataclass(frozen=True)
@@ -323,20 +364,128 @@ class PeriodicConsumption:
 
     authorize supplies an actual native raw PeriodicAccess. The preliminary
     permits lookup decides whether to keep checking. Only deliver, observing
-    both independent grants in a single coherent host read, can permit output
-    or a write. No default host and no cross-store atomicity are claimed.
+    both independent grants in a single coherent host read, can permit item
+    output or a write. A separate disclose_receipt callback is necessary to
+    read an original operation. No default host or cross-store atomicity.
     """
 
     def __init__(self, ref: PeriodicLedgerRef | None, *, binding: PeriodicBinding,
-                 originals: tuple[Path, ...], authorize, permits, deliver=None):
+                 originals: tuple[Path, ...], authorize, permits, deliver=None, disclose_receipt=None):
         if type(binding) is not PeriodicBinding or not callable(authorize) or not callable(permits):
             raise ValueError("independent native periodic and processing authorities required")
         self._ref, self._binding, self._originals = ref, binding, originals
         self._authorize, self._permits, self._deliver = authorize, permits, deliver
+        self._disclose_receipt = disclose_receipt
+        self._receipt_controller = object()
 
     def read(self, service: ConfigurationService) -> PeriodicView:
         """Pure read. Only the latest actually reviewed native window may act."""
         return self._operate(service, None, "READ", None)
+
+    def receipt_clue(self, ticket: PeriodicTicket, *, action: str,
+                     operation_id: str) -> PeriodicReceiptClue | None:
+        """Copy only a match for the attempted operation; do not query or authorize."""
+        if (type(self._ref) is not PeriodicLedgerRef or not _ticket_shape(ticket)
+                or ticket.ledger_id != self._ref.ledger_id
+                or (ticket.cut.project_id, ticket.cut.scope_sha256) != (
+                    self._binding.project.project_id, self._binding.project.scope_sha256)
+                or type(action) is not str or action not in _ACTIONS
+                or type(operation_id) is not str or _LABEL.fullmatch(operation_id) is None):
+            return None
+        return PeriodicReceiptClue(ticket.ledger_id, ticket.item_sha, ticket.basis_sha, ticket.cut,
+                                   ticket.version, digest(asdict(ticket)), action, operation_id,
+                                   self._receipt_controller)
+
+    def read_receipt(self, service: ConfigurationService, *, clue: PeriodicReceiptClue) -> PeriodicReceiptRead:
+        """Read one original same-cut receipt, never the item state or an action retry.
+
+        The host's dedicated callback is an independent, coherent observation
+        of both the current direction grant and this original receipt's
+        disclosure permission. It has the exact request but no found row.
+        Absence, ordinary refusal and moved evidence all remain unverified.
+        """
+        ref, binding, originals = self._ref, self._binding, self._originals
+        if (not callable(self._disclose_receipt) or type(clue) is not PeriodicReceiptClue
+                or clue._controller is not self._receipt_controller
+                or type(ref) is not PeriodicLedgerRef or ref.format != _FORMAT
+                or not isinstance(ref.path, Path) or not ref.path.is_absolute()
+                or type(ref.ledger_id) is not str or re.fullmatch(r"[0-9a-f]{32}", ref.ledger_id) is None
+                or type(service) is not ConfigurationService or service.workspace_origin != binding.project.workspace_origin
+                or clue.ledger_id != ref.ledger_id or type(clue.cut) is not Cut
+                or type(clue.version) is not int or not 0 <= clue.version <= _BOUND
+                or type(clue.action) is not str or clue.action not in _ACTIONS
+                or type(clue.operation_id) is not str or _LABEL.fullmatch(clue.operation_id) is None):
+            return _RECEIPT_UNVERIFIED
+        try:
+            from . import logical_direction_matters as native
+
+            authority = native.MatterAuthority(ref.ledger_id, binding.subject_id, binding.lineage_id)
+
+            def admitted(raw):
+                return (type(raw) is native.PeriodicAccess and type(raw.authority) is native.MatterAuthority
+                        and raw.authority == authority)
+
+            def current(store):
+                _custody(ref, service, binding, originals)
+                raw = self._authorize(store)
+                return raw if admitted(raw) else None
+
+            def ledger_head():
+                _custody(ref, service, binding, originals)
+                with closing(_connect(ref.path, "ro")) as ledger:
+                    ledger.execute("BEGIN")
+                    head = _metadata(ledger, ref, binding)
+                _custody(ref, service, binding, originals)
+                return head
+
+            _custody(ref, service, binding, originals)
+            with closing(_connect(ref.path, "ro")) as ledger:
+                ledger.execute("BEGIN")
+                tail, seal, items, operations = _replay(ledger, ref, binding)
+
+            first = native.read_periodic(service, authorize=current)
+            item = _live_item(native, ref, binding, first, authority, items)
+            if item is None:
+                return _RECEIPT_UNVERIFIED
+            original = replace(item.ticket, version=clue.version)
+            if self.receipt_clue(original, action=clue.action, operation_id=clue.operation_id) != clue:
+                return _RECEIPT_UNVERIFIED
+            request = PeriodicReceiptRequest(binding, clue, first.subject)
+            observations = 0
+
+            def paired(store, subject):
+                nonlocal observations
+                observations += 1
+                if observations != 1 or subject != first.subject or ledger_head() != (tail, seal):
+                    return None
+                decision = self._disclose_receipt(store, request)
+                if (type(decision) is not PeriodicReceiptDisclosure or decision.request != request
+                        or decision.receipt_permitted is not True or not admitted(decision.direction)):
+                    return None
+                # The independent host may have taken time to answer. Keep
+                # both custody checks tied to the same pinned live Workspace
+                # and original ledger snapshot, without claiming cross-store atomicity.
+                state = store.recover(expected=clue.cut.pin)
+                task, design = state["task"], state["inputs"].get("logical")
+                if (state["blockers"] or state["active_operation"] is not None or design is None
+                        or (state["origin"], state["pin"], state["checkpoint"], task.project_id,
+                            task.generation, task.mode, design.revision) != (
+                            binding.project.workspace_origin, clue.cut.pin, clue.cut.event_checkpoint,
+                            clue.cut.project_id, clue.cut.generation, binding.mode, clue.cut.revision)
+                        or ledger_head() != (tail, seal) or _anchor(service.origin_path) != state["origin"]):
+                    return None
+                return decision.direction
+
+            last = native.read_periodic(service, authorize=current, final_authorize=paired)
+            if observations != 1 or last != first:
+                return _RECEIPT_UNVERIFIED
+            row = operations.get(clue.operation_id)
+            if row is None or (row.item, row.basis, row.ticket, row.previous, row.action) != (
+                    clue.item_sha, clue.basis_sha, clue.ticket_sha, clue.version, clue.action):
+                return _RECEIPT_UNVERIFIED
+            return PeriodicReceiptRead("VERIFIED", "periodic_original_receipt_verified", row.receipt, clue)
+        except Exception:
+            return _RECEIPT_UNVERIFIED
 
     def act(self, service: ConfigurationService, *, expected: PeriodicTicket, action: str,
             operation_id: str) -> PeriodicActionResult:

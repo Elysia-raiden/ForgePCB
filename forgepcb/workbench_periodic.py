@@ -6,10 +6,11 @@ from uuid import uuid4
 from .logical_direction_matters import PeriodicBasisEvidence, PeriodicCoverage, PeriodicRead, PeriodicSubject
 from .logical_direction_triggers import PeriodicProgress
 from .logical_periodic_consumption import (
-    PeriodicActionResult, PeriodicConsumption, PeriodicItemView, PeriodicReceipt, PeriodicTicket, PeriodicView,
+    PeriodicActionResult, PeriodicConsumption, PeriodicItemView, PeriodicReceipt, PeriodicReceiptClue,
+    PeriodicReceiptRead, PeriodicTicket, PeriodicView,
 )
 from .workbench_decisions import _decision_projection, _stamp
-from .workbench_processing_display import ProcessingDisplayState, _ProcessingDisplay, _action_outcome
+from .workbench_processing_display import ProcessingDisplayState, _ProcessingDisplay, _RECEIPT_STATES, _action_outcome
 
 
 _STATES = {
@@ -147,6 +148,7 @@ class PeriodicActions(_ProcessingDisplay):
             raise TypeError("periodic reader must be an explicit host callback")
         self.page, self.controller, self.reader = page, controller, reader
         self._initialize_display()
+        self._receipt_clues = {}
         app = page.app
         panel = self.panel = app.ttk.Frame(pane, padding=(8, 2))
         panel.grid(row=3, column=0, sticky="ew")
@@ -168,6 +170,9 @@ class PeriodicActions(_ProcessingDisplay):
         self.record_button = app.ttk.Button(actions, name="record_periodic_processing",
                                             text="记录周期操作", command=self.act, state="disabled")
         self.record_button.pack(side="left", padx=(4, 0))
+        self.receipt_button = app.ttk.Button(panel, name="verify_periodic_original_receipt",
+                                             text="只读核对一笔原回执", command=self.verify_receipt, state="disabled")
+        self.receipt_button.grid(row=2, column=1, sticky="e")
         self.reset()
 
     def _clear_controls(self):
@@ -176,6 +181,7 @@ class PeriodicActions(_ProcessingDisplay):
         self.command.set("")
         self.picker.configure(values=(), state="disabled")
         self.record_button.configure(state="disabled")
+        self.receipt_button.configure(state="disabled")
         app = self.page.app
         self.read_button.configure(state="normal" if app.snapshot is not None and app.service is not None
                                    else "disabled")
@@ -241,6 +247,62 @@ class PeriodicActions(_ProcessingDisplay):
         labels = tuple(label for label, states in _ACTIONS.values() if item.state in states)
         self.picker.configure(values=labels, state="readonly" if labels else "disabled")
         self._present_current(service, item.ticket, item.state)
+        self._sync_receipt_button()
+
+    def _receipt_for_visible_item(self):
+        if self.bound is None:
+            return None
+        service, snapshot, item = self.bound
+        if not self.page._window_is(service, snapshot):
+            return None
+        group = self._operation_context(service, item.ticket)
+        # Keep original in-process order. Never substitute another item or
+        # retry an action because its reply is unknown.
+        return next(((op, clue) for op, clue in self._receipt_clues.items()
+                     if op in self._unconfirmed and op.context == group
+                     and clue.cut == item.ticket.cut and clue.item_sha == item.ticket.item_sha), None)
+
+    def _sync_receipt_button(self):
+        self.receipt_button.configure(state="normal" if self._receipt_for_visible_item() else "disabled")
+
+    def verify_receipt(self):
+        candidate = self._receipt_for_visible_item()
+        if candidate is None:
+            return False
+        operation, clue = candidate
+        service, snapshot, item = self.bound
+        if not self.page._check_window_pin(service, snapshot):
+            return False
+        epoch = self._display_epoch
+        try:
+            result = self.controller.read_receipt(service, clue=clue)
+        except (OSError, RuntimeError):
+            result = None
+        if not self._display_is(epoch, service, snapshot) or self._receipt_for_visible_item() != candidate:
+            return False
+        receipt = result.receipt if type(result) is PeriodicReceiptRead else None
+        if not (type(receipt) is PeriodicReceipt and result.state == "VERIFIED"
+                and result.read_only is True and result.clue == clue
+                and (receipt.operation_id, receipt.item_sha, receipt.state)
+                == (clue.operation_id, clue.item_sha, _RECEIPT_STATES[clue.action])
+                and type(receipt.version) is int and receipt.version > clue.version):
+            self.page._write("原操作回执：未核。不表示未记入；没有重送或记账。")
+            return False
+        self._receipt_clues.pop(operation, None)
+        self._unconfirmed.discard(operation)
+        if self.pending == (clue.action, clue.operation_id):
+            # The item displayed before the ambiguous action is not a fresh
+            # action binding. An explicit current read is needed for more actions.
+            self.bound = self.pending = None
+            self.command.set("")
+            self.picker.configure(values=(), state="disabled")
+            self.record_button.configure(state="disabled")
+            self.label.set("原回执已核；当前事项请显式重读。")
+        another = any(other.context == operation.context for other in self._unconfirmed)
+        self._present(replace(self.display_state, pending_reply=another))
+        self._sync_receipt_button()
+        self.page._write("本次只读查询：原操作已记入，不等于工程问题已解决。")
+        return True
 
     def act(self):
         selection = self._selection()
@@ -254,6 +316,7 @@ class PeriodicActions(_ProcessingDisplay):
             self.pending = (selection, "workbench-periodic-" + uuid4().hex)
         epoch, operation_id = self._display_epoch, self.pending[1]
         operation = self._operation(service, item.ticket, selection, operation_id)
+        clue = self.controller.receipt_clue(item.ticket, action=selection, operation_id=operation_id)
         try:
             reply = self.controller.act(service, expected=item.ticket, action=selection, operation_id=operation_id)
         except (OSError, RuntimeError):
@@ -261,6 +324,10 @@ class PeriodicActions(_ProcessingDisplay):
         outcome = _action_outcome(reply, PeriodicActionResult, PeriodicReceipt, _REFUSALS,
                                   item.ticket, selection, operation_id)
         already_pending = self._observe_outcome(operation, outcome)
+        if outcome == "REPLY_UNCERTAIN" and type(clue) is PeriodicReceiptClue:
+            self._receipt_clues[operation] = clue
+        elif outcome == "RECORDED":
+            self._receipt_clues.pop(operation, None)
         if not self._display_is(epoch, service, snapshot):
             return
         if outcome == "RECORDED":
@@ -272,5 +339,6 @@ class PeriodicActions(_ProcessingDisplay):
             reason = "AUTHORITY_UNAVAILABLE" if reply.reason in _AUTHORITY_UNAVAILABLE else "READ_UNVERIFIED"
             self._not_verified(reason=reason, outcome="NONE" if already_pending else outcome)
         else:
-            self.label.set("周期处理结果未核：可重试同一操作，或重读。")
+            self.label.set("周期处理结果未核：可只读核对原回执，或重读当前事项。")
             self._present(replace(self.display_state, freshness="LAST_READ", pending_reply=True))
+            self._sync_receipt_button()
