@@ -173,6 +173,68 @@ def validate_files(files,circuit,geometry):
     return {"ports":terminals.saved(files[:-1],pins)}
 
 
+def _bound_saved_pages(root, landings, native_sha256):
+    from . import terminals
+
+    paths = tuple(root / page.path for page in landings)
+    expected_sha256 = {page.path: native_sha256[page.path] for page in landings}
+    return terminals.read_bound_pages(paths, root=root, bindings=landings, expected_sha256=expected_sha256)
+
+
+def validate_saved_pages(root, landings, circuit, geometry, *, native_sha256):
+    """Strict builder gate: declared tips vs saved lines and markers, not pin poses."""
+    from . import terminals
+
+    pins = terminals.expected(circuit, geometry)
+    pages = _bound_saved_pages(root, landings, native_sha256)
+    return {"ports": terminals.verify_bound_pages(pages, pins)}
+
+
+def review_saved_pages(root, landings, circuit, geometry, *, native_sha256, geometry_input=None):
+    """Read-only joint view. Refused terminals remain fatal in the separate builder gate."""
+    from . import terminals
+    from .project import digest
+
+    pins = terminals.expected(circuit, geometry)
+    pages = _bound_saved_pages(root, landings, native_sha256)
+    try:
+        ports = terminals.verify_bound_pages(pages, pins)
+    except ValueError as error:
+        # The template reader can refuse coverage or disagree; neither is
+        # an independently observed pin pose or a reopened net topology.
+        ports = {"status": "REFUSED", "diagnostic": str(error)[:400]}
+    cut = tuple((p.sheet, p.path, p.uuid, p.sha256) for p in pages)
+    output = {"ports": ports, "ports_scope": "declared_pin_tips_vs_saved_lines_and_markers",
+              "observed_page_cut_sha256": digest(cut), "declaration_project_revision": "UNVERIFIED",
+              "saved_pin_pose": "UNKNOWN", "reopened_connectivity": "UNKNOWN", "visual_state": "UNKNOWN"}
+    if geometry_input is not None:
+        from dataclasses import asdict
+        from .native_schematic_geometry import project as project_geometry
+
+        result = project_geometry(pages, supplied=geometry_input)
+        limit = 4
+        findings = []
+        for item in result.findings[:limit]:
+            finding, sources = item.finding, item.native_sources
+            findings.append({"rule": finding.rule, "margin": finding.margin, "unit": finding.unit,
+                             "sources": tuple(asdict(source) for source in sources[:limit]),
+                             "source_total": len(sources), "source_omitted": max(0, len(sources)-limit)})
+        output["geometry"] = {
+            "state": result.state,
+            "pages": tuple({"sheet": p.sheet, "path": p.path, "uuid": p.uuid,
+                            "sha256": p.sha256, "binding_basis": p.binding_basis,
+                            "lines": len(p.lines), "groups": len(p.groups), "markers": len(p.markers)}
+                           for p in result.pages),
+            "findings": {"total": len(result.findings), "omitted": max(0, len(result.findings)-limit),
+                         "items": tuple(findings)},
+            "gaps": {"total": len(result.gaps), "omitted": max(0, len(result.gaps)-limit),
+                     "items": tuple({"code": gap.code, "path": gap.path,
+                                     "source": None if gap.source is None else asdict(gap.source)}
+                                    for gap in result.gaps[:limit])},
+        }
+    return output
+
+
 def emission(circuit):
     """沿用样例的全局身份和页内通道，锁定对象以机械约束为准。"""
     core = emit.Page(1, (
@@ -206,8 +268,8 @@ def build(args, export):
     rules = grid.Rules(step=5, clearance=6, diameter=24, drill=12, tight_bounds=True)
     spec["pcb"]["rules"] = dict(minTrack=8,edge=rules.edge,clearance=rules.clearance)
     report = builder.build(args,export,circuit,spec,widths,rules,wire,verify_parts,
-                           validate_files,emit_plan=emission(circuit),require_wire_sheets=True,
-                           escape={"U1":11},via_cost=520000)
+                           emit_plan=emission(circuit),require_wire_sheets=True,
+                           validate_saved_pages=validate_saved_pages,escape={"U1":11},via_cost=520000)
     report.update(status="PASS",scope="controller_candidate",manufacturing="UNKNOWN",
                   firmware=circuit["assignment"]["firmware"],mechanical=circuit["mechanical"])
     builder.save(args.out/"board.json",report)

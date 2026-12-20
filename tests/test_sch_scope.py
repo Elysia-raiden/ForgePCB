@@ -312,6 +312,13 @@ class SchematicScopeTests(unittest.TestCase):
 class KnownSchematicPaths(unittest.TestCase):
     @unittest.skipUnless(gate.NODE, "需要 Node 验证实际原生脚本的创建/保存")
     def test_real_control_wire_ports_flags_and_graphics_survive_both_modes(self):
+        self.check_real_control_scope(borrow_managed=False)
+
+    @unittest.skipUnless(gate.NODE, "需要 Node 验证实际原生脚本的创建/保存")
+    def test_real_control_scope_rejects_borrowed_managed_device_before_copy_in_both_modes(self):
+        self.check_real_control_scope(borrow_managed=True)
+
+    def check_real_control_scope(self, *, borrow_managed):
         h35 = wire_scope.WireScopeTests()
         h35.setUp()
         self.addCleanup(h35.doCleanups)
@@ -351,10 +358,19 @@ class KnownSchematicPaths(unittest.TestCase):
                             doc.append(native("ATTR", "pin-label", dict(parentId=component+"-pin-native",
                                                                           key="Pin Name", value="P1")))
                             doc.extend(graphics())
-                            current_ref = next(b for h,b in doc if h["type"] == "ATTR" and b["key"] == "Device")
+                            local_device = f"control-independent-device-{n}"
+                            if borrow_managed:
+                                # Reproduce the old fixture's extra claim on a real planned instance.
+                                current_ref = next(b for h,b in doc if h["type"] == "ATTR" and b["key"] == "Device")
+                                local_device = current_ref["value"]
+                            else:
+                                docs.append([
+                                    (dict(type="DOCHEAD", ticket=1), dict(docType="DEVICE", uuid=local_device)),
+                                    native("META", "META", dict(attributes=dict(Name="Independent drawing device"))),
+                                ])
                             doc.append(native("COMPONENT", "explicit-local", dict(x=300, y=380, attrs={})))
                             doc.append(native("ATTR", "device-local", dict(
-                                parentId="explicit-local", key="Device", value=current_ref["value"])))
+                                parentId="explicit-local", key="Device", value=local_device)))
                             lib = [(dict(type="DOCHEAD", ticket=1), dict(docType="SYMBOL", uuid="symbol-lib")),
                                    native("ELE_PLACEHOLDER", "symbol-placeholder", dict(key="within library"))]
                             if deferred:
@@ -379,7 +395,25 @@ class KnownSchematicPaths(unittest.TestCase):
                     with h35.producer(geometry=h35.geometry, report=gate.record_report, node=True,
                                       wire_fn=control.wire) as proof:
                         with patch.object(emit, "materialize_with_pages", side_effect=prove):
-                            report = h35.finish(h35.build(proof[0], deferred=deferred, required=True), deferred)
+                            if borrow_managed:
+                                with (patch.object(emit.shutil, "copytree", wraps=emit.shutil.copytree) as copy,
+                                      patch.object(case, "client", wraps=case.client) as client,
+                                      self.assertRaisesRegex(ValueError,
+                                          r"DEVICE 保全 UNKNOWN.*受管 UUID device:uid-1 应属页 s-a\.esch2"
+                                          r".*实际冲突宿主 s-a\.esch2.*实例 explicit-local")):
+                                    h35.build(proof[0], deferred=deferred, required=True)
+                                copy.assert_not_called()
+                                client.assert_not_called()
+                            else:
+                                report = h35.finish(h35.build(proof[0], deferred=deferred, required=True), deferred)
+                if borrow_managed:
+                    self.assertEqual(proof[1], ["geometry", "wire", "plan", "report"])
+                    self.assertEqual(proof[2], [])
+                    self.assertEqual(len(stage_proof), 1)
+                    self.assertEqual(*stage_proof[0])
+                    self.assertFalse(case.final.exists())
+                    self.assertEqual(list(case.out.iterdir()), [])
+                    continue
                 self.assertEqual(proof[2], ["create", "save"])
                 self.assertEqual(len(stage_proof), 1)
                 self.assertEqual(*stage_proof[0])
@@ -400,6 +434,15 @@ class KnownSchematicPaths(unittest.TestCase):
                                         if h["type"] == "TEXT"))
                     self.assertTrue(any(d[0][1]["docType"] == "SYMBOL" and d[1][0]["type"] == "ELE_PLACEHOLDER"
                                         for d in docs))
+                    local_device = f"control-independent-device-{n}"
+                    local, = [b for h,b in page(docs) if h["type"] == "COMPONENT" and h["id"] == "explicit-local"]
+                    reference, = [b for h,b in page(docs) if h["type"] == "ATTR" and h["id"] == "device-local"]
+                    self.assertEqual((local["x"], local["y"], local["attrs"]), (300, 380, {}))
+                    self.assertEqual((reference["parentId"], reference["key"], reference["value"]),
+                                     ("explicit-local", "Device", local_device))
+                    library, = [d for d in docs if d[0][1]["uuid"] == local_device]
+                    self.assertEqual(library[0][1]["docType"], "DEVICE")
+                    self.assertEqual(library[1][1]["attributes"]["Name"], "Independent drawing device")
                 case.tables()
                 self.assertEqual(set(fabrication.assembly(case.out, case.result())),
                                  {"assembly-bom.tsv", "assembly-positions.tsv"})

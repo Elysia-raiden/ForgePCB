@@ -605,7 +605,7 @@ def _preflight_materialize(stage, dest, circuit, emit_plan, outline):
 
 def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
              *, emit_plan, constraints=None, two_sided_smd=False, ground_target=None, _page_landings=None,
-             _symbol_plan=None, _wire_pages=None, verify_pcb_preflight=False):
+             _symbol_plan=None, _wire_pages=None, verify_pcb_preflight=False, validate_saved_pages=None):
     if type(verify_pcb_preflight) is not bool:
         raise ValueError("板面预检选项必须为布尔值")
     dimensions = ("width", "height")
@@ -693,6 +693,11 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
     saved = verify_board(files[-1], design, widths)
     if validate_files:
         saved.update(validate_files(files, circuit, geometry))
+    saved_page_snapshot = None
+    if validate_saved_pages is not None:
+        saved_page_snapshot = project.snapshot(dest)
+        saved.update(validate_saved_pages(dest, tuple(landings), circuit, geometry,
+                                          native_sha256=dict(saved_page_snapshot)))
     report = {"geometry": physical, "rules_mil": asdict(rules), "expanded": expanded,
             "elements": elements, "documents": summaries, "saved": saved,
             "generated_ground_fills": generated_ground_fills,
@@ -704,6 +709,8 @@ def generate(args, tmp, circuit, design, widths, rules, wire, validate_files, ro
         report["symbol_source"] = _symbol_plan.report()
     if verify_pcb_preflight:
         report["pcb_preflight"] = pcb_admission
+    if saved_page_snapshot is not None:
+        report["_saved_page_snapshot"] = saved_page_snapshot
     return report
 
 
@@ -847,7 +854,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
           footprint_review=None, two_sided_smd=False, pose_reader=None,
           ground_evidence_reader=None, ground_trust=None, defer_ground=False, ground_target=None,
           verify_symbol_source=False, symbol_review=None, require_wire_sheets=False,
-          verify_pcb_preflight=False, **route_options):
+          verify_pcb_preflight=False, validate_saved_pages=None, **route_options):
     """显式双面模式需装配意向、带原生身份/铜层的几何和保存位姿/焊盘证据。
 
     双面封装的 footprint.pads 使用独立的 [字符串脚号, dx, dy, 宽, 高]；
@@ -866,6 +873,7 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
     交付前重读生成落点的实际原理图，按已冻结的逻辑页、路径、原生身份及成员核对。
     verify_symbol_source 与独立预固定的 symbol_review 同时选择，仅核布线前单元符号局部接点。
     require_wire_sheets=True 要求整个独立清单具有放置及真实几何页；False 不撤销已有独立页声明。
+    validate_saved_pages 仅对显式选择的检查器提供实际保存目录和冻结页落点；旧 validate_files 不变。
     verify_pcb_preflight=True 显式核对原生板面 stage 和实际物化版本，默认关闭；
     SUPPORTED 仅指受支持的静态表示，不授权写入或取代保存/重开和装配验收。
     旧入口继续仅支持顶面，不因存在底面数据或路由能力而推断装配权限。
@@ -874,6 +882,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         raise ValueError("板面预检选项必须为布尔值")
     if type(require_wire_sheets) is not bool:
         raise ValueError("逐页布线投影要求必须为布尔值")
+    if validate_saved_pages is not None and not callable(validate_saved_pages):
+        raise ValueError("保存原理图页检查器必须显式可调用")
     if type(two_sided_smd) is not bool or (pose_reader is not None and (
             not two_sided_smd or not callable(pose_reader))):
         raise ValueError("双面能力和可选位姿读回必须显式且受支持")
@@ -919,7 +929,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         report = generate(args, tmp, circuit, design, widths, rules, wire, validate_files, route_options,
                           emit_plan=emit_plan, constraints=constraints, two_sided_smd=two_sided_smd,
                           ground_target=ground_target, _page_landings=captured_pages, _symbol_plan=checked_symbol,
-                          _wire_pages=wire_pages, verify_pcb_preflight=verify_pcb_preflight)
+                          _wire_pages=wire_pages, verify_pcb_preflight=verify_pcb_preflight,
+                          validate_saved_pages=validate_saved_pages)
         page_landings = tuple(captured_pages)
         # 从实际生成输入读回，后续不与回调共享可变对象。
         generated = json.loads((tmp/"design.json").read_bytes(), object_pairs_hook=nets.unique_object)
@@ -930,6 +941,8 @@ def build(args, export, circuit, design, widths, rules, wire, verify_parts,
         design = generated
         native_project = tmp/"project"
         frozen = project.snapshot(native_project)
+        if validate_saved_pages is not None and report.pop("_saved_page_snapshot") != frozen:
+            raise ValueError("保存原理图页核对后工程版本发生变化")
         project.validate(native_project, frozen)
         source = project.digest(frozen)
         export_options = {"ground_target": ground_target.wire()} if ground_target is not None else {}
