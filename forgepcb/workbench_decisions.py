@@ -214,12 +214,15 @@ class DecisionPage:
     milestone_actions = None
     periodic_actions = None
     reason_shelf = None
+    continuation_controls = None
 
     def __init__(self, app, pane, *, continuation_reader, direction_reader,
                  milestone_processing=None, periodic_processing=None, periodic_reader=None,
-                 reason_shelf=False, anomaly_reader=None):
+                 reason_shelf=False, anomaly_reader=None, continuation_authorize=None,
+                 current_request_reader=None):
         self.app = app
         self.anomaly_reader = anomaly_reader
+        self.current_request_reader = current_request_reader
         self.readers = {"continuation": continuation_reader, "direction": direction_reader}
         pane.rowconfigure(0, weight=0)
         pane.rowconfigure(1, weight=1)
@@ -242,7 +245,11 @@ class DecisionPage:
             from .workbench_periodic import PeriodicActions
 
             self.periodic_actions = PeriodicActions(self, pane, periodic_processing, reader=periodic_reader)
-        if reason_shelf or callable(anomaly_reader):
+        if callable(continuation_authorize):
+            from .workbench_continuation_controls import ContinuationControls
+
+            self.continuation_controls = ContinuationControls(self, pane, continuation_authorize)
+        if reason_shelf or callable(anomaly_reader) or callable(current_request_reader):
             from .workbench_reasons import ReasonShelf
 
             processing = {kind: actions for kind, actions in (
@@ -252,12 +259,19 @@ class DecisionPage:
             read_only = {}
             if callable(anomaly_reader):
                 readers["anomaly"] = read_only["anomaly"] = self.read_anomaly
+            if callable(current_request_reader):
+                readers["requested"] = read_only["requested"] = self.read_current_request
             self.reason_shelf = ReasonShelf(self, pane, readers=readers, processing=processing, read_only=read_only)
         self.reset()
 
     def _write(self, message, *, kind=None):
+        if self.continuation_controls is not None:
+            self.continuation_controls.hide()
         notice = f"\n\n{_CONSUMPTION}" if kind == "direction" else ""
         self.app._write(self.detail, f"{_ADVISORY}{notice}\n\n{message}")
+
+    def _reader_configured(self, kind):
+        return callable(self.readers[kind]) or (kind == "continuation" and self.continuation_controls is not None)
 
     def reset(self):
         if self.milestone_actions is not None:
@@ -269,11 +283,11 @@ class DecisionPage:
         snapshot = self.app.snapshot
         for key, button in self.buttons.items():
             button.configure(state="normal" if snapshot is not None and self.app.service is not None
-                             and callable(self.readers[key]) else "disabled")
+                             and self._reader_configured(key) else "disabled")
         title = self.app.snapshot_unavailable or ("请从可信宿主显式读取本版接续或建议。" if snapshot
                                                   else "先打开逻辑工作区。")
         lines = [title]
-        lines.extend(f"{name}：{'已接读取入口；尚未读取' if callable(self.readers[key]) else '未接独立来源 · 未核'}"
+        lines.extend(f"{name}：{'已接读取入口；尚未读取' if self._reader_configured(key) else '未接独立来源 · 未核'}"
                      for key, name in _NAMES.items())
         self._write("\n".join(lines))
 
@@ -302,6 +316,11 @@ class DecisionPage:
         return self._window_is(service, snapshot)
 
     def read(self, kind):
+        if self.reason_shelf is not None:
+            self.reason_shelf.leave()
+        if kind == "continuation" and self.continuation_controls is not None:
+            self.continuation_controls.summary()
+            return
         app = self.app
         snapshot, service = app.snapshot, app.service
         reader = self.readers[kind]
@@ -351,3 +370,26 @@ class DecisionPage:
             return False
         self._write(render(view))
         return view.state == "VERIFIED"
+
+    def read_current_request(self):
+        from .logical_direction_triggers import TriggerFollowup
+
+        snapshot, service = self.app.snapshot, self.app.service
+        self._write("主动请求：读取中 · 尚未核。")
+        if snapshot is None or service is None or not self._check_window_pin(service, snapshot):
+            return False
+        try:
+            observed = self.current_request_reader(service)
+            exact = (type(observed) is TriggerFollowup and observed.periodic is None and observed.progress_cut is None
+                     and type(observed.review.causes) is tuple and bool(observed.review.causes)
+                     and all(row.kinds == ("REQUESTED",) for row in observed.review.causes))
+            text, visible = _trigger_projection(observed, snapshot) if exact else ("", False)
+        except Exception:
+            text, visible = "", False
+        if not self._window_is(service, snapshot):
+            return False
+        if not visible or observed.state != "CURRENT":
+            self._write("主动请求：未核。处理未核；请单独核对当前宿主。")
+            return False
+        self._write(text + "\n主动请求处理：未核。仍只读，不支持续签或记录处理。")
+        return True

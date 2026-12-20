@@ -19,6 +19,7 @@ def add_parser(commands):
                           ("facts", "按同一切点查询有范围的最小证据链"),
                           ("results", "在可信宿主许可下只读 SI3 结果"),
                           ("anomaly", "在可信宿主许可下只读异常复核"),
+                          ("continuation", "在可信宿主许可下只读同版任务接续"),
                           ("changes", "按独立尾针和范围拉取已提交的配置变化"),
                           ("replace-task", "按父针登记独立任务包的新代次"),
                           ("commit-logical", "提交经独立审批的完整逻辑目标")):
@@ -29,7 +30,7 @@ def add_parser(commands):
             parser.add_argument("--bundle", type=Path, required=True, help="{task, logical} JSON")
         if action in ("preview", "confirm"):
             parser.add_argument("--draft", type=Path, required=True, help="候选配置 JSON")
-        if action in ("seed", "preview", "confirm", "show", "query", "facts", "results", "anomaly", "changes",
+        if action in ("seed", "preview", "confirm", "show", "query", "facts", "results", "anomaly", "continuation", "changes",
                       "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action not in ("show", "preview"), help="可信工作区尾针")
         if action == "show":
@@ -49,6 +50,10 @@ def add_parser(commands):
             parser.add_argument("--check-id", help="详情检查 ID；与 scope、mode 一并指定")
             parser.add_argument("--scope", help="精确范围")
             parser.add_argument("--mode", help="精确工况")
+        if action == "continuation":
+            parser.add_argument("--section", choices=("goals", "locks", "attention", "targets"), help="显式展开一类详情")
+            parser.add_argument("--view-anchor", help="同版概览返回的对照标识，不是授权")
+            parser.add_argument("--page", type=int, help="零起算详情页")
         if action == "facts":
             from .logical_object_facts_cli import add_facts_arguments
             add_facts_arguments(parser)
@@ -83,7 +88,7 @@ def _init(args):
     return ConfigurationService.initialize(args.db, args.origin, _read_json(args.bundle))
 
 
-def command(args, *, si3_authorize=None, anomaly_authorize=None):
+def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
     from .event_inputs import LogicalDesign
     from .transaction_inputs import Approval, TaskPackage, decode
 
@@ -96,6 +101,9 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None):
     if action == "anomaly":
         from .workbench_anomaly_entry import command
         return command(args, authorize=anomaly_authorize)
+    if action == "continuation":
+        from .workbench_continuation_controls import command
+        return command(args, authorize=continuation_authorize)
     if action == "facts":
         from .logical_object_facts_cli import run_facts
         return run_facts(args)

@@ -119,7 +119,7 @@ def export(args):
         return report | evidence
 
 
-def _workbench(args, *, si3_authorize=None, anomaly_authorize=None):
+def _workbench(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
     from .configuration_service import ConfigurationService
     from .workbench_gui import launch
 
@@ -139,11 +139,13 @@ def _workbench(args, *, si3_authorize=None, anomaly_authorize=None):
     if anomaly_authorize is not None:
         from .workbench_anomaly import hosted_anomaly_reader
         options["anomaly_reader"] = hosted_anomaly_reader(authorize=anomaly_authorize)
+    if continuation_authorize is not None:
+        options["continuation_authorize"] = continuation_authorize
     launch(open_service=open_service, initial=initial, open_initial=open_initial, **options)
     return {"status": "OK"}
 
 
-def execute(args, *, si3_authorize=None, anomaly_authorize=None):
+def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
     if args.command == "control":
         from . import control
         return control.build(args,export)
@@ -151,12 +153,14 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None):
         from . import resources
         return resources.command(args)
     if args.command == "workbench":
-        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize))
+        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize),
+                                     ("continuation_authorize", continuation_authorize))
                   if v is not None}
         return _workbench(args, **grants)
     if args.command == "config":
         from . import configuration_cli
-        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize))
+        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize),
+                                     ("continuation_authorize", continuation_authorize))
                   if v is not None}
         return configuration_cli.command(args, **grants)
     if args.command == "circuit":
@@ -208,7 +212,7 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None):
     raise ValueError("未知命令")
 
 
-def main(argv=None, *, si3_authorize=None, anomaly_authorize=None):
+def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
     from . import circuit_cli, configuration_cli
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -308,7 +312,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None):
                 if measure and any(inputs) and all(p.is_file() for p in inputs if p) else None)
         if hasattr(args, "state") and args.state.suffix != ".forgepcb":
             raise ValueError("本地检查点文件必须使用 .forgepcb 扩展名")
-        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize))
+        grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize),
+                                     ("continuation_authorize", continuation_authorize))
                   if v is not None}
         data = execute(args, **grants)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error,
@@ -323,6 +328,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None):
     else:
         config_refused = args.command == "config" and (data.get("can_confirm") is False
                           or (args.config_action == "facts" and data.get("status") == "HOLD")
+                          or (args.config_action == "continuation"
+                              and data.get("status") in {"HOLD", "UNVERIFIED"})
                           or (args.config_action == "results"
                               and data.get("status") in {"HOLD", "UNVERIFIED"}))
         if args.command == "circuit":

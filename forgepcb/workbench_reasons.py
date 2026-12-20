@@ -74,19 +74,30 @@ class ReasonShelf:
         selected = selection[0] if len(selection) == 1 and selection[0] in _LABELS else None
         if selected == self.selected:
             return
-        old = self.processing.get(self.selected)
-        if old is not None:
-            # Keep the last visible summary, not an actionable ticket from
-            # a different reason. Reselecting requires a fresh explicit read.
-            summary = self.items.item(self.selected, "values")
-            old.reset()
-            self.items.item(self.selected, values=summary)
+        self._clear_binding()
         self.selected = selected
         self._controls()
         if selected is None:
             self.page._write("请选择一个原因。")
         else:
             self.page._write(f"{_LABELS[selected]}：请显式读取当前切点。")
+
+    def _clear_binding(self):
+        old = self.processing.get(self.selected)
+        if old is not None:
+            # Keep the last visible summary, not an actionable ticket.
+            summary = self.items.item(self.selected, "values")
+            old.reset()
+            self.items.item(self.selected, values=summary)
+
+    def leave(self):
+        """Outside the list, previous reason controls are no longer active."""
+        self._clear_binding()
+        self.selected = None
+        active = self.items.selection()
+        if active:
+            self.items.selection_remove(*active)
+        self._controls()
 
     def read(self):
         self._selected()
