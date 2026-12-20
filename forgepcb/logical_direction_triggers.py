@@ -154,7 +154,7 @@ def _requested(registration, cut):
     return p05.Cause("REQUESTED", "request/" + request_id, registration.source.sha256, cut["pin"])
 
 
-def _periodic(registration, allowed, state, cut):
+def _periodic_history(registration, allowed, state, cut):
     doc = _document(registration, PERIODIC_REFERENCE, PERIODIC_FORMAT,
                     ("policy_id", "scope_sha256", "threshold", "targets", "baseline"))
     policy, threshold, targets, baseline = (doc[key] for key in ("policy_id", "threshold", "targets", "baseline"))
@@ -196,12 +196,26 @@ def _periodic(registration, allowed, state, cut):
         if task.mode != cut["mode"] or marker["project_id"] != cut["project_id"]:
             raise _Unverified("periodic_baseline_unverified")
         after = selected(frame)
-        if event is not None and after != previous:
+        if after != previous:
+            if event is None:
+                raise _Unverified("periodic_scope_trace_unverified")
             effective.append((event.event_id, digest(event.record())))
         previous = after
+    if len({event_id for event_id, _ in effective}) != len(effective):
+        raise _Unverified("periodic_scope_trace_unverified")
+    return policy, scope, baseline, threshold, tuple(effective)
+
+
+def _periodic_progress(threshold, effective):
     total = len(effective)
     windows, _ = divmod(total, threshold)
-    progress = PeriodicProgress("DUE" if windows else "WAITING", total, threshold, windows)
+    return PeriodicProgress("DUE" if windows else "WAITING", total, threshold, windows)
+
+
+def _periodic_cause(registration, cut, history):
+    policy, scope, baseline, threshold, effective = history
+    progress = _periodic_progress(threshold, effective)
+    windows = progress.completed_windows
     if not windows:
         return None, progress
     end = windows * threshold
@@ -209,6 +223,10 @@ def _periodic(registration, allowed, state, cut):
                     scope, threshold, effective[end - threshold:end]])
     fact_id = digest(["forgepcb.periodic-window/1", cut["scope_sha256"], policy, effective[end - 1][0]])
     return p05.Cause("PERIODIC", "periodic/" + fact_id, proof, cut["pin"]), progress
+
+
+def _periodic(registration, allowed, state, cut):
+    return _periodic_cause(registration, cut, _periodic_history(registration, allowed, state, cut))
 
 
 def _derive(grant, allowed, state):

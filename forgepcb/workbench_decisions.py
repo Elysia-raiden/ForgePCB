@@ -212,8 +212,10 @@ class DecisionPage:
     """Scoped optional host readers. Opening or changing a tab never calls one."""
 
     milestone_actions = None
+    periodic_actions = None
 
-    def __init__(self, app, pane, *, continuation_reader, direction_reader, milestone_processing=None):
+    def __init__(self, app, pane, *, continuation_reader, direction_reader,
+                 milestone_processing=None, periodic_processing=None, periodic_reader=None):
         self.app = app
         self.readers = {"continuation": continuation_reader, "direction": direction_reader}
         pane.rowconfigure(0, weight=0)
@@ -232,6 +234,11 @@ class DecisionPage:
             from .workbench_consumption import MilestoneActions
 
             self.milestone_actions = MilestoneActions(self, pane, milestone_processing)
+        self.periodic_actions = None
+        if periodic_processing is not None or periodic_reader is not None:
+            from .workbench_periodic import PeriodicActions
+
+            self.periodic_actions = PeriodicActions(self, pane, periodic_processing, reader=periodic_reader)
         self.reset()
 
     def _write(self, message, *, kind=None):
@@ -241,6 +248,8 @@ class DecisionPage:
     def reset(self):
         if self.milestone_actions is not None:
             self.milestone_actions.reset()
+        if self.periodic_actions is not None:
+            self.periodic_actions.reset()
         snapshot = self.app.snapshot
         for key, button in self.buttons.items():
             button.configure(state="normal" if snapshot is not None and self.app.service is not None

@@ -574,7 +574,7 @@ class Workbench:
     pending_seen_advance = False
 
     def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None,
-                 si3_authorize=None, milestone_processing=None):
+                 si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None):
         self.si3_authorize = si3_authorize
         import tkinter as tk
         from tkinter import filedialog, ttk
@@ -617,7 +617,8 @@ class Workbench:
         self.decision_page = self._page("设计决策")
         self.decision_view = DecisionPage(self, self.decision_page, continuation_reader=continuation_reader,
                                           direction_reader=direction_reader,
-                                          milestone_processing=milestone_processing)
+                                          milestone_processing=milestone_processing,
+                                          periodic_processing=periodic_processing, periodic_reader=periodic_reader)
         self.status = tk.StringVar(value="请分别选择逻辑工程数据库和独立来源锚文件。")
         status_bar = ttk.Label(root, textvariable=self.status, wraplength=600, padding=(12, 8),
                                name="workbench_status")
@@ -1589,7 +1590,7 @@ class Workbench:
 
 
 def launch(*, open_service, initial=None, open_initial=None, continuation_reader=None, direction_reader=None,
-           si3_authorize=None, milestone_processing=None):
+           si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None):
     """Show the local workbench. A normal close returns zero and emits no JSON."""
     try:
         import tkinter as tk
@@ -1601,7 +1602,8 @@ def launch(*, open_service, initial=None, open_initial=None, continuation_reader
         raise RuntimeError("本机没有可用的 Tk 显示环境，无法打开工作台。") from error
     app = Workbench(root, open_service, continuation_reader=continuation_reader,
                     direction_reader=direction_reader, si3_authorize=si3_authorize,
-                    milestone_processing=milestone_processing)
+                    milestone_processing=milestone_processing, periodic_processing=periodic_processing,
+                    periodic_reader=periodic_reader)
     if initial is not None:
         app.open_workspace(*initial, opener=open_initial)
     root.mainloop()
