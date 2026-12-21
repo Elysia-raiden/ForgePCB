@@ -293,8 +293,16 @@ def _read_cut(snapshot, raw, where, path):
                                     path + "#" + where_at))
     result["terminals"] = tuple(dict(asdict(item), protects=item.protects, active=item.active) for item in bound)
     if issues:
+        shown, omitted = issues, ()
+        if len(issues) > 32:
+            # Keep genuine hard evidence before unknowns at the preview boundary,
+            # preserving the producer's order within each severity.
+            ordered = sorted(issues, key=lambda row: row["state"] != "MISMATCH")
+            shown, omitted = ordered[:32], ordered[32:]
+            result["omitted_by_state"] = {state: sum(row["state"] == state for row in omitted)
+                                          for state in ("MISMATCH", "UNVERIFIED")}
         result.update(state="MISMATCH" if any(i["state"] == "MISMATCH" for i in issues) else "UNVERIFIED",
-                      issues=tuple(issues[:32]), omitted_issues=max(0, len(issues) - 32))
+                      issues=tuple(shown), omitted_issues=len(omitted))
         return None, (), result
     result["state"] = "BOUND"
     return tuple(bound), lines, result

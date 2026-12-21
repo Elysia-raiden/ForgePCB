@@ -761,6 +761,7 @@ def _saved_residual(report):
         scope["residual"]["candidates"] = dict(total=len(rows), items=tuple(preview),
                                                omitted=max(0, len(rows)-_LIMIT))
     intent = raw.get("terminal_intent")
+    omitted_by_state = {"MISMATCH": 0, "UNVERIFIED": 0}
     if intent is not None:
         view = {key: intent[key] for key in ("state", "source", "scope") if key in intent}
         for cut in ("parent", "current"):
@@ -768,6 +769,14 @@ def _saved_residual(report):
             if observed is not None:
                 view[cut] = dict(state=observed["state"], terminals=len(observed.get("terminals", ())),
                                  line_intents=len(observed.get("line_intents", ())))
+                omitted = observed.get("omitted_issues")
+                counts = observed.get("omitted_by_state")
+                if (type(omitted) is int and omitted > 0 and type(counts) is dict
+                        and counts.keys() == omitted_by_state.keys()
+                        and all(type(n) is int and n >= 0 for n in counts.values())
+                        and sum(counts.values()) == omitted):
+                    for severity, count in counts.items():
+                        omitted_by_state[severity] += count
         changes = intent.get("changes", ())
         view["changes"] = dict(total=len(changes), items=tuple(changes[:_LIMIT]), omitted=max(0, len(changes)-_LIMIT))
         scope["terminal_intent"] = view
@@ -803,9 +812,15 @@ def _saved_residual(report):
         state = "MATCH"  # A completed limited review, never "clean" or permission.
     else:
         state = "UNVERIFIED"
-    if not issues and state != "MATCH":
+    if not issues and state != "MATCH" and not any(omitted_by_state.values()):
         issues.append(_issue("UNVERIFIED", "saved_residual_evidence_unverified", input="saved_residual"))
-    return dict(scope, **_result(state, issues))
+    projection = _result(state, issues)
+    if any(omitted_by_state.values()):
+        for severity, count in omitted_by_state.items():
+            projection["by_state"][severity] += count
+        projection["total"] = sum(projection["by_state"].values())
+        projection["omitted"] = projection["total"] - len(projection["issues"])
+    return dict(scope, **projection)
 
 
 # Later scopes add the actual producer-specific handler here; existing scope
