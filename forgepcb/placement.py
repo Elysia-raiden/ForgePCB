@@ -82,7 +82,7 @@ def read(path: Path, netlist=None):
 
 def compare(old, new, *, limit=5, offset=0, by_uid=False):
     differences = []
-    for key in sorted(old.keys() | new.keys(), key=lambda k: (new.get(k) or old[k]).ref):
+    for key in sorted(old.keys() | new.keys(), key=lambda k: ((new.get(k) or old[k]).ref, k)):
         a, b = old.get(key), new.get(key)
         if a == b:
             continue

@@ -1,5 +1,9 @@
 """3.3 V 双页控制板样例；复用求解和封装选择分开。"""
-from . import emit, labels, mechanical, resources
+import json
+from os import fstat
+from typing import NamedTuple
+
+from . import emit, labels, mechanical, nets, resources
 from .layout import footprint, mil
 
 
@@ -251,13 +255,79 @@ def emission(circuit):
                      lambda doc, instances, props: labels.control_silk(instances, props))
 
 
+def _read_control_input(role, path, phase):
+    """Read one entity, keeping the pathname and the actual open file aligned."""
+    try:
+        stamp = _control_input_stamp(path)
+        with path.open("rb") as stream:
+            # On Windows stat and fstat can give st_ctime_ns different
+            # meanings. Compare common fields across APIs, but retain both
+            # complete stamps for changes observed by the same API.
+            opened = _file_stamp(fstat(stream.fileno()))
+            if opened.common != stamp[1].common:
+                raise ValueError(f"控制板输入 {role} 已变化（{phase}）")
+            raw = stream.read()
+            if _file_stamp(fstat(stream.fileno())) != opened:
+                raise ValueError(f"控制板输入 {role} 已变化（{phase}）")
+    except OSError as exc:
+        raise ValueError(f"控制板输入 {role} 无法读取（{phase}）") from exc
+    _check_control_stamp(role, path, stamp, phase)
+    return stamp, opened, raw
+
+
+def _recheck_control_inputs(inputs, phase):
+    # Revalidate bytes and entity, then catch changes to any earlier input
+    # during other inputs' reads. This is a local fence, not an atomic commit.
+    for role, path, stamp, opened, raw in inputs:
+        if _read_control_input(role, path, phase) != (stamp, opened, raw):
+            raise ValueError(f"控制板输入 {role} 已变化（{phase}）")
+    for role, path, stamp, _, _ in inputs:
+        _check_control_stamp(role, path, stamp, phase)
+
+
+class _InputStamp(NamedTuple):
+    common: tuple[int, int, int, int, int]
+    ctime_ns: int
+
+
+def _file_stamp(st):
+    return _InputStamp((st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns), st.st_ctime_ns)
+
+
+def _control_input_stamp(path):
+    # Keep the selected name (including an existing symlink) distinct from
+    # the entity it currently resolves to; equal payload is not a substitute.
+    return _file_stamp(path.lstat()), _file_stamp(path.stat())
+
+
+def _check_control_stamp(role, path, stamp, phase):
+    try:
+        current = _control_input_stamp(path)
+    except OSError as exc:
+        raise ValueError(f"控制板输入 {role} 无法复核（{phase}）") from exc
+    if current != stamp:
+        raise ValueError(f"控制板输入 {role} 已变化（{phase}）")
+
+
 def build(args, export):
     from . import builder, grid
-    read = resources.read
-    circuit = plan(read(args.source), read(args.library), read(args.layout),
-                   read(args.firmware) if args.firmware else None)
+
+    inputs, parsed = [], {}
+    for role in ("source", "library", "layout", "firmware"):
+        path = getattr(args, role)
+        if role == "firmware" and not path:
+            continue
+        stamp, opened, raw = _read_control_input(role, path, "解析")
+        # Use the same parser and duplicate-key handling as resources.read,
+        # but decode the exact bytes read from the bound entity above.
+        parsed[role] = json.loads(raw, object_pairs_hook=nets.unique_object)
+        _check_control_stamp(role, path, stamp, "解析")
+        inputs.append((role, path, stamp, opened, raw))
+    circuit = plan(parsed["source"], parsed["library"], parsed["layout"], parsed.get("firmware"))
     spec = design(circuit)
+    _recheck_control_inputs(inputs, "创建输出前")
     args.out.mkdir(parents=True,exist_ok=False)
+    _recheck_control_inputs(inputs, "写入 circuit.json 前")
     builder.save(args.out/"circuit.json",circuit)
     pins = circuit["parts"]["U1"]["pins"]
     order = ["VCC","GND","NRST","SDA","SCL","SWDIO","SWCLK","CON_TX","CON_RX"]
@@ -267,8 +337,10 @@ def build(args, export):
     widths = {n:10 if n in ("VCC","GND") else 8 for n in order}
     rules = grid.Rules(step=5, clearance=6, diameter=24, drill=12, tight_bounds=True)
     spec["pcb"]["rules"] = dict(minTrack=8,edge=rules.edge,clearance=rules.clearance)
+    emit_plan = emission(circuit)
+    _recheck_control_inputs(inputs, "进入构建前")
     report = builder.build(args,export,circuit,spec,widths,rules,wire,verify_parts,
-                           emit_plan=emission(circuit),require_wire_sheets=True,
+                           emit_plan=emit_plan,require_wire_sheets=True,
                            validate_saved_pages=validate_saved_pages,escape={"U1":11},via_cost=520000)
     report.update(status="PASS",scope="controller_candidate",manufacturing="UNKNOWN",
                   firmware=circuit["assignment"]["firmware"],mechanical=circuit["mechanical"])
