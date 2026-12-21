@@ -238,8 +238,9 @@ def _saved_poses(report):
         row_state = row.get("state", "UNVERIFIED")
         if row_state not in ("MISMATCH", "UNVERIFIED"):
             continue
-        issues.append(_issue(row_state, row.get("reason", row.get("code", "pose_comparison_unverified")),
-                             input=row.get("input", row.get("source", "pose_reference")),
+        reason = row.get("reason", row.get("code", "pose_comparison_unverified"))
+        default_input = "pose_observation" if reason == "independent_pose_observation_missing" else "pose_reference"
+        issues.append(_issue(row_state, reason, input=row.get("input", row.get("source", default_input)),
                              file=row.get("locator"),
                              object_id=row.get("object_id", row.get("native_id")),
                              object_ref=row.get("ref"), next_step="compare_same_cut_pose_and_lock"))
