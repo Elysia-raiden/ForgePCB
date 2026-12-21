@@ -152,6 +152,16 @@ def _saved_pcb_nets(report):
     lane = consumers.get("saved_pcb_nets")
     if not lane or "reason" in lane:
         reason = (lane or endpoints).get("reason", "pcb_netlist_input_unverified")
+        if lane and reason in ("saved_endpoint_literal_unverified", "duplicate_saved_endpoint_key"):
+            from .native_files import _relative
+
+            file, line = lane.get("file"), lane.get("line")
+            if (_label(file, 230) is not None and _relative(file) and file.lower().endswith(".epcb2")
+                    and type(line) is int and line > 0):
+                issue = _issue("UNVERIFIED", reason, input="saved_pcb", file=file,
+                               next_step="check_saved_board_and_pcb_table")
+                issue["line"] = line
+                return _result("UNVERIFIED", (issue,))
         return _unverified(reason, input="pcb_netlist", next_step="check_saved_board_and_pcb_table")
 
     def project(row):
@@ -239,7 +249,12 @@ def _saved_poses(report):
         if row_state not in ("MISMATCH", "UNVERIFIED"):
             continue
         reason = row.get("reason", row.get("code", "pose_comparison_unverified"))
-        default_input = "pose_observation" if reason == "independent_pose_observation_missing" else "pose_reference"
+        default_input = "pose_observation" if reason in (
+            "independent_pose_observation_missing", "pose_observation_mismatch",
+            "pose_observation_shape_or_coverage_unverified", "pose_observation_duplicate_row",
+            "pose_observation_extra_row", "pose_observation_netlist_identity_unverified",
+            "pose_observation_extra_netlist_identity",
+        ) else "pose_reference"
         issues.append(_issue(row_state, reason, input=row.get("input", row.get("source", default_input)),
                              file=row.get("locator"),
                              object_id=row.get("object_id", row.get("native_id")),
@@ -692,6 +707,8 @@ def _saved_copper_path(report):
         return dict(scope, **blocked)
     terminal = raw.get("terminal_evidence", {})
     scope["terminal_evidence"].update({key: terminal[key] for key in ("state", "source", "terminals") if key in terminal})
+    if terminal.get("blocking_saved_sources"):
+        scope["terminal_evidence"]["blocking_saved_sources"] = terminal["blocking_saved_sources"]
     scope["copper_path"] = raw.get("copper_path", scope["copper_path"])
     if raw.get("coverage") is not None:
         scope["coverage"] = raw["coverage"]

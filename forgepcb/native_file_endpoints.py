@@ -513,7 +513,14 @@ def compare_saved_pcb_nets(snapshot, source):
     issues = []
     for gap in saved["issues"]:
         if gap["reason"] != "saved_endpoint_owner_coverage_missing" or not gap["object_id"]:
-            return dict(state="UNVERIFIED", reason=gap["reason"])
+            result = dict(state="UNVERIFIED", reason=gap["reason"])
+            if gap["reason"] in {"saved_endpoint_literal_unverified", "duplicate_saved_endpoint_key"}:
+                from .native_files import _relative
+
+                file, line = gap.get("file"), gap.get("line")
+                if file == snapshot.pcb.relative_path and _relative(file) and type(line) is int and line > 0:
+                    result.update(file=file, line=line)
+            return result
         issues.append(dict(reason=gap["reason"], uid=gap["object_id"], pin=None,
                            file=gap["file"], line=gap["line"]))
     if not saved["items"] or (saved["state"] != "READ" and not issues):
