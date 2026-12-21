@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 
-from . import jlc_adapter, project
+from . import jlc_adapter, project, sch_scope
 from .pcb_preflight import _ident, _is_link, _read
 
 
@@ -23,6 +23,9 @@ _FILE_LIMIT = 16 * 1024 * 1024
 _SET_LIMIT = 32 * 1024 * 1024
 _RECORD_LIMIT = 32 * 1024
 _GAP_LIMIT = 40
+_DEVICE_REF_LIMIT = 4
+_HIDDEN_DEVICE_GROUP_LIMIT = 4
+_DEVICE_REF_KEY = re.compile(r'[A-Za-z0-9_.$@-][A-Za-z0-9_.$@:-]{0,179}')
 _ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, ArithmeticError, RecursionError)
 _STRUCTURE_GAPS = {"duplicate_document_uuid", "multiple_primary_documents"}
 _EMBEDDED_LIBRARY_TYPES = frozenset(("DEVICE", "FOOTPRINT", "SYMBOL"))
@@ -104,6 +107,51 @@ class NativeDocumentOrigin:
 
 
 @dataclass(frozen=True)
+class NativeReferenceOrigin:
+    file: str
+    line: int
+    document_id: str
+    document_type: str
+    record_type: str
+    object_id: str
+
+
+@dataclass(frozen=True)
+class NativeDeviceReference:
+    component: NativeReferenceOrigin
+    attribute: NativeReferenceOrigin
+
+
+@dataclass(frozen=True)
+class NativeDeviceReferenceDiagnostic:
+    state: str
+    candidate_total: int
+    candidate_omitted: int
+    total: int
+    omitted: int
+    references: tuple[NativeDeviceReference, ...]
+    scope: str = "saved_schematic_attr_device"
+    selected_library: None = None
+
+
+@dataclass(frozen=True)
+class NativeHiddenDeviceGroup:
+    object_id: str
+    sources: tuple[NativeDocumentOrigin, ...]
+    device_reference: NativeDeviceReferenceDiagnostic
+
+
+@dataclass(frozen=True)
+class NativeHiddenDeviceReferences:
+    groups_total: int
+    groups_omitted: int
+    references_total: int
+    references_omitted: int
+    items: tuple[NativeHiddenDeviceGroup, ...]
+    scope: str = "hidden_shared_device_uuid_candidates"
+
+
+@dataclass(frozen=True)
 class NativeProfileField:
     pointer: str
     expected_type: str
@@ -121,10 +169,11 @@ class NativeFilesGap:
     fields: tuple[NativeProfileField, ...] = ()
     conflict_kind: str | None = None
     section_byte_relation: str | None = None
+    device_reference: NativeDeviceReferenceDiagnostic | None = None
 
     def record(self):
         row = asdict(self)
-        for key in ("severity", "sources", "fields", "conflict_kind", "section_byte_relation"):
+        for key in ("severity", "sources", "fields", "conflict_kind", "section_byte_relation", "device_reference"):
             if not row[key]:
                 del row[key]
         return row
@@ -153,6 +202,7 @@ class NativeFilesReport:
     consumers: dict | None = None
     native_gap_counts: NativeGapCounts | None = None
     duplicate_document_counts: dict | None = None
+    hidden_device_references: NativeHiddenDeviceReferences | None = None
 
     def record(self):
         output = asdict(self)
@@ -162,6 +212,8 @@ class NativeFilesReport:
             output.pop("native_gap_counts")
         if self.duplicate_document_counts is None:
             output.pop("duplicate_document_counts")
+        if self.hidden_device_references is None:
+            output.pop("hidden_device_references")
         output["gaps"] = tuple(gap.record() for gap in self.gaps)
         return output
 
@@ -411,6 +463,141 @@ def _group_witnesses(headers):
     return {kind: tuple(sorted(pair, key=lambda row: (row.file, row.line))) for kind, pair in witnesses.items()}
 
 
+def _reference_key(value):
+    # This diagnostic cannot emit arbitrary attribute values or path-like ids.
+    return type(value) is str and _DEVICE_REF_KEY.fullmatch(value) is not None
+
+
+def _pristine_page(artifact, first, end):
+    # The inspect parser has validated the whole file and returned the
+    # original primary boundaries. Its geometry mode coalesces versions.
+    # This narrow diagnostic uses only single-generation page rows, as in
+    # the saved-page header guard; it never promotes an old ATTR or infers
+    # ownership from tickets across distinct keys.
+    seen = set()
+    try:
+        lines = artifact.text().replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for raw in lines[first:end-1 if end is not None else None]:
+            if not raw.strip():
+                continue
+            head, sep, body = raw.partition("||")
+            header = jlc_adapter._object(head)
+            key = header.get("id")
+            if (not sep or not body.removesuffix("|") or header.keys() - sch_scope._HEADER
+                    or type(key) is not str or key in seen):
+                return False
+            seen.add(key)
+    except _ERRORS:
+        return False
+    return True
+
+
+def _local_page_row(body):
+    group = body.get("groupId")
+    return (body.get("docType", "SCH_PAGE") == "SCH_PAGE" and not body.get("partitionId")
+            and body.get("lineGroup") in (None, "")
+            and (group is None or group == "" or type(group) is int and group == 0))
+
+
+def _direct_device_references(pages, wanted):
+    previews, totals = {}, Counter()
+    for name, primary, artifact, first, end, records in pages:
+        if not _reference_key(primary):
+            continue
+        components = {row.header["id"]: row for row in records.get("COMPONENT", ())}
+        by_parent = {}
+        for row in records.get("ATTR", ()):
+            value = row.body
+            parent = value.get("parentId")
+            if (value.get("key") == "Device" and _reference_key(parent)
+                    and parent not in sch_scope._PLAIN_ROOTS and parent in components):
+                by_parent.setdefault(parent, []).append(row)
+        prepared = []
+        for parent, attrs in by_parent.items():
+            if len(attrs) != 1:
+                continue
+            attr, = attrs
+            part = components[parent]
+            target = attr.body.get("value")
+            attr_id = attr.header["id"]
+            if (not _reference_key(target) or target not in wanted or not _reference_key(attr_id)
+                    or attr_id in sch_scope._PLAIN_ROOTS):
+                continue
+            body = part.body
+            embedded = body.get("attrs")
+            if (type(embedded) is not dict or embedded.get("Reuse Block")
+                    or not _local_page_row(body) or not _local_page_row(attr.body)
+                    or body.get("parentId") not in (None, "")
+                    or ("Device" in embedded and embedded["Device"] != target)):
+                continue
+            described = embedded.get("DeviceName")
+            if described is not None and (type(described) is not str or described.lstrip().startswith(("{", "["))):
+                continue  # this narrow branch does not reconcile structured alternatives
+            def origin(row):
+                return NativeReferenceOrigin(name, int(row.source.locator.rpartition(":")[2]),
+                                             primary, "SCH_PAGE", row.source.kind, row.header["id"])
+            prepared.append((target, NativeDeviceReference(origin(part), origin(attr))))
+        if prepared and _pristine_page(artifact, first, end):
+            for target, ref in sorted(prepared, key=lambda item: item[1].attribute.line):
+                totals[target] += 1
+                bucket = previews.setdefault(target, [])
+                if len(bucket) < _DEVICE_REF_LIMIT:
+                    bucket.append(ref)
+    return previews, totals
+
+
+def _device_gap(gap):
+    return (gap.reason == "duplicate_document_uuid" and gap.conflict_kind == "shared_embedded_library"
+            and gap.sources[0].document_type == "DEVICE" and _reference_key(gap.object_id))
+
+
+def _device_group_origins(doc_groups):
+    # Reuse the complete pre-cap UUID observations. A mixed-kind group
+    # cannot supply this witness unless two actual DEVICE files are observed.
+    result = {}
+    for uid, headers in doc_groups.items():
+        if not _reference_key(uid):
+            continue
+        origins = {_origin(header) for header in headers if header[0] == "DEVICE"}
+        if not origins:
+            continue
+        rank = lambda row: (row.file, row.line)
+        first = min(origins, key=rank)
+        peer = min((row for row in origins if row.file != first.file), key=rank, default=None)
+        if peer is not None:
+            result[uid] = len(origins), (first, peer)
+    return result
+
+
+def _append_device_references(gaps, pages, doc_groups):
+    visible = {gap.object_id for gap in gaps if _device_gap(gap)}
+    groups = _device_group_origins(doc_groups)
+    if not groups:
+        return gaps, None
+    # Keep one per-page scan even when a hidden group and a visible group
+    # both have references, and withhold ambiguous primary document scopes.
+    previews, totals = _direct_device_references((page for page in pages if page[1] not in doc_groups), groups)
+
+    def proof(uid):
+        preview = tuple(previews.get(uid, ()))
+        total = totals[uid]
+        return NativeDeviceReferenceDiagnostic(
+            "UNRESOLVED_DUPLICATE" if total else "NO_PROVEN_REFERENCE",
+            groups[uid][0], groups[uid][0]-2, total, total-len(preview), preview)
+
+    shown = [replace(gap, device_reference=proof(gap.object_id)) if _device_gap(gap) else gap for gap in gaps]
+    hidden = sorted(totals.keys() - visible)
+    if not hidden:
+        return shown, None
+    items = tuple(NativeHiddenDeviceGroup(uid, groups[uid][1], proof(uid))
+                  for uid in hidden[:_HIDDEN_DEVICE_GROUP_LIMIT])
+    reference_count = sum(totals[uid] for uid in hidden)
+    visible_reference_count = sum(len(item.device_reference.references) for item in items)
+    summary = NativeHiddenDeviceReferences(len(hidden), len(hidden)-len(items), reference_count,
+                                           reference_count-visible_reference_count, items)
+    return shown, summary
+
+
 def _inspect_captured(rows, identity):
     entry = next(row for row in rows if row.role == "ENTRY")
     name, declared = _profile(entry)
@@ -419,6 +606,7 @@ def _inspect_captured(rows, identity):
     blocking_total = advisory_total = 0
     duplicate_kinds, embedded_bytes = Counter(), {}
     doc_groups, complete_files, section_cache = {}, {}, {}
+    reference_pages = []
 
     def section(origin):
         if origin.file not in section_cache:
@@ -468,11 +656,12 @@ def _inspect_captured(rows, identity):
             structural = False
             parsed.append(row)
         else:
-            (domain, uid), _, _, _ = document
+            (domain, uid), records, _, _ = document
             valid_uid = uid if _label(uid) else None
             expected_domain = "SCH_PAGE" if row.role == "SCHEMATIC" else "PCB"
             tag = row.role, valid_uid
-            if domain != expected_domain or tag not in declared or tag in observed:
+            admitted_primary = domain == expected_domain and tag in declared and tag not in observed
+            if not admitted_primary:
                 structural = False
                 diagnostic(NativeFilesGap("unexpected_or_duplicate_document", row.relative_path,
                                           valid_uid, "select_matching_declared_document", severity="BLOCKING"))
@@ -483,6 +672,12 @@ def _inspect_captured(rows, identity):
             reached.extend(second[2] for _, _, second in evidence.document_conflicts)
             lines = {int(where.rpartition(":")[2]) for where in reached}
             complete_files[row.relative_path] = raw, lines
+            if (admitted_primary and row.role == "SCHEMATIC" and not any(
+                    kind == "multiple_primary_documents" or "SCH_PAGE" in (left[0], right[0])
+                    for kind, left, right in evidence.document_conflicts)):
+                start = int(seen_headers[uid][1].rpartition(":")[2])
+                end = min((line for line in lines if line > start), default=None)
+                reference_pages.append((row.relative_path, uid, raw, start, end, records))
         # A failed parse still withholds its primary document and snapshot;
         # only already-encountered DOCHEAD origins can explain a conflict.
         for doc_id, (kind, where) in seen_headers.items():
@@ -513,6 +708,13 @@ def _inspect_captured(rows, identity):
     # Keep known paired blockers ahead of single-sided consequences and
     # ordinary parser notices, including when the earlier file filled the cap.
     gaps = (conflicts + blockers + advisory)[:_GAP_LIMIT]
+    hidden_references = None
+    # This remains a diagnostic on structural HOLD. When the caller supplied
+    # a pinned set, do not additionally present current references from a
+    # different cut. No pinned identity is created or accepted here.
+    if identity is None or (identity.project_name == name and set(identity.files) == {
+            ExpectedNativeFile(row.relative_path, row.role, row.document_id, row.sha256) for row in parsed}):
+        gaps, hidden_references = _append_device_references(gaps, reference_pages, doc_groups)
     duplicate_document_counts = None
     if duplicate_kinds:
         total = duplicate_kinds.total()
@@ -564,7 +766,8 @@ def _inspect_captured(rows, identity):
     domains = ("file_bytes", "declared_document_set") if structural else ("file_bytes",)
     report = NativeFilesReport(state, bound, name, matched.project_id if matched else None,
                                matched.revision if matched else None, fingerprint, facts, domains, tuple(gaps),
-                               native_gap_counts=native_gap_counts, duplicate_document_counts=duplicate_document_counts)
+                               native_gap_counts=native_gap_counts, duplicate_document_counts=duplicate_document_counts,
+                               hidden_device_references=hidden_references)
     if state != "OBSERVED":
         return report, None
     return report, NativeFileSnapshot(name, entry, tuple(r for r in parsed if r.role == "SCHEMATIC"),

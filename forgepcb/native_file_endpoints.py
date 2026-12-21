@@ -257,6 +257,55 @@ def _native_netlist_link(endpoint, sides, *, pcb_file, located_designators):
     return dict(state="MISMATCH" if issues else "MATCH", issues=tuple(issues))
 
 
+
+def _saved_pcb_net_diagnostic(snapshot, endpoint, link, source, original, parts):
+    """Preserve a literal PCB-only contradiction without changing the legacy verdict."""
+    path = snapshot.pcb.relative_path
+    if link["state"] != "UNVERIFIED" or not any(
+            gap.get("reason") == "unsupported_document"
+            and (gap.get("locator") or "").startswith(path + ":") for gap in endpoint["gaps"]):
+        return None
+    # The original PCB is not flattened or reopened. The saved-board reader
+    # independently proves its owners, stable UIDs and active literal pads
+    # from the same captured bytes, even when the old logical reader stops.
+    saved = read_saved_pcb_endpoints(snapshot)
+    if saved["state"] != "READ":
+        return None
+    keys = {row["props"]["Unique ID"]: key for key, row in original["components"].items()}
+    issues, total = [], 0
+    for item in saved["items"]:
+        uid, number = item["uid"], item["pin"]
+        part = parts.get(uid)
+        if part is None or number not in part.pins:
+            continue  # A display name (or a missing row) is not an identity join.
+        native_net, table_net = item["pcb_pad_net"], part.pins[number]
+        if native_net == table_net:
+            continue
+        pad_source = item["pad_net_source"]
+        location = _pointer("components", keys[uid], "pinInfoMap", number, "net")
+        raw_pin = _located_label(number)
+        native_raw, table_raw = _literal_net(native_net), _literal_net(table_net)
+        table = _operand("pcb_netlist", source.location, uid, dict(pin=raw_pin, net=table_raw),
+                         location=location)
+        physical = _operand("saved_pcb", path, uid, dict(pin=raw_pin, net=native_raw),
+                            location=f"{path}:{pad_source['line']}")
+        owner, local = (_located_label(item[key]) for key in ("owner_id", "local_pad_id"))
+        if (None in (raw_pin, native_raw, table_raw, owner, local)
+                or any(v is None for operand in (table, physical)
+                       for v in (operand["file"], operand["object_id"], operand["location"]))):
+            continue
+        total += 1
+        if len(issues) < 4:
+            issues.append(dict(reason="pcb_pad_net_mismatch", uid=uid, pin=number,
+                               owner_id=owner, local_pad_id=local, saved_source=pad_source,
+                               comparison=dict(input=table, saved=physical)))
+    if not total:
+        return None
+    return dict(state="MISMATCH", scope="saved_pcb_pad_net_vs_retained_pcb_netlist_only",
+                schematic_saved_state="UNVERIFIED", total=total, omitted=total-len(issues),
+                issues=tuple(issues))
+
+
 def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators):
     if supplied is None:
         return dict(state="UNVERIFIED", reason="independent_dual_netlists_missing")
@@ -284,14 +333,18 @@ def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators):
         del report["properties"]
     except _ERRORS:
         return dict(state="UNVERIFIED", reason="invalid_netlist_original")
-    return dict(state="MATCH" if report["connectivity"] == "PASS" else "MISMATCH",
-                scope="caller_retained_connectivity_content",
-                sources=tuple(dict(role=x.role, source_id=x.source_id, location=x.location,
-                                   sha256=x.expected_sha256) for x in (a, b)),
-                revision=identity.revision, native_fingerprint=snapshot.observed_fingerprint,
-                report=report, native_link=_native_netlist_link(
-                    endpoint, ((a, left, schematic), (b, right, pcb)), pcb_file=snapshot.pcb.relative_path,
-                    located_designators=located_designators))
+    link = _native_netlist_link(endpoint, ((a, left, schematic), (b, right, pcb)),
+                               pcb_file=snapshot.pcb.relative_path, located_designators=located_designators)
+    result = dict(state="MATCH" if report["connectivity"] == "PASS" else "MISMATCH",
+                  scope="caller_retained_connectivity_content",
+                  sources=tuple(dict(role=x.role, source_id=x.source_id, location=x.location,
+                                     sha256=x.expected_sha256) for x in (a, b)),
+                  revision=identity.revision, native_fingerprint=snapshot.observed_fingerprint,
+                  report=report, native_link=link)
+    diagnostic = _saved_pcb_net_diagnostic(snapshot, endpoint, link, b, right, pcb)
+    if diagnostic is not None:
+        result["saved_pcb_net_diagnostic"] = diagnostic
+    return result
 
 
 def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory, metadata):
