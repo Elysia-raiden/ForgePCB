@@ -145,6 +145,30 @@ def _dual_netlist(report):
     return _result("MISMATCH", issues, total=max(1, total))
 
 
+def _saved_pcb_nets(report):
+    consumers, endpoints = _proof_inputs(report)
+    if report.state != "OBSERVED" or report.identity_state != "MATCH":
+        return _missing_pair(report, consumers, endpoints, {})
+    lane = consumers.get("saved_pcb_nets")
+    if not lane or "reason" in lane:
+        reason = (lane or endpoints).get("reason", "pcb_netlist_input_unverified")
+        return _unverified(reason, input="pcb_netlist", next_step="check_saved_board_and_pcb_table")
+
+    def project(row):
+        conflict = row["reason"] == "pcb_pad_net_mismatch"
+        issue = _issue("MISMATCH" if conflict else "UNVERIFIED", row["reason"],
+                       input="saved_pcb_net_comparison", object_id=row["uid"], pin=row["pin"],
+                       next_step="check_saved_board_and_pcb_table")
+        if conflict:
+            issue.update(comparison=row["comparison"], saved_source=row["saved_source"])
+        elif row["reason"] == "saved_endpoint_owner_coverage_missing":
+            issue.update(file=row["file"], line=row["line"])
+        return issue
+
+    return dict(_result(lane["state"], (project(row) for row in lane["issues"])),
+                scope=lane["scope"], source=lane["source"], coverage=lane["coverage"])
+
+
 def _saved_endpoints(report):
     consumers, endpoints = _proof_inputs(report)
     dual = endpoints.get("dual_netlist", {})
@@ -765,6 +789,7 @@ def _saved_residual(report):
 _PAIR_PATHS = ("evidence_path", "schematic_netlist_path", "pcb_netlist_path")
 _CHECKS = {"dual-netlist": (_dual_netlist, _PAIR_PATHS),
            "saved-endpoints": (_saved_endpoints, (*_PAIR_PATHS, "pin_inventory_path")),
+           "saved-pcb-nets": (_saved_pcb_nets, ("evidence_path", "pcb_netlist_path")),
            "saved-poses": (_saved_poses, ("evidence_path", "pose_observation_path", "pose_reference_path")),
            "assembly": (_assembly, ("evidence_path", "pin_inventory_path", "assembly_intent_path")),
            "assembly-tables": (_assembly_tables, ("evidence_path", "assembly_intent_path",
@@ -818,6 +843,7 @@ def inspect(files, *, required, identity_path=None, **evidence_paths):
                                                   ("rectangular_copper", "rectangular-copper")) if cli in selected)
     observed = (native_files.inspect(files) if identity_path is None
                 else native_files.inspect_retained(files, identity_path=identity_path,
+                                                   saved_pcb_nets="saved-pcb-nets" in selected,
                                                    assembly_tables="assembly-tables" in selected,
                                                    table_poses="saved-position-tables" in selected,
                                                    embedded_pads="embedded-pads" in selected, pad_compare=pad_domains,

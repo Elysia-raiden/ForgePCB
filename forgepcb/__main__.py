@@ -301,6 +301,7 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     from .native_file_strict import DOMAINS
     n.add_argument("--require", action="append", choices=DOMAINS,
                    help="只核指定域，可重复：dual-netlist 比对两份独立网表；saved-endpoints 核已存端点与独立网表。"
+                        "saved-pcb-nets 仅核保存板 PAD_NET 与同版 PCB 网表，不证明原理图或实际导通。"
                         "saved-poses 核保存位姿和锁；assembly 核装配声明与已存件，不证明实体装配。"
                         "assembly-tables 对账原始装配表；saved-position-tables 核保存位姿与位置表；"
                         "embedded-pads 核局部关联，endpoint-pad-crosscheck 交叉核对保存端点与嵌入焊盘；"

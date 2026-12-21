@@ -880,6 +880,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      assembly_intent_path: Path | None = None, pose_observation_path: Path | None = None,
                      pose_reference_path: Path | None = None, assembly_tables: bool = False,
                      table_poses: bool = False, embedded_pads: bool = False,
+                     saved_pcb_nets: bool = False,
                      pad_compare: tuple[str, ...] = (), crosscheck_pads: bool = False,
                      layer_thickness: bool = False, clearance_inputs: bool = False, saved_clearance: bool = False,
                      board_outline_path: Path | None = None, clearance_rules_path: Path | None = None,
@@ -911,7 +912,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                       "residual_intent": residual_intent_path if saved_residual else None}
     current_captures, parent_assets, stored = [], (), {}
     if (evidence_path is None and not any(evidence_slots.values()) and
-            not (assembly_tables or table_poses or pads_requested or layer_thickness
+            not (assembly_tables or table_poses or saved_pcb_nets or pads_requested or layer_thickness
                  or clearance_inputs or saved_clearance or saved_copper_path or saved_residual)):
         report, _ = _inspect(files, expected=expected, _observe_capture=current_captures.append)
     else:
@@ -1120,7 +1121,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     identity=snapshot.matched_identity,
                     identity_hashes=tuple((row.relative_path, row.sha256) for row in expected.files),
                     raw=stored["evidence"][3], table_loader=load_tables if (assembly_tables or table_poses) else None,
-                    reconcile_tables=assembly_tables, table_poses=table_poses, **scope_inputs)
+                    reconcile_tables=assembly_tables, table_poses=table_poses,
+                    saved_pcb_nets=saved_pcb_nets, **scope_inputs)
             if residual is not None:
                 scopes["saved_residual"] = residual
             if embedded_pads or pad_compare:

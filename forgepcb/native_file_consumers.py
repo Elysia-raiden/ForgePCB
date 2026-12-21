@@ -55,7 +55,7 @@ def _binding(evidence, hashes, frame):
 def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None,
             pin_inventory=None, schematic_netlist=None, pcb_netlist=None, assembly_intent=None,
             pose_observation=None, pose_reference=None, verification_report=None, table_loader=None,
-            reconcile_tables=False, table_poses=False):
+            reconcile_tables=False, table_poses=False, saved_pcb_nets=False):
     """Use an externally supplied common scope and optional per-consumer inputs.
 
     Supplemental originals are (explicit source locator, captured bytes). Names
@@ -148,6 +148,23 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
     if errors:
         endpoints = dict(endpoints, unresolved_inputs=errors)
     result = {"geometry": geometry, "endpoints": endpoints}
+    if saved_pcb_nets:
+        from .native_file_endpoints import compare_saved_pcb_nets
+
+        try:
+            declared = evidence["netlists"]
+            if type(declared) is not dict or set(declared) != {"schematic", "pcb"}:
+                raise ValueError("missing retained netlist declarations")
+            sch_id, sch_hash = _source(declared["schematic"])
+            pcb_id, pcb_hash = _source(declared["pcb"])
+            if sch_id == pcb_id or sch_hash == pcb_hash:
+                raise ValueError("shared netlist declaration")
+            location, data = pcb_netlist
+            source = PinnedNetlist("PCB", pcb_id, location, data, pcb_hash, identity.revision, native_fingerprint)
+        except _ERRORS:
+            result["saved_pcb_nets"] = _unverified("pcb_netlist_input_unverified")
+        else:
+            result["saved_pcb_nets"] = compare_saved_pcb_nets(snapshot, source)
     if table_loader is not None:
         from .native_file_assembly_reconcile import (
             PinnedVerificationReport, bound_table_roles, read_reconciliation,

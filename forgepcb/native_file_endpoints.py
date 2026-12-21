@@ -257,6 +257,25 @@ def _native_netlist_link(endpoint, sides, *, pcb_file, located_designators):
     return dict(state="MISMATCH" if issues else "MATCH", issues=tuple(issues))
 
 
+def _net_difference(item, table_net, source, component_key, path):
+    uid, number, native_net = item["uid"], item["pin"], item["pcb_pad_net"]
+    pad_source = item["pad_net_source"]
+    location = _pointer("components", component_key, "pinInfoMap", number, "net")
+    raw_pin = _located_label(number)
+    native_raw, table_raw = _literal_net(native_net), _literal_net(table_net)
+    table = _operand("pcb_netlist", source.location, uid, dict(pin=raw_pin, net=table_raw),
+                     location=location)
+    physical = _operand("saved_pcb", path, uid, dict(pin=raw_pin, net=native_raw),
+                        location=f"{path}:{pad_source['line']}")
+    owner, local = (_located_label(item[key]) for key in ("owner_id", "local_pad_id"))
+    if (None in (raw_pin, native_raw, table_raw, owner, local)
+            or any(v is None for operand in (table, physical)
+                   for v in (operand["file"], operand["object_id"], operand["location"]))):
+        return None
+    return dict(reason="pcb_pad_net_mismatch", uid=uid, pin=number,
+                owner_id=owner, local_pad_id=local, saved_source=pad_source,
+                comparison=dict(input=table, saved=physical))
+
 
 def _saved_pcb_net_diagnostic(snapshot, endpoint, link, source, original, parts):
     """Preserve a literal PCB-only contradiction without changing the legacy verdict."""
@@ -281,24 +300,12 @@ def _saved_pcb_net_diagnostic(snapshot, endpoint, link, source, original, parts)
         native_net, table_net = item["pcb_pad_net"], part.pins[number]
         if native_net == table_net:
             continue
-        pad_source = item["pad_net_source"]
-        location = _pointer("components", keys[uid], "pinInfoMap", number, "net")
-        raw_pin = _located_label(number)
-        native_raw, table_raw = _literal_net(native_net), _literal_net(table_net)
-        table = _operand("pcb_netlist", source.location, uid, dict(pin=raw_pin, net=table_raw),
-                         location=location)
-        physical = _operand("saved_pcb", path, uid, dict(pin=raw_pin, net=native_raw),
-                            location=f"{path}:{pad_source['line']}")
-        owner, local = (_located_label(item[key]) for key in ("owner_id", "local_pad_id"))
-        if (None in (raw_pin, native_raw, table_raw, owner, local)
-                or any(v is None for operand in (table, physical)
-                       for v in (operand["file"], operand["object_id"], operand["location"]))):
+        detail = _net_difference(item, table_net, source, keys[uid], path)
+        if detail is None:
             continue
         total += 1
         if len(issues) < 4:
-            issues.append(dict(reason="pcb_pad_net_mismatch", uid=uid, pin=number,
-                               owner_id=owner, local_pad_id=local, saved_source=pad_source,
-                               comparison=dict(input=table, saved=physical)))
+            issues.append(detail)
     if not total:
         return None
     return dict(state="MISMATCH", scope="saved_pcb_pad_net_vs_retained_pcb_netlist_only",
@@ -481,6 +488,60 @@ def read_saved_pcb_endpoints(snapshot: NativeFileSnapshot) -> dict:
                 items=tuple(sorted(items, key=lambda row: (
                     row["owner_id"], row["pin"], row["local_pad_id"], row["pad_net_source"]["line"]))),
                 issues=tuple(issues))
+
+
+def compare_saved_pcb_nets(snapshot, source):
+    """Compare only current PAD_NET rows to a retained PCB table from this cut."""
+    identity = snapshot.matched_identity
+    if (identity is None or type(source) is not PinnedNetlist or source.role != "PCB"
+            or (source.revision, source.native_fingerprint) != (identity.revision, snapshot.observed_fingerprint)
+            or not _body_is_pinned(source)
+            or _matches_native(source, (snapshot.entry, *snapshot.pages, snapshot.pcb))):
+        return dict(state="UNVERIFIED", reason="pcb_netlist_source_or_cut_unverified")
+    try:
+        raw = json.loads(source.data, object_pairs_hook=nets.unique_object)
+        if raw["projectId"] != identity.project_id:
+            return dict(state="UNVERIFIED", reason="netlist_project_unverified")
+        parts = nets.parse(raw)
+    except _ERRORS:
+        return dict(state="UNVERIFIED", reason="invalid_netlist_original")
+
+    saved = read_saved_pcb_endpoints(snapshot)
+    # Missing rows for a *different*, uniquely identified owner cannot
+    # invalidate a literal conflict on this one. Reject all other failures:
+    # a bad capture, duplicate key or ambiguous inventory can affect the join.
+    issues = []
+    for gap in saved["issues"]:
+        if gap["reason"] != "saved_endpoint_owner_coverage_missing" or not gap["object_id"]:
+            return dict(state="UNVERIFIED", reason=gap["reason"])
+        issues.append(dict(reason=gap["reason"], uid=gap["object_id"], pin=None,
+                           file=gap["file"], line=gap["line"]))
+    if not saved["items"] or (saved["state"] != "READ" and not issues):
+        return dict(state="UNVERIFIED", reason="saved_endpoint_cut_unverified")
+    actual = {(row["uid"], row["pin"]): row for row in saved["items"]}
+    if len(actual) != len(saved["items"]) or any(not uid for uid, _ in actual):
+        return dict(state="UNVERIFIED", reason="saved_endpoint_uid_inventory_unverified")
+    expected = {(uid, pin): net for uid, part in parts.items() for pin, net in part.pins.items()}
+    keys = {row["props"]["Unique ID"]: key for key, row in raw["components"].items()}
+    path = snapshot.pcb.relative_path
+    for (uid, pin), row in actual.items():
+        if (uid, pin) not in expected:
+            issues.append(dict(reason="retained_pcb_pin_missing", uid=uid, pin=pin))
+        elif row["pcb_pad_net"] != expected[uid, pin]:
+            detail = _net_difference(row, expected[uid, pin], source, keys[uid], path)
+            issues.append(detail or dict(reason="pcb_pin_location_unverified", uid=uid, pin=pin))
+    for uid, pin in sorted(expected.keys() - actual.keys()):
+        issues.append(dict(reason="saved_pcb_pin_missing", uid=uid, pin=pin))
+    # A declared part with zero pins cannot disappear in the flattened inventory.
+    for uid, part in parts.items():
+        if not part.pins:
+            issues.append(dict(reason="retained_pcb_part_without_pins", uid=uid, pin=None))
+    mismatch = any(row["reason"] == "pcb_pad_net_mismatch" for row in issues)
+    return dict(state="MISMATCH" if mismatch else "UNVERIFIED" if issues else "MATCH",
+                scope="saved_pcb_pad_net_vs_retained_pcb_netlist_only",
+                source=dict(role="PCB", location=source.location, sha256=source.expected_sha256),
+                coverage=dict(saved=len(actual), retained=len(expected), common=len(actual.keys() & expected.keys())),
+                issues=issues)
 
 
 def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, assembly_intent=None):
