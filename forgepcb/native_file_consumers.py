@@ -171,28 +171,33 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
         )
 
         pinned = None
+        unbound_report_location = None
         if verification_report is not None:
             location, data = verification_report
             try:
                 source, expected = _source(evidence.get("verification_report"))
-                pinned = PinnedVerificationReport(source, location, data, expected, identity.project_id,
-                                                  identity.revision, native_fingerprint)
             except _ERRORS:
+                unbound_report_location = location
                 result["assembly_tables"] = {
                     "state": "UNVERIFIED", "issues": ({"state": "UNVERIFIED",
                     "reason": "missing_report_binding", "input": "verification_report", "file": location},),
                 }
+            else:
+                pinned = PinnedVerificationReport(source, location, data, expected, identity.project_id,
+                                                  identity.revision, native_fingerprint)
         if reconcile_tables and "assembly_tables" not in result:
             result["assembly_tables"] = read_reconciliation(
                 snapshot, assembly_intent=assembly_input, verification_report=pinned,
                 tables=table_loader(bound_table_roles(snapshot, pinned)) if assembly_input is not None else ())
         if table_poses:
             result["table_poses"] = _position_tables(snapshot, evidence, pinned, assembly_input,
-                                                     pose_observation, table_loader, bound_table_roles)
+                                                     pose_observation, table_loader, bound_table_roles,
+                                                     unbound_report_location=unbound_report_location)
     return result
 
 
-def _position_tables(snapshot, evidence, report, design, observation, load_tables, bound_table_roles):
+def _position_tables(snapshot, evidence, report, design, observation, load_tables, bound_table_roles,
+                     *, unbound_report_location=None):
     # The same independent, caller-held source descriptors bind each original.
     # Neither the report, the pose file nor the capture can self-issue these pins.
     report_location = None if report is None else report.location
@@ -200,8 +205,11 @@ def _position_tables(snapshot, evidence, report, design, observation, load_table
                "design": None if design is None else design.location,
                "observations": None if observation is None else observation[0]}
     if report is None or design is None or observation is None:
-        missing = tuple({"reason": "missing_" + role, "role": role} for role, file in sources.items()
-                        if file is None)
+        missing = tuple(
+            {"reason": "missing_report_binding", "role": role, "locator": unbound_report_location}
+            if role == "verification_report" and unbound_report_location is not None
+            else {"reason": "missing_" + role, "role": role}
+            for role, file in sources.items() if file is None)
         return {"status": "UNKNOWN", "issues": missing, "sources": sources}
     try:
         _, observed_sha = _source(evidence.get("pose_observation"))

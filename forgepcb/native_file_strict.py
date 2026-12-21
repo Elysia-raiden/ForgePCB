@@ -782,6 +782,12 @@ def _saved_residual(report):
              "parent_identity": "select_independently_retained_parent_identity"}
     issues = []
     for row in raw.get("issues", ()):
+        related = row.get("related")
+        # The residual intent producer provides one declared terminal identity
+        # here, not one related entry for each of its fields.
+        if (row.get("input") == "residual_intent" and type(related) is dict
+                and related.keys() == {"uid", "pin", "owner_id", "local_pad_id"}):
+            row = dict(row, related=(related,))
         issue = _bounded_projection(row, default_input="saved_residual",
                                     next_step=steps.get(row.get("input"), "retain_terminal_intent_and_saved_piece_evidence"))
         for key in ("cause", "cut", "version", "expected_location"):
