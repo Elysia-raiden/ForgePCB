@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 
-from . import jlc_adapter, project, sch_scope
+from . import _device_preserve, jlc_adapter, project, sch_scope
 from .pcb_preflight import _ident, _is_link, _read
 
 
@@ -499,6 +499,23 @@ def _local_page_row(body):
             and (group is None or group == "" or type(group) is int and group == 0))
 
 
+def _compatible_device_label(label, target):
+    """A display label or matching writer descriptor never establishes a reference alone."""
+    if label is None:
+        return True
+    if type(label) is not str:
+        return False
+    if not label.lstrip().startswith(("{", "[")):
+        return True
+    try:
+        fields = _device_preserve._device_name(label, "SCH_PAGE", target)
+    except ValueError:
+        return False
+    # Keep unknown alternatives out of this direct, local ATTR diagnostic.
+    return (fields is not None and fields.keys() == {"uuid", "name", "source"}
+            and fields["uuid"] == target and fields["source"] == "")
+
+
 def _direct_device_references(pages, wanted):
     previews, totals = {}, Counter()
     for name, primary, artifact, first, end, records in pages:
@@ -530,9 +547,8 @@ def _direct_device_references(pages, wanted):
                     or body.get("parentId") not in (None, "")
                     or ("Device" in embedded and embedded["Device"] != target)):
                 continue
-            described = embedded.get("DeviceName")
-            if described is not None and (type(described) is not str or described.lstrip().startswith(("{", "["))):
-                continue  # this narrow branch does not reconcile structured alternatives
+            if not _compatible_device_label(embedded.get("DeviceName"), target):
+                continue
             def origin(row):
                 return NativeReferenceOrigin(name, int(row.source.locator.rpartition(":")[2]),
                                              primary, "SCH_PAGE", row.source.kind, row.header["id"])
