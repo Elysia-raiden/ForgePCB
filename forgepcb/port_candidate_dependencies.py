@@ -215,6 +215,38 @@ def _project(state, fact_cut, scope, cfg):
                                 mode=fact_cut.mode, intersections=intersections))
 
 
+def _valid_selection(target, candidate):
+    return (type(target) is str and target.startswith("port/") and bool(_ID.fullmatch(target[5:]))
+            and type(candidate) is str and bool(_ID.fullmatch(candidate)))
+
+
+def _prepare(state, cut, target, candidate):
+    """Project public facts and the proposed binding from an already pinned recovery."""
+    view = configuration_query.query(state, target=target)
+    if view["status"] != "OK":
+        return _held(view["gaps"][0] if view["gaps"] else "current_target_unverified"), None
+    cfg = state["configuration"]
+    base = dict(state="PARTIAL", reason=None, cut=asdict(cut),
+                target=_public_target(view, cfg, target, candidate), candidate=None,
+                dependency=dict(state="UNKNOWN"), limitations=_LIMITATIONS, read_only=True)
+    row = base["target"]
+    if candidate not in row["declared_candidates"]:
+        return _partial(base, "candidate_not_declared"), None
+    if row["assignment"] is not None and candidate == row["assignment"]["instance"]:
+        return _partial(base, "candidate_already_assigned"), None
+    if row["mode_state"] is None:
+        return _partial(base, "target_not_active_in_current_mode"), None
+    return base, CandidateScope(state["origin"], cut, target, candidate, _source(cfg["library"]))
+
+
+def _authorized_projection(state, cut, base, scope):
+    """Only callers which verified their independent live grant may use this."""
+    try:
+        return base | _project(state, cut, scope, state["configuration"])
+    except _ERRORS:
+        return _partial(base, "candidate_or_mode_coverage_unverified")
+
+
 def read(service: ConfigurationService, *, expected_pin, target, candidate, authorize=None):
     """Read one same-mode dependency closure; the host can only narrow disclosure.
 
@@ -223,38 +255,23 @@ def read(service: ConfigurationService, *, expected_pin, target, candidate, auth
     false or stale result leaves only existing current public target facts.
     """
     if (type(service) is not ConfigurationService or type(expected_pin) is not str or not _PIN.fullmatch(expected_pin)
-            or type(target) is not str or not target.startswith("port/") or not _ID.fullmatch(target[5:])
-            or type(candidate) is not str or not _ID.fullmatch(candidate)):
+            or not _valid_selection(target, candidate)):
         return _held("invalid_port_candidate_request")
     try:
         opened = service.database_path.stat()
         with service._workspace() as workspace:
             state = workspace.recover(expected=expected_pin)
             cut = _cut(state)
-            view = configuration_query.query(state, target=target)
-            if view["status"] != "OK":
-                return _held(view["gaps"][0] if view["gaps"] else "current_target_unverified")
-            cfg = state["configuration"]
-            base = dict(state="PARTIAL", reason=None, cut=asdict(cut),
-                        target=_public_target(view, cfg, target, candidate), candidate=None,
-                        dependency=dict(state="UNKNOWN"), limitations=_LIMITATIONS, read_only=True)
-            row = base["target"]
-            if candidate not in row["declared_candidates"]:
-                result = _partial(base, "candidate_not_declared")
-            elif row["assignment"] is not None and candidate == row["assignment"]["instance"]:
-                result = _partial(base, "candidate_already_assigned")
-            elif row["mode_state"] is None:
-                result = _partial(base, "target_not_active_in_current_mode")
-            else:
-                scope = CandidateScope(state["origin"], cut, target, candidate, _source(cfg["library"]))
+            base, scope = _prepare(state, cut, target, candidate)
+            if base["state"] == "HOLD":
+                return base
+            result = base
+            if scope is not None:
                 grant = _authorize(authorize, workspace, scope)
                 if grant is None:
                     result = _partial(base, "candidate_authority_unavailable")
                 else:
-                    try:
-                        result = base | _project(state, cut, scope, cfg)
-                    except _ERRORS:
-                        result = _partial(base, "candidate_or_mode_coverage_unverified")
+                    result = _authorized_projection(state, cut, base, scope)
                     if _authorize(authorize, workspace, scope) != grant:
                         result = _partial(base, "candidate_authority_changed")
             # One common cut for every fact. Recheck after the last external
