@@ -262,6 +262,14 @@ class ProjectHost:
                 self._retire()
                 return dict(status="STALE")
             answer, recheck = self._check(msg["required"])
+        elif msg.get("op") == "saved-placement" and set(msg) == {"op", "observation_id", "document", "local_id"}:
+            from . import saved_placement
+
+            entry = self.cut.files.entry.name
+            pcb = self.cut.files.pcb.relative_to(self.root).as_posix()
+            answer = saved_placement.observe(entry, _bytes(self.root, entry, self.cut.stamps[entry]),
+                                             pcb, _bytes(self.root, pcb, self.cut.stamps[pcb]),
+                                             msg["document"], msg["local_id"])
         elif msg.get("op") == "saved-symbol-pins" and set(msg) == {"op", "observation_id", "document", "local_id"}:
             from . import saved_symbol_pins
 
