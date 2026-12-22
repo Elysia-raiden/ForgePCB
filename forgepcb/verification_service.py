@@ -236,6 +236,8 @@ class ContinuousVerification:
             rules = tuple(rules)
         self._placement_watch = saved_placement
         self._placement_epoch = None
+        self._arrival_probe = None
+        self._placement_delivery = None
         self._runtime_observer = observe_runtime
         self._runtime_seen = {}
         self._runtime_high = {}
@@ -313,6 +315,9 @@ class ContinuousVerification:
     def _read(self, expected=None):
         try:
             state = self._workspace.recover(expected=expected)
+            if self._arrival_probe is not None:
+                # Retain even a blocked cut, before a watch can reject this delivery.
+                self._arrival_probe.append(state["pin"])
             _history(state, self._prefix)
             scene = self._observe()
             if (type(scene) is not str or not scene.strip()
@@ -761,6 +766,7 @@ class ContinuousVerification:
                 or not constraint.entered_reserve_guard or constraint._job_id != job_id
                 or self.claim_boundary(job_id)[0] != constraint.pin):
             raise ValueError("finish does not identify the original controlled claim")
+        arrival = [] if self._placement_watch is not None else None
         if job_id not in self._running:
             reason = "not_dispatched_or_duplicate"
         else:
@@ -770,7 +776,11 @@ class ContinuousVerification:
             cost = result.usage.cost_micros
             try:
                 self._ledger._finish(digest(job_id), cost, digest(asdict(result)))
-                state = self.sync()
+                self._arrival_probe = arrival
+                try:
+                    state = self.sync()
+                finally:
+                    self._arrival_probe = None
                 if self._configuration and self.claim_boundary(job_id) != self._boundary():
                     reason = "stale_binding"
                 elif state["blockers"]:
@@ -783,12 +793,16 @@ class ContinuousVerification:
                 else:
                     reason = q.finish(job_id, result)
                     if reason == "ACCEPTED":
+                        if arrival and len(arrival) == 1:
+                            self._placement_delivery = (job_id, arrival[0], reason, result)
                         return reason
             except WorkspacePinMismatch:
                 reason = "stale_binding" if constraint is not None else "reconciliation_required"
             except (ValueError, sqlite3.Error, OverflowError, OSError):
                 reason = "reconciliation_required"
             q.cancel(job_id)
+        if arrival and len(arrival) == 1:
+            self._placement_delivery = (job_id, arrival[0], reason, result)
         self._archive.append((job_id, reason, result))
         return reason
 
@@ -796,6 +810,7 @@ class ContinuousVerification:
         """只尝试本控制端排首的指定位置作业。返回 (签收状态, 回执)，未领取返回 None。"""
         from . import placement_check
 
+        self._placement_delivery = None
         if self._configuration or type(job_id) is not str or not job_id:
             raise ValueError("需要原生验证服务与明确作业")
         job = next((item for item in self.jobs if item.job_id == job_id), None)
