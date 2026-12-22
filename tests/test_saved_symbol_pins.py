@@ -77,6 +77,41 @@ class SavedSymbolPinsTests(TestCase):
                 self.board.write_text(self.pcb + rows, encoding="utf-8")
                 self.unknown(self.request())
 
+    def test_literal_part_key_and_each_declaration_are_not_instance_pin_evidence(self):
+        for declared, expected in (("A", True), ("a", False), ("missing/part", False),
+                                   ("", None), (False, None), (None, None)):
+            with self.subTest(declared=declared):
+                page = self.page.replace('"attrs": {}', '"partId": ' + json.dumps(declared))
+                self.sheet.write_text(_definition() + _line("META", "META", docType=2)
+                                      + page, encoding="utf-8")
+                self.board.write_text(self.pcb + _definition() + _line("META", "META", docType=17),
+                                      encoding="utf-8")
+                result = self.host.request(self.request())
+                self.assertEqual(result["status"], "REFERENCE_ONLY")
+                self.assertIs(result["reference"]["part_key_equal"], expected)
+                self.assertEqual(result["pins"], [("p", "01"), ("q", "1")])
+                by_file = {s["file"]: (s["part_line"], s["meta_line"], s["meta_doc_type"])
+                           for s in result["sources"]}
+                self.assertEqual(by_file, {"page.esch2": (2, 7, 2), "board.epcb2": (3, 8, 17)})
+                self.assertIsNone(result["selected_library"])
+                self.assertEqual(result["connectivity"], "UNVERIFIED")
+                self.assertFalse(result["engineering_approval"])
+                self.assertNotIn("missing/part", json.dumps(result))
+
+    def test_declaration_unknown_never_borrowed_from_a_peer(self):
+        for extra in ("", _line("META", "META", docType=True), _line("META", "META", docType="2"),
+                      _line("META", "not-meta", docType=2), _line("META", "META", docType=2)
+                      + _line("META", "other", docType=3)):
+            with self.subTest(extra=extra):
+                self.sheet.write_text(_definition() + extra + self.page, encoding="utf-8")
+                self.board.write_text(self.pcb + _definition() + _line("META", "META", docType=2),
+                                      encoding="utf-8")
+                result = self.host.request(self.request())
+                self.assertEqual(result["status"], "REFERENCE_ONLY")
+                self.assertIsNone(result["reference"]["part_key_equal"])
+                by_file = {s["file"]: s["meta_doc_type"] for s in result["sources"]}
+                self.assertEqual(by_file, {"page.esch2": None, "board.epcb2": 2})
+
     def test_identity_and_literal_link_must_be_unique(self):
         request = self.request()
         self.unknown(request | {"document": "board"})

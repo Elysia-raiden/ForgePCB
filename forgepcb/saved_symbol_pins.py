@@ -64,24 +64,27 @@ def _reference(section, component):
                   and type(embedded) is dict and not embedded.get("Reuse Block")
                   and "Symbol" not in embedded and embedded.get("Symbols") in (None, "[]"),
                   "indirect_component")
-            parts.append(line)
+            parts.append((line, row.get("partId")))
         if head["type"] == "ATTR" and row.get("key") == "Symbol" and row.get("parentId") == component:
             _need(nf._local_page_row(row) and nf._reference_key(row.get("value")), "invalid_symbol_reference")
             attrs.append((row["value"], line))
     _need(len(parts) == len(attrs) == 1, "missing_or_ambiguous_reference")
-    return attrs[0][0], dict(file=section[2], component_line=parts[0], symbol_line=attrs[0][1])
+    line, part_key = parts[0]
+    return attrs[0][0], part_key, dict(file=section[2], component_line=line, symbol_line=attrs[0][1])
 
 
 def _pin_map(section):
     records = _rows(section)
     version = next(records)[2].get("version")
     _need(nf._reference_key(version), "missing_symbol_version")
-    parts, pins, labels = [], {}, {}
+    parts, pins, labels, metadata = [], {}, {}, []
     for line, head, row in records:
         kind, key = head["type"], head["id"]
-        if kind == "PART":
+        if kind == "META" and row is not None:
+            metadata.append((key, line, row.get("docType")))
+        elif kind == "PART":
             _need(row is not None and nf._label(key), "invalid_part")
-            parts.append(key)
+            parts.append((key, line))
         elif kind == "PIN":
             _need(row is not None and nf._reference_key(key), "invalid_pin")
             pins[key] = row["partId"], line
@@ -90,12 +93,21 @@ def _pin_map(section):
             _need(parent not in labels and nf._reference_key(row.get("value")), "ambiguous_pin_number")
             labels[parent] = row["partId"], row["value"], line
     _need(len(parts) == 1 and pins and pins.keys() == labels.keys(), "pin_coverage_unverified")
-    _need(all(pins[k][0] == labels[k][0] == parts[0] for k in pins), "part_mismatch")
+    part, part_line = parts[0]
+    _need(all(pins[k][0] == labels[k][0] == part for k in pins), "part_mismatch")
     _need(len({item[1] for item in labels.values()}) == len(pins), "duplicate_pin_number")
     _need(len(pins) <= 256, "pin_count_outside_scope")
     ids = sorted(pins)
-    return ((version, parts[0], [(k, labels[k][1]) for k in ids]),
-            dict(file=section[2], header_line=section[3],
+    # Keep metadata local to each source. It cannot select a library or
+    # invalidate the common literal labels merely because declarations differ.
+    meta_line = code = None
+    if len(metadata) == 1 and metadata[0][0] == "META":
+        _, meta_line, value = metadata[0]
+        if type(value) is int and 0 <= value <= 255:
+            code = value
+    return ((version, part, [(k, labels[k][1]) for k in ids]),
+            dict(file=section[2], header_line=section[3], part_line=part_line,
+                 meta_line=meta_line, meta_doc_type=code,
                  lines=[(pins[k][1], labels[k][2]) for k in ids]))
 
 
@@ -111,14 +123,16 @@ def observe(entry_name, entry_bytes, documents, document, component):
         sections = list(_sections(documents, declared))
         pages = [s for s in sections if s[1] == document]
         _need(len(pages) == 1 and pages[0][0] == "SCH_PAGE", "ambiguous_page")
-        symbol, origin = _reference(pages[0], component)
+        symbol, part_key, origin = _reference(pages[0], component)
         candidates = [s for s in sections if s[1] == symbol]
         _need(len(candidates) >= 2 and all(s[0] == "SYMBOL" for s in candidates),
               "shared_symbol_unverified")
         _need(any(s[2] == pages[0][2] for s in candidates), "page_definition_missing")
         maps, sources = zip(*(_pin_map(s) for s in candidates))
         _need(all(m == maps[0] for m in maps), "symbol_pin_projection_disagrees")
-        version, _, values = maps[0]
+        version, part, values = maps[0]
+        # Live instances can expose pins even when the saved keys differ.
+        origin["part_key_equal"] = (part_key == part) if nf._label(part_key) else None
         _need(len(values) * len(sources) <= 512, "projection_outside_scope")
         return base | dict(status="REFERENCE_ONLY", document=document, local_id=component,
                            symbol=symbol, version=version,
