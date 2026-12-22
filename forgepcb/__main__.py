@@ -85,7 +85,20 @@ def export(args):
         raw = json.loads(payload, object_pairs_hook=nets.unique_object)
         if "forgepcb" in raw:
             raise ValueError("拒绝重封已有导出证据")
-        sch, pcb, _ = nets.decode(payload)
+
+        def retain_failure(error, native, results):
+            if any(native[side] is False for side in ("schematic", "layout")):
+                export_guard.check(frozen, root, copy, "诊断前")
+                raise ExportEvidenceError(str(error), native, results) from None
+
+        try:
+            sch, pcb, _ = nets.decode(payload, diagnose_empty=options["drc"])
+        except nets.EmptyComponents as error:
+            # A known DRC failure survives the rejected export, not a seal or a
+            # connectivity verdict. Never borrow a result from another capture.
+            native = nets.review_empty_export(raw["value"].get("drc"))
+            retain_failure(error, native, dict(connectivity="UNKNOWN", properties="UNKNOWN"))
+            raise ValueError(str(error)) from None
         count = export_coverage.ground_count(raw["value"]) if options["ground"] else None
         if options.get("ground_geometry"):
             export_coverage.ground_geometry(raw["value"], count,
@@ -96,10 +109,7 @@ def export(args):
             try:
                 report["native"] = nets.review(drc)
             except ValueError as error:
-                native = nets.review_domains(drc)
-                if any(native[side] is False for side in ("schematic", "layout")):
-                    export_guard.check(frozen, root, copy, "诊断前")
-                    raise ExportEvidenceError(str(error), native, report) from None
+                retain_failure(error, nets.review_domains(drc), report)
                 raise
             if options["ground"]:
                 report["ground_fills"] = count

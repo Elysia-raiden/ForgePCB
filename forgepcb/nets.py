@@ -60,7 +60,11 @@ def seal(raw, fingerprint, editor):
     return evidence | {"sha256": sha256(payload.encode()).hexdigest()}
 
 
-def decode(content):
+class EmptyComponents(ValueError):
+    """The requested export returned a same-project pair with empty component maps."""
+
+
+def decode(content, *, diagnose_empty=False):
     raw = json.loads(content, object_pairs_hook=unique_object)
     if raw.get("ok") is not True:
         raise ValueError("原生网表导出未成功")
@@ -71,6 +75,15 @@ def decode(content):
     if "forgepcb" in raw and evidence != seal(raw, required(evidence, "fingerprint"),
                                               required(evidence, "editor")):
         raise ValueError("导出摘要校验失败，请重新导出")
+    if diagnose_empty:
+        # An explicitly empty map differs from missing or malformed pin data.
+        pair = (("schematic", sch), ("board", pcb))
+        empty = [label for label, side in pair if side.get("components") == {}]
+        if empty and all(side.get("version") == "2.0.0" for _, side in pair):
+            for label, side in pair:
+                if label not in empty:
+                    parse(side)  # reject an invalid peer before surfacing DRC
+            raise EmptyComponents("不能用空网表验证连接：器件清单为空 " + ", ".join(empty))
     return parse(sch), parse(pcb), evidence
 
 
@@ -152,6 +165,24 @@ def review_domains(drc):
     values = result.values()
     result["status"] = ("FAIL" if False in values else "UNKNOWN" if None in values else "PASS")
     return result
+
+
+def review_empty_export(drc):
+    """Only on rejected empty exports: unusable rows cannot establish a failure."""
+    if type(drc) is not dict:
+        return review_domains(drc)
+    retained = drc.copy()
+    for side in ("schematic", "layout"):
+        check = drc.get(side)
+        if type(check) is not dict or check.get("pass") is not True:
+            continue  # An explicit false is evidence independently of row details.
+        issues = check.get("issues")
+        if type(issues) is list and issues and not any(
+                type(row) is dict and any(type(row.get(k)) is str and row[k].strip()
+                                          for k in ("rule", "ruleName", "name", "errorType"))
+                for row in issues):
+            del retained[side]  # unknown, not an empty passing array
+    return review_domains(retained)
 
 
 def groups(parts):

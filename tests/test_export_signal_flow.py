@@ -94,7 +94,7 @@ class ExportSignalFlowTests(unittest.TestCase):
 
     def export(self, proposed, *, diagnostic="fixture", drc=True, unknown=None, partial=None,
                command=False, rewrite=None, source_drift=False, advisory_drift=False,
-               netlist_checked=True):
+               netlist_checked=True, diagnostic_drift=False):
         out = self.root.parent / (diagnostic + ".json")
         calls, raw, trace = [], {}, []
         frozen_input = deepcopy(proposed)
@@ -130,9 +130,18 @@ class ExportSignalFlowTests(unittest.TestCase):
                 (copies[0] / "version.ecfg").write_bytes(b"changed after native read")
             return result
 
+        original_review = nets.review_domains
+
+        def diagnostics(*args):
+            result = original_review(*args)
+            if diagnostic_drift:
+                (copies[0] / "version.ecfg").write_bytes(b"changed before diagnostic")
+            return result
+
         copies = []
         actual_check = nets.check
         with (patch.object(cli, "run", side_effect=edge),
+              patch.object(nets, "review_domains", side_effect=diagnostics),
               patch.object(nets, "decode", wraps=nets.decode) as decode,
               patch.object(nets, "check", side_effect=check_netlist) as check,
               patch.object(nets, "review", wraps=nets.review) as review,
@@ -150,6 +159,7 @@ class ExportSignalFlowTests(unittest.TestCase):
                 self.assertRegex(response["reason"], unknown)
                 self.assertIn("已证原生 DRC 失败：layout", response["reason"])
                 self.assertNotIn(str(self.root), response["reason"])
+                self.assertNotIn("private-rule-content", stdout.getvalue())
                 report = None
             elif unknown is None:
                 report = cli.export(opts)
@@ -162,7 +172,8 @@ class ExportSignalFlowTests(unittest.TestCase):
                 else:
                     self.assertIsInstance(raised.exception, cli.ExportEvidenceError)
                     self.assertEqual(raised.exception.report, dict(
-                        status="FAIL", connectivity="PASS", properties="MATCH", native=partial))
+                        status="FAIL", connectivity="PASS" if netlist_checked else "UNKNOWN",
+                        properties="MATCH" if netlist_checked else "UNKNOWN", native=partial))
                     self.assertNotIn(str(self.root), str(raised.exception))
                     self.assertNotIn("private-rule-content", str(raised.exception))
                 report = None
@@ -272,6 +283,79 @@ class ExportSignalFlowTests(unittest.TestCase):
                               layout="layout" not in failed, zero_ratlines=None)
                 _, raw = self.export(data, diagnostic="-".join(failed), unknown=original_message, partial=native)
                 self.assertNotIn("hasMore", raw["value"]["drc"]["ratlines"])
+
+    def test_empty_components_preserve_the_same_calls_drc_failure(self):
+        data = inputs()
+        data["sch"]["components"] = {}
+        data["drc"]["layout"]["issues"] = [{"rule": "private-rule-content"}]
+        self.export(data, diagnostic="empty-sch", command=True, netlist_checked=False,
+                    unknown="空网表.*schematic")
+        data = inputs()
+        data["pcb"]["components"] = {}
+        data["drc"]["schematic"]["pass"] = False
+        del data["drc"]["ratlines"]["hasMore"]
+        self.export(data, diagnostic="empty-pcb", netlist_checked=False,
+                    unknown="空网表.*board.*已证原生 DRC 失败：schematic",
+                    partial=dict(schematic=False, layout=True, zero_ratlines=None, status="FAIL"))
+
+    def test_both_empty_and_two_failures_never_create_a_seal(self):
+        data = inputs()
+        for side in ("sch", "pcb"):
+            data[side]["components"] = {}
+        for side in ("schematic", "layout"):
+            data["drc"][side]["pass"] = False
+        self.export(data, diagnostic="empty-both", netlist_checked=False,
+                    unknown="空网表.*schematic, board.*已证原生 DRC 失败：schematic, layout",
+                    partial=dict(schematic=False, layout=False, zero_ratlines=True, status="FAIL"))
+
+    def test_empty_components_and_unusable_issues_are_not_confirmed_failures(self):
+        for i, issues in enumerate(([None], [{}], [False], [{"rule": "  "}], [{"other": 1}])):
+            with self.subTest(issues=issues):
+                data = inputs()
+                data["sch" if i % 2 else "pcb"]["components"] = {}
+                data["drc"]["schematic" if i % 2 else "layout"]["issues"] = issues
+                self.export(data, diagnostic=f"empty-unusable-{i}", netlist_checked=False, unknown="空网表")
+
+    def test_invalid_rows_neither_erase_a_known_failure_nor_assert_a_second_one(self):
+        data = inputs()
+        data["sch"]["components"] = {}
+        data["drc"]["schematic"]["issues"] = [None]
+        data["drc"]["layout"]["pass"] = False
+        self.export(data, diagnostic="empty-one-unknown", netlist_checked=False,
+                    unknown="已证原生 DRC 失败：layout",
+                    partial=dict(schematic=None, layout=False, zero_ratlines=True, status="FAIL"))
+        data["drc"]["layout"]["pass"] = True
+        data["drc"]["layout"]["issues"] = [{}, {"ruleName": "private-rule-content"}]
+        self.export(data, diagnostic="empty-one-known", netlist_checked=False,
+                    unknown="已证原生 DRC 失败：layout",
+                    partial=dict(schematic=None, layout=False, zero_ratlines=True, status="FAIL"))
+
+    def test_empty_components_do_not_authorize_a_diagnostic_on_drift(self):
+        data = inputs()
+        data["sch"]["components"] = {}
+        data["drc"]["layout"]["pass"] = False
+        with patch.object(nets, "review_domains", wraps=nets.review_domains) as observed:
+            self.export(data, diagnostic="empty-other", netlist_checked=False, unknown="不属于同一工程",
+                        rewrite=lambda raw: raw["value"]["pcb"].update(projectId="other"))
+            self.export(data, diagnostic="empty-sealed", netlist_checked=False, unknown="拒绝重封",
+                        rewrite=lambda raw: raw.update(forgepcb={}))
+            self.export(data, diagnostic="empty-disabled", netlist_checked=False, drc=False, unknown="空网表")
+            self.export(data, diagnostic="empty-version", netlist_checked=False, unknown="空网表",
+                        rewrite=lambda raw: raw["value"]["pcb"].update(version="unknown"))
+            observed.assert_not_called()
+        self.export(data, diagnostic="empty-drift", netlist_checked=False, unknown="诊断前副本已变化",
+                    diagnostic_drift=True)
+
+    def test_empty_components_alone_are_not_a_drc_failure(self):
+        data = inputs()
+        data["sch"]["components"] = {}
+        self.export(data, diagnostic="empty-no-failure", netlist_checked=False, unknown="空网表")
+        del data["drc"]["ratlines"]["hasMore"]
+        self.export(data, diagnostic="empty-invalid-drc", netlist_checked=False, unknown="空网表")
+        data["drc"]["layout"]["pass"] = False
+        data["sch"]["components"] = {"entry": {"props": {"Designator": "U1", "Unique ID": "ref"},
+                                                "pinInfoMap": {}}}
+        self.export(data, diagnostic="no-pins", netlist_checked=False, unknown="空网表")
 
     def test_real_command_exposes_failure_without_changing_error_exit_or_publishing(self):
         data = inputs()
