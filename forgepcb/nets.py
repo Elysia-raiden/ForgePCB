@@ -178,8 +178,12 @@ def changes(a, b):
         if x.ref != y.ref:
             yield "ref_rename", [x.ref, y.ref]
         for field in x.attrs:
-            if x.attrs[field] != y.attrs[field]:
-                yield "property", [y.ref, field, x.attrs[field], y.attrs[field]]
+            left, right = x.attrs[field], y.attrs[field]
+            # Python equates bools with 0/1; distinct JSON declaration types require review.
+            if (left != right
+                    or (type(left) is bool and type(right) in (int, float))
+                    or (type(right) is bool and type(left) in (int, float))):
+                yield "property", [y.ref, field, left, right]
         for pin in sorted(x.pins.keys() | y.pins.keys()):
             left, right = x.pins.get(pin), y.pins.get(pin)
             if left != right and not (left in renames and renames[left] == right):
