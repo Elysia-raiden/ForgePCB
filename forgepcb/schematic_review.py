@@ -229,20 +229,25 @@ def _trace(trace, wires, joins):
     for name, w in selected.items():
         axes[w.a].add(name)
         axes[w.b].add(name)
-    for j in joins:
-        if any(name in selected for name in j.members):
-            axes[j.point].update(name for name in j.members if name in selected)
     neighbors = defaultdict(set)
     for incident in axes.values():
         for name in incident:
             neighbors[name].update(incident)
-    visited, pending = set(), list(axes[trace.start])
+    anchors = {point: axes[point].copy() for point in (trace.start, trace.end)}
+    # Junctions contribute edges per record; a coordinate alone cannot merge records.
+    for j in joins:
+        incident = selected.keys() & j.members
+        for name in incident:
+            neighbors[name].update(incident)
+        if j.point in anchors:
+            anchors[j.point].update(incident)
+    visited, pending = set(), list(anchors[trace.start])
     while pending:
         name = pending.pop()
         if name not in visited:
             visited.add(name)
             pending.extend(neighbors[name] - visited)
-    return bool(visited & axes[trace.end])
+    return bool(visited & anchors[trace.end])
 
 
 def geometry(sheet, pages):
