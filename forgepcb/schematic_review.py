@@ -347,14 +347,15 @@ def geometry(sheet, pages):
                         if excess > 0:
                             issue("LONG_LEAD", r.id, *lead, margin=-excess)
                             metrics[key]["excess_lead_nm"] += excess
-                labels = Counter(glyphs[i].label_key for i in r.glyph_ids
-                                 if i in glyphs and glyphs[i].label_key)
+                # A repeated selection is still the same glyph, not another object.
+                selected_glyph_ids = tuple(dict.fromkeys(i for i in r.glyph_ids if i in glyphs))
+                labels = Counter(glyphs[i].label_key for i in selected_glyph_ids if glyphs[i].label_key)
                 if not set(r.glyph_ids) <= glyphs.keys():
                     gaps.append(f"{key}:缺区域文字标注")
                 for k, count in sorted(labels.items()):
                     if count > 1:
-                        issue("REPEATED_LABEL", r.id, *(i for i in r.glyph_ids
-                              if i in glyphs and glyphs[i].label_key == k), observed=k)
+                        issue("REPEATED_LABEL", r.id, *(i for i in selected_glyph_ids
+                              if glyphs[i].label_key == k), observed=k)
             if r.style in ("power","analog","connector"):
                 if not r.traces or p.junctions is None:
                     gaps.append(f"{key}:缺关键阅读路径或接点覆盖")
