@@ -124,6 +124,8 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
     shapes = []
     for index, part in enumerate(geometry["footprints"]):
         for p in part["pads"]:
+            if not two_sided_smd and not _text(p.get("net")):
+                raise ValueError("焊盘网络须为非空白文本")
             x, y = p["boardAt"]
             pad = Pad(p["net"], x, y, p["width"], p["height"], p["layer"])
             if not two_sided_smd and (type(pad.layer) is not int or pad.layer != 1
@@ -132,6 +134,8 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
             label = part.get("ref", index) if two_sided_smd else part["ref"]
             shapes.append(pad.copper(f"{label}.{p['num']}"))
     for i, t in enumerate(tracks):
+        if not two_sided_smd and not _text(t.get("net")):
+            raise ValueError("线段网络须为非空白文本")
         if two_sided_smd and (not isinstance(t, Mapping) or not _text(t.get("net"))
                               or set(t) != {"net", "points", "layer", "width"}
                               or not isinstance(t.get("points"), (tuple, list))
@@ -143,6 +147,8 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
             raise ValueError("线段尺寸或层错误")
         shapes.append(Copper(t["net"], t["layer"], f"走线{i}", (a, b), t["width"]/2))
     for i, v in enumerate(vias):
+        if not two_sided_smd and not _text(v.get("net")):
+            raise ValueError("过孔网络须为非空白文本")
         if two_sided_smd and (not isinstance(v, Mapping) or set(v) != {"net", "at", "diameter", "drill"}
                               or not _point(v["at"]) or not _text(v["net"])
                               or not finite(v["diameter"]) or not finite(v["drill"])):
