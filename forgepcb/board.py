@@ -83,6 +83,21 @@ class Board:
     unsupported: list[int]
 
 
+def _trace_width_nm(width: Decimal) -> Decimal:
+    # Multiply the coefficient, retaining its scale without using the caller's
+    # Decimal context or expanding the exponent into an integer power of ten.
+    sign, digits, exponent = width.as_tuple()
+    product = []
+    carry = 0
+    for digit in reversed(digits):
+        carry, digit = divmod(digit * 25400 + carry, 10)
+        product.append(digit)
+    while carry:
+        carry, digit = divmod(carry, 10)
+        product.append(digit)
+    return Decimal((sign, tuple(reversed(product)), exponent))
+
+
 def load(path):
     copper = {}
     layers = {}
@@ -126,5 +141,5 @@ def load(path):
         width = data["width"]
         if type(width) not in (int, Decimal) or not 0 < width < 1_000_000:
             raise ValueError(f"第 {line} 行线宽无效")
-        traces.append(Trace(key, line, required(data, "netName"), layer, Decimal(width) * 25400))
+        traces.append(Trace(key, line, required(data, "netName"), layer, _trace_width_nm(Decimal(width))))
     return Board(stack, traces, vias, unknown)
