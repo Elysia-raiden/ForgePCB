@@ -201,7 +201,12 @@ def changes(a, b):
     for uid in sorted(b.keys() - a.keys()):
         yield "added", b[uid].ref
     old, new = groups(a), groups(b)
-    renames = {name: new[key] for key, name in old.items() if key in new and new[key] != name}
+    old_names = {name: key for key, name in old.items()}
+    new_names = {name: key for key, name in new.items()}
+    renames = {name: new[key] for key, name in old.items()
+               if key in new and new[key] != name
+               and (new[key] not in old_names or old_names[new[key]] == key)
+               and (name not in new_names or new_names[name] == key)}
     for before, after in sorted(renames.items()):
         yield "net_rename", [before, after]
     for uid in sorted(a.keys() & b.keys(), key=lambda i: b[i].ref):
