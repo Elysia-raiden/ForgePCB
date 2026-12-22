@@ -210,8 +210,9 @@ def check_modes(report, lib, profile):
                 if pad in taken:
                     issues.append(dict(mode=mode,code="bonded",pad=pad,pins=[taken[pad],alias]))
                 taken[pad] = alias
+            # An explicit unused pin is unexpected even when its value is null.
             if (pins.get(alias) != expected.get(alias) or
-                    (alias in pins and type(pins[alias][0]) is not int)):
+                    (alias in pins and (alias not in expected or type(pins[alias][0]) is not int))):
                 issues.append(dict(mode=mode,code="mux",pin=alias,pad=pad,
                                    expected=expected.get(alias),observed=pins.get(alias)))
     return dict(status="FAIL" if issues else "PASS",scope="declared_modes",input=digest(profile),
