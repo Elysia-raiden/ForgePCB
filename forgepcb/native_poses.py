@@ -180,7 +180,7 @@ def _check_library(domain, live, display, footprint_nets):
         footprint_nets.extend(row for row in rows if row.kind == "NET")
 
 
-def _read_saved(raw, pcb_id):
+def _read_saved(raw, pcb_id, *, strict_layer_keys=False):
     """读原字节、按文档重放，保存活跃符号显示证据的本域位置；不解释绘制细节。"""
     pcb, domain, uid, live = None, None, None, {}
     doc_ids, seen, display, footprint_nets = set(), set(), [], []
@@ -230,6 +230,12 @@ def _read_saved(raw, pcb_id):
             body = _object(payload.removesuffix("|")) if payload != "|" else None
             row = _SourceRow(uid, key, kind, ticket, number, body)
             if domain == "PCB":
+                if strict_layer_keys:
+                    # 层键自带类型，须在折叠票据前检查，不能让异类高票藏掉一整行。
+                    if kind in ("LAYER", "LAYER_PHYS"):
+                        _layer_number(key, kind, {})
+                    elif key.startswith(('["LAYER",', '["LAYER_PHYS",')):
+                        raise ValueError("原生层行键由其他类型占用")
                 prior = pcb_kinds.setdefault(key, kind)
                 if kind != prior and "COMPONENT" in (kind, prior):
                     raise ValueError("原生器件行键跨图元类型复用")
