@@ -127,6 +127,9 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
             or rules.drill >= rules.diameter
             or not all(finite(d) and d >= 0 for d in (rules.edge, rules.clearance))):
         raise ValueError("板框或布线规则尺寸无效")
+    elif (isinstance(geometry, Mapping) and isinstance(geometry.get("units"), Mapping)
+            and "pcb" in geometry["units"] and geometry["units"]["pcb"] != "mil"):
+        raise ValueError("仅支持 mil 几何")
     shapes = []
     for index, part in enumerate(geometry["footprints"]):
         for p in part["pads"]:
