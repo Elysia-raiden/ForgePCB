@@ -206,7 +206,7 @@ def check_modes(report, lib, profile):
         taken = {}
         for alias in sorted(pins.keys() | expected.keys()):
             pad = owners.get(alias)
-            if alias in pins:
+            if alias in pins and pad is not None:
                 if pad in taken:
                     issues.append(dict(mode=mode,code="bonded",pad=pad,pins=[taken[pad],alias]))
                 taken[pad] = alias
