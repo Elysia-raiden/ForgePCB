@@ -134,6 +134,33 @@ class IncompleteLogicalInput(ValueError):
         )
 
 
+def _diagnostic_key(value):
+    # Only expose short, simple keys. Never echo a path or a partial raw prefix.
+    if len(value) <= 64 and value.isascii() and all(c.isalnum() or c in "_-" for c in value):
+        return value
+    return "sha256:" + sha256(value.encode("utf-8")).hexdigest()
+
+
+class IncompleteNativeInput(ValueError):
+    """被拒版本的事实缺口；仅作定位，不代替原件、写许可或当前工程状态。"""
+
+    def __init__(self, snapshot):
+        super().__init__("有效输入不完整")
+        self.input_revision = _diagnostic_key(snapshot.revision)
+        objects = snapshot.index()
+        gaps = {}
+        # Snapshot 按对象 ID 排序；先分组再限样，避免大量铜段遮住叠层等单项。
+        for fact in snapshot.facts:
+            if fact.depends_on is not None and all(k in objects for k in fact.depends_on):
+                continue
+            kind, sep, key = fact.object_id.partition("/")
+            group = gaps.setdefault(kind, dict(kind=kind, count=0, sample=()))
+            group["count"] += 1
+            if len(group["sample"]) < 4:
+                group["sample"] += (kind + sep + _diagnostic_key(key),)
+        self.native_gaps = tuple(gaps.values())
+
+
 def decode(cls, doc):
     try:
         if cls is NativeReadback:
@@ -150,7 +177,7 @@ def decode(cls, doc):
             if not snapshot.complete:
                 if cls is LogicalDesign:
                     raise IncompleteLogicalInput(value, snapshot)
-                raise ValueError("有效输入不完整")
+                raise IncompleteNativeInput(snapshot)
         return value
     except (KeyError, TypeError, IndexError, AttributeError, RecursionError) as exc:
         raise ValueError("无法还原完整版本包") from exc
