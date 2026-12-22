@@ -195,3 +195,68 @@ class PlacementJournal:
             return result
         except _ERRORS:
             return hold
+
+    def barrier(self, *, expected_pin, unresolved=()):
+        """Intersect the full current check with this owner's retained history.
+
+        A fresh queue cannot silently forget an earlier failure. No projection
+        here is an approval or a substitute for a current service receipt.
+        """
+        def blocked(reason):
+            return dict(state="BLOCKED", blockers=(reason,), authorizes_engineering_release=False)
+
+        service = self._service
+        try:
+            with _open(self._path) as db:
+                cut = self._check(db)
+            history = self.read(expected_pin=expected_pin)
+            if history["state"] != "VERIFIED_HISTORY":
+                return blocked("placement_history_unverified")
+            if history["open_findings"]:
+                return blocked("placement_history_open")
+
+            scene, epoch = service._scene, service._placement_epoch
+            version = service._version
+
+            def same_scene():
+                try:
+                    observed = service._observe()
+                    if (type(observed) is str and observed.strip()
+                            and digest([observed, epoch]) == scene == service._scene
+                            and epoch == service._placement_epoch and not service._dirty
+                            and service._pin == expected_pin and service._version is version):
+                        return True
+                except Exception:
+                    # An unavailable read is just as stale as a changed one.
+                    pass
+                service._dirty = True
+                return False
+
+            report = service.barrier(unresolved=unresolved)
+            if report["state"] != "READY_FOR_REVIEW" or report["pin"] != expected_pin:
+                return blocked("current_verification_incomplete")
+
+            def same_local_cut():
+                with service._workspace._claim_guard(expected_pin, version["task"].generation):
+                    with _open(self._path) as db:
+                        if self._check(db) != cut or service._ledger.audit()["checkpoint"] != cut[0]:
+                            return False
+                        service._placement_watch.confirm(epoch)
+                        return True
+
+            # Detect drift during the disk check, then validate the local cut
+            # around the last independent sample. Its callback stays unlocked;
+            # a cached epoch alone cannot show that the owner is still present.
+            # This witnesses a serial cut, not a lease on future state.
+            if not same_scene():
+                return blocked("placement_scene_unverified")
+            if not same_local_cut():
+                return blocked("placement_cut_changed")
+            if not same_scene():
+                return blocked("placement_scene_unverified")
+            if not same_local_cut():
+                return blocked("placement_cut_changed")
+            return dict(state="READY_FOR_REVIEW", blockers=(), pin=expected_pin,
+                        authorizes_engineering_release=False)
+        except _ERRORS:
+            return blocked("placement_cut_unverified")
