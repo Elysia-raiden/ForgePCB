@@ -22,6 +22,7 @@ def normalized(key):
 def records(path: Path):
     """只在 PCB 文档内合并票据。类型变化、删除也参与同一 ID 的竞争。"""
     rows = {}
+    seen = {}
     board_id = client = None
     with path.open(encoding="utf-8-sig") as stream:
         for i, line in enumerate(stream, 1):
@@ -54,9 +55,12 @@ def records(path: Path):
             if type(head["ticket"]) is not int or head["ticket"] < 0:
                 raise ValueError(f"第 {i} 行票据无效")
             version = head["ticket"], client
-            old = rows.get(key)
-            if old and old[0] == version and old[1:3] != (kind, body):
+            identity = key, version
+            declaration = kind, body
+            if identity in seen and seen[identity] != declaration:
                 raise ValueError(f"第 {i} 行相同版本内容冲突")
+            seen[identity] = declaration
+            old = rows.get(key)
             if not old or version > old[0]:
                 rows[key] = version, kind, body, i
     if not board_id:
