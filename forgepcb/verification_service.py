@@ -523,8 +523,6 @@ class ContinuousVerification:
             report = self._sync_configuration(state, scene, versions[consumed:])
             if report["status"] != "PLANNED":
                 blockers = (*blockers, "configuration_plan_unavailable")
-            if self._uncertain_claims:
-                blockers = (*blockers, "claim_reconciliation_required")
         else:
             for version in versions[consumed:]:
                 self._advance(version, scene)
@@ -533,6 +531,8 @@ class ContinuousVerification:
                 self._dirty = False
             for domain, plan in self._plans.items():
                 self._schedule(domain, state["inputs"][domain], plan)
+        if self._uncertain_claims:
+            blockers = (*blockers, "claim_reconciliation_required")
         self._scene = scene
         self._pin = state["pin"]
         self._prefix = (len(state["evidence"]), digest(state["evidence"]))
@@ -704,8 +704,12 @@ class ContinuousVerification:
             if constraint is not None and (boundary is None or boundary[0] != constraint.pin):
                 raise ConfiguredClaimRefused("actual configured claim does not match the authorized pin")
             payload = _payload(job, data, claim_boundary=boundary, activation=activation)
-            if expected_wire is not None and (job.job_id, payload) != expected_wire:
-                return None
+            if expected_wire is not None:
+                if (job.job_id, payload) != expected_wire:
+                    return None
+                # The placement wire stays unchanged. Fence its reservation against
+                # another writer advancing the Workspace after sync's recover().
+                boundary = (state["pin"], self._version["task"].generation)
             row = dict(operation=digest(job.job_id), role="verification", **_claim_identity(req),
                        page_hash=digest(payload), wire_bytes=len(payload.encode()),
                        input_tokens=None, upper_bound=req.estimate_micros)
@@ -723,7 +727,7 @@ class ContinuousVerification:
                                                   runtime_context=(data, activation),
                                                   confirm_reserve=confirm_reserve))
                 if outcome != "claimed":
-                    return None  # This call has exactly one configured target; no fallback.
+                    return None  # Never substitute another job for a guarded claim.
             return job.job_id, payload
 
     def finish(self, job_id, result, *, constraint=None):
@@ -825,9 +829,9 @@ class ContinuousVerification:
         if self._dirty or state["pin"] != self._pin or self._log.checkpoint != state["checkpoint"]:
             blockers.add("scene_or_history_changed")
         catalog, policies = self._rules, self._policies
+        if self._uncertain_claims:
+            blockers.add("claim_reconciliation_required")
         if self._configuration:
-            if self._uncertain_claims:
-                blockers.add("claim_reconciliation_required")
             report, catalog, policies, plan, _ = self._dispatch_plan(state)
             if plan is None:
                 blockers.add("configuration_plan_unavailable")

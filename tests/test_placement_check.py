@@ -1,10 +1,12 @@
 """Native axis check: real Workspace and service, controlled synthetic readbacks."""
 from dataclasses import replace
+import sqlite3
 from unittest import TestCase
+from unittest.mock import patch
 
 from forgepcb.receipts import Finding
 from forgepcb.rules import Interval, Selector
-from forgepcb.transactions import Approval, input_digest
+from forgepcb.transactions import Approval, Workspace, input_digest
 import test_native_placement_service as fixture
 from test_native_placement_rules import POSE
 from test_verification_service import NATIVE, start
@@ -123,3 +125,61 @@ class AxisChecks(TestCase):
         self.assertIsNone(service.run_placement(job))
         self.assertEqual(self.ledger.audit()["calls"], 0)
         self.assertEqual(service.get(job).state, "QUEUED")
+
+    def _advance_while_reading_scene(self, reconcile):
+        db = sqlite3.connect(self.root / "workspace.db")
+        self.addCleanup(db.close)
+        other = Workspace(db, self.store.origin)
+        advance = False
+
+        def observe():
+            nonlocal advance
+            if advance:
+                advance = False
+                other.write_native(self.target, self.approval)
+                if reconcile:
+                    other.reconcile("move")
+            return "scene:1"
+
+        spec = replace(AXIS, selector=Selector(roles=("placement",), objects=(self.a,)))
+        service = start(self.store, self.ledger, (spec,), observe=observe)
+        job, = service.jobs
+        advance = True
+        answer = service.run_placement(job.job_id)
+        self.assertFalse(advance)
+        self.assertEqual(self.ledger.audit()["calls"], 0)
+        self.assertIsNone(answer)
+        self.assertFalse(service.archive)
+        if not reconcile:
+            self.assertIn("readback_required", service.sync()["blockers"])
+            other.reconcile("move")
+        service.sync()
+        replacement, = [j for j in service.jobs if j.state == "QUEUED"]
+        self.assertNotEqual(replacement.job_id, job.job_id)
+        status, result = service.run_placement(replacement.job_id)
+        self.assertEqual((status, result.verdict), ("ACCEPTED", "FAIL"))
+        self.assertEqual(self.ledger.audit()["calls"], 1)
+
+    def test_pending_write_between_workspace_read_and_reserve(self):
+        self._advance_while_reading_scene(False)
+
+    def test_reconciled_write_between_workspace_read_and_reserve(self):
+        self._advance_while_reading_scene(True)
+
+    def test_unclear_placement_reservation_never_runs_or_silently_retries(self):
+        service, key = self.single()
+        reserve = self.ledger._reserve
+
+        def interrupted(rows):
+            reserve(rows)
+            raise OSError("reservation reply lost")
+
+        with patch.object(self.ledger, "_reserve", interrupted):
+            self.assertIsNone(service.run_placement(key))
+        record, = self.ledger.audit()["rows"]
+        self.assertEqual(record["state"], "UNCERTAIN")
+        self.assertFalse(service.archive)
+        self.assertIn("claim_reconciliation_required", service.sync()["blockers"])
+        self.assertIn("claim_reconciliation_required", service.barrier()["blockers"])
+        self.assertIsNone(service.run_placement(key))
+        self.assertEqual(self.ledger.audit()["calls"], 1)
