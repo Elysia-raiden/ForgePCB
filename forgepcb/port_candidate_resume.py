@@ -1,4 +1,4 @@
-"""Host-only continuation of one complete port cursor and one candidate.
+"""Host-only first read and continuation of one port and one candidate.
 
 No authority or current pin comes from the request. The embedding host owns
 the live callback and a one-way retirement Event; this reader neither issues
@@ -84,6 +84,37 @@ def _complete_delta(delta, cut):
     return None, (cursor, events)
 
 
+def _complete_baseline(result, scope):
+    if result["state"] != "BASELINE":
+        return _hold(result["reason"] or "task_baseline_unverified", state=result["state"]), None
+    cursor, baseline = result["cursor"], result["baseline"]
+    cut = scope.cut
+    if (type(cursor) is not dict or type(baseline) is not dict or set(baseline) != {scope.target}
+            or baseline[scope.target]["state"] != "CONFIRMED"
+            or (cursor["scope"], cursor["origin"], cursor["project_id"], cursor["revision"],
+                cursor["generation"], cursor["event_checkpoint"], cursor["workspace_pin"])
+            != ([scope.target], scope.workspace_origin, cut.project_id, cut.revision,
+                cut.generation, cut.event_checkpoint, cut.pin)):
+        return _hold("task_current_baseline_unverified"), None
+    # Do not give the consumer a cursor if any native first-read fields
+    # would be dropped or would have to be inferred across cuts.
+    reconstructed = dict(state="BASELINE", status="OK", reason=None, head=cursor | {"mode": cut.mode},
+                         baseline=baseline, changes=[], total_changes=0, remaining_changes=0,
+                         next_page=None, cursor=cursor)
+    if result != reconstructed:
+        return _hold("task_baseline_not_losslessly_representable"), None
+    return None, (cursor, baseline)
+
+
+def read_initial(service: ConfigurationService, request: dict, *, authorize=None):
+    """Read the current scoped first packet without an old cursor.
+
+    The same independent ResumeAccess as read() is required. No current
+    cut, library, or permission can be supplied by the caller.
+    """
+    return _read(service, request, authorize=authorize, initial=True)
+
+
 def read(service: ConfigurationService, request: dict, *, authorize=None):
     """Read one task for a trusted in-process host; never acknowledge refusal.
 
@@ -91,13 +122,18 @@ def read(service: ConfigurationService, request: dict, *, authorize=None):
     ``since``. ``authorize(workspace)`` is supplied independently by the host
     and returns a live ``ResumeAccess`` for this exact read-only handle.
     """
+    return _read(service, request, authorize=authorize, initial=False)
+
+
+def _read(service, request, *, authorize, initial):
+    keys = {"target", "candidate"} if initial else {"target", "candidate", "since"}
     if (type(service) is not ConfigurationService or type(request) is not dict
-            or request.keys() != {"target", "candidate", "since"} or type(request["since"]) is not dict
+            or request.keys() != keys or (not initial and type(request["since"]) is not dict)
             or not dependencies._valid_selection(request["target"], request["candidate"])):
         return _hold("task_request_invalid")
     target, candidate = request["target"], request["candidate"]
     try:
-        since = deepcopy(request["since"])
+        since = None if initial else deepcopy(request["since"])
         opened = service.database_path.stat()
         with service._workspace() as workspace:
             access, stopped = _authority(workspace, authorize)
@@ -112,11 +148,11 @@ def read(service: ConfigurationService, request: dict, *, authorize=None):
             if cut != scope.cut or state["origin"] != scope.workspace_origin:
                 return _hold("task_cut_mismatch")
 
-            delta = configuration_changes.pull(state, scope=(target,), since=since, page=None, limit=50)
-            stopped, position = _complete_delta(delta, cut)
+            change = configuration_changes.pull(state, scope=(target,), since=since, page=None, limit=50)
+            stopped, position = _complete_baseline(change, scope) if initial else _complete_delta(change, cut)
             if stopped is not None:
                 return stopped
-            cursor, events = position
+            cursor, payload = position
             base, proposed = dependencies._prepare(state, cut, target, candidate)
             if proposed is None:
                 return _hold(base["reason"] or "task_candidate_unverified")
@@ -145,6 +181,10 @@ def read(service: ConfigurationService, request: dict, *, authorize=None):
             if stopped := _lifetime(end_access):
                 return _hold(stopped)
 
+            if initial:
+                return dict(state="BASELINE", baseline=payload, selected=selected, cursor=cursor)
+
+            events = payload
             reasons = []
             if events:
                 reasons.append("confirmed_target_changes_since_cursor")
