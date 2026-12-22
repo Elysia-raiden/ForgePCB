@@ -111,7 +111,8 @@ def load(path):
     for kind, key, data, line in records(path):
         if kind in ("LAYER", "LAYER_PHYS"):
             tag, layer = decode(key)
-            if tag != kind or type(layer) is not int or data.get("layerId", layer) != layer:
+            if (tag != kind or type(layer) is not int or
+                    type(data.get("layerId", layer)) is bool or data.get("layerId", layer) != layer):
                 raise ValueError(f"第 {line} 行层标识不一致")
             if kind == "LAYER_PHYS":
                 order[layer] = data["zIndex"]
