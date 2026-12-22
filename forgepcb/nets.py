@@ -45,7 +45,7 @@ def parse(raw):
                 raise ValueError(f"{ref}.{key} 的引脚标识或网络格式不符")
             pins[key] = pin["net"]
         attrs = {name: props.get(name) for name in
-                 ("Device", "Footprint", "Manufacturer Part", "Value", "Add into BOM")}
+                 ("Device", "Footprint", "Manufacturer Part", "Value", "Add into BOM", "Channel ID")}
         parts[uid] = Part(ref, pins, attrs)
     if not parts or not any(p.pins for p in parts.values()):
         raise ValueError("不能用空网表验证连接")
