@@ -210,8 +210,10 @@ def compare(declared, native, metadata, *, locator, pcb_locator, fingerprint):
                 fields["face"] = _field("UNVERIFIED", face if face in ("T", "B") else None,
                                          file_face, locator=face_loc)
                 if face not in ("T", "B"):
-                    add("UNVERIFIED", "assembly_declared_mount_face_unverified", "face", item_path + "/layer",
-                        loc_saved)
+                    # There is no layer field to point to without a unique
+                    # disposition row containing the field.
+                    where = item_path + "/layer" if len(rows) == 1 and "layer" in item else item_path
+                    add("UNVERIFIED", "assembly_declared_mount_face_unverified", "face", where, loc_saved)
                 else:
                     add("UNVERIFIED", "saved_mount_face_unverified", "face", loc_saved, item_path + "/layer")
             else:

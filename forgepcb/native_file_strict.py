@@ -173,6 +173,11 @@ def _saved_pcb_nets(report):
             issue.update(comparison=row["comparison"], saved_source=row["saved_source"])
         elif row["reason"] == "saved_endpoint_owner_coverage_missing":
             issue.update(file=row["file"], line=row["line"])
+        elif row["reason"] in {"retained_pcb_pin_missing", "saved_pcb_pin_missing"}:
+            # Only the admitted opposite-side original on this missing-pin row.
+            related = _label(row.get("related_locator"), 230)
+            if related is not None:
+                issue["related_locator"] = related
         return issue
 
     return dict(_result(lane["state"], (project(row) for row in lane["issues"])),
@@ -286,10 +291,18 @@ def _assembly_compare(report):
     state = assembly.get("state")
     if state == "MATCH":
         return _result("MATCH")
-    issues = [_issue(row["state"], row["reason"], input="assembly_intent", file=row.get("locator"),
-                     object_id=row.get("uid"), object_ref=row.get("designator"), pin=row.get("number"),
-                     next_step=row.get("next_action", "compare_declared_and_saved_component"))
-              for row in assembly.get("issues", ()) if row["state"] in {"UNVERIFIED", "MISMATCH"}]
+    issues = []
+    for row in assembly.get("issues", ()):
+        if row["state"] not in {"UNVERIFIED", "MISMATCH"}:
+            continue
+        issue = _issue(row["state"], row["reason"], input="assembly_intent", file=row.get("locator"),
+                       object_id=row.get("uid"), object_ref=row.get("designator"), pin=row.get("number"),
+                       next_step=row.get("next_action", "compare_declared_and_saved_component"))
+        if row["reason"] in {"missing_saved_pin", "unexpected_saved_pin"}:
+            related = _label(row.get("related_locator"), 230)
+            if related is not None:
+                issue["related_locator"] = related
+        issues.append(issue)
     if issues:
         return _result("MISMATCH" if any(row["state"] == "MISMATCH" for row in issues) else "UNVERIFIED",
                        issues)

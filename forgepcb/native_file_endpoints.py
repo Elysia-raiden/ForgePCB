@@ -492,6 +492,8 @@ def read_saved_pcb_endpoints(snapshot: NativeFileSnapshot) -> dict:
 
 def compare_saved_pcb_nets(snapshot, source):
     """Compare only current PAD_NET rows to a retained PCB table from this cut."""
+    from .native_files import _relative
+
     identity = snapshot.matched_identity
     if (identity is None or type(source) is not PinnedNetlist or source.role != "PCB"
             or (source.revision, source.native_fingerprint) != (identity.revision, snapshot.observed_fingerprint)
@@ -515,8 +517,6 @@ def compare_saved_pcb_nets(snapshot, source):
         if gap["reason"] != "saved_endpoint_owner_coverage_missing" or not gap["object_id"]:
             result = dict(state="UNVERIFIED", reason=gap["reason"])
             if gap["reason"] in {"saved_endpoint_literal_unverified", "duplicate_saved_endpoint_key"}:
-                from .native_files import _relative
-
                 file, line = gap.get("file"), gap.get("line")
                 if file == snapshot.pcb.relative_path and _relative(file) and type(line) is int and line > 0:
                     result.update(file=file, line=line)
@@ -528,17 +528,37 @@ def compare_saved_pcb_nets(snapshot, source):
     actual = {(row["uid"], row["pin"]): row for row in saved["items"]}
     if len(actual) != len(saved["items"]) or any(not uid for uid, _ in actual):
         return dict(state="UNVERIFIED", reason="saved_endpoint_uid_inventory_unverified")
+    # Coverage-only rows above still have a unique current component UID.
+    saved_uids = {uid for uid, _ in actual} | {row["uid"] for row in issues}
     expected = {(uid, pin): net for uid, part in parts.items() for pin, net in part.pins.items()}
     keys = {row["props"]["Unique ID"]: key for key, row in raw["components"].items()}
     path = snapshot.pcb.relative_path
     for (uid, pin), row in actual.items():
         if (uid, pin) not in expected:
-            issues.append(dict(reason="retained_pcb_pin_missing", uid=uid, pin=pin))
+            issue = dict(reason="retained_pcb_pin_missing", uid=uid, pin=pin)
+            # Only the saved row exists. Do not locate the absent table member.
+            origin = row["pad_net_source"]
+            line = origin["line"]
+            if origin["path"] == path and _relative(path) and type(line) is int and line > 0:
+                where = _located_label(f"{path}:{line}", limit=230)
+                if where is not None:
+                    issue["related_locator"] = where
+            issues.append(issue)
         elif row["pcb_pad_net"] != expected[uid, pin]:
             detail = _net_difference(row, expected[uid, pin], source, keys[uid], path)
             issues.append(detail or dict(reason="pcb_pin_location_unverified", uid=uid, pin=pin))
     for uid, pin in sorted(expected.keys() - actual.keys()):
-        issues.append(dict(reason="saved_pcb_pin_missing", uid=uid, pin=pin))
+        issue = dict(reason="saved_pcb_pin_missing", uid=uid, pin=pin)
+        # Use exactly the table row already joined by the validated unique UID.
+        key = keys[uid]
+        if (uid in saved_uids and "#" not in source.location
+                and _relative(source.location.removeprefix("pcb_netlist/"))
+                and all(_located_label(value) is not None for value in (key, pin, uid))):
+            where = _located_label(
+                source.location + "#" + _pointer("components", key, "pinInfoMap", pin), limit=230)
+            if where is not None:
+                issue["related_locator"] = where
+        issues.append(issue)
     # A declared part with zero pins cannot disappear in the flattened inventory.
     for uid, part in parts.items():
         if not part.pins:
