@@ -90,8 +90,11 @@ def compare(old, new, *, limit=5, offset=0, by_uid=False):
             fields = [f for f in asdict(a) if getattr(a, f) != getattr(b, f)]
         else:
             fields = ["added" if b else "removed"]
-        differences.append({"fields": fields, "before": asdict(a) if a else None,
-                            "after": asdict(b) if b else None})
+        change = {"fields": fields, "before": asdict(a) if a else None,
+                  "after": asdict(b) if b else None}
+        if by_uid:
+            change["object_id"] = key
+        differences.append(change)
     return {"identity": "Unique ID" if by_uid else "Designator",
             "frame": "native", "before": len(old), "after": len(new),
             "count": len(differences), "offset": offset,
