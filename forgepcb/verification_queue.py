@@ -154,6 +154,11 @@ class VerificationQueue:
                 result.record(item)
         return result
 
+    def has_open_finding(self, key, finding_id):
+        """只查指定检查范围的已采信历史，排除未签收和已经关闭的问题。"""
+        history = self._feedback((key,)).history.get(finding_id)
+        return bool(history) and history[-1]["state"] != "resolved"
+
     def get(self, job_id):
         return self._jobs[job_id]
 

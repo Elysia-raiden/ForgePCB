@@ -657,6 +657,9 @@ class ContinuousVerification:
 
     def claim(self, *, constraint=None, confirm_reserve=None):
         """交付 (job_id, 规范文本) 或 None；先用 R10c 持久预留累计上限。"""
+        return self._claim(constraint=constraint, confirm_reserve=confirm_reserve)
+
+    def _claim(self, *, constraint=None, confirm_reserve=None, expected_wire=None):
         if confirm_reserve is not None and (constraint is None or not callable(confirm_reserve)):
             raise ConfiguredClaimRefused("reserve confirmation needs an explicit configured claim")
         if constraint is not None:
@@ -682,7 +685,7 @@ class ContinuousVerification:
                 jobs = (q.candidate() for q in self._queues.values())
                 job = min((j for j in jobs if j), default=None,
                           key=lambda j: (-j.request.priority, j.request.key))
-            if not job:
+            if not job or (expected_wire is not None and job.job_id != expected_wire[0]):
                 return None
             q = self._owners[job.job_id]
             req = job.request
@@ -701,6 +704,8 @@ class ContinuousVerification:
             if constraint is not None and (boundary is None or boundary[0] != constraint.pin):
                 raise ConfiguredClaimRefused("actual configured claim does not match the authorized pin")
             payload = _payload(job, data, claim_boundary=boundary, activation=activation)
+            if expected_wire is not None and (job.job_id, payload) != expected_wire:
+                return None
             row = dict(operation=digest(job.job_id), role="verification", **_claim_identity(req),
                        page_hash=digest(payload), wire_bytes=len(payload.encode()),
                        input_tokens=None, upper_bound=req.estimate_micros)
@@ -759,6 +764,38 @@ class ContinuousVerification:
             q.cancel(job_id)
         self._archive.append((job_id, reason, result))
         return reason
+
+    def run_placement(self, job_id, *, recheck=None):
+        """只尝试本控制端排首的指定位置作业。返回 (签收状态, 回执)，未领取返回 None。"""
+        from . import placement_check
+
+        if self._configuration or type(job_id) is not str or not job_id:
+            raise ValueError("需要原生验证服务与明确作业")
+        job = next((item for item in self.jobs if item.job_id == job_id), None)
+        if job is None or job.state != "QUEUED":
+            return None
+        if job.request.binding.snapshot.snapshot_kind != "native":
+            raise ValueError("仅支持原生位姿作业")
+        data = self._version["inputs"]["native"]
+        # 先从规范输入和固定目录重建，不能把队列里留存的区间直接当作独立依据。
+        plan = rule_inputs.precheck(data, self._rules, mode=_mode(self._version, "native"),
+                                    exceptions=self._exceptions)
+        row, = (r for r in plan["activations"] if (r["check_id"], r["scope"]) == job.request.key)
+        placement_check.validate(row, recheck)
+        if recheck is not None and not self._queues["native"].has_open_finding(job.request.key, recheck):
+            raise ValueError("当前检查范围没有该待复核问题")
+        expected = _payload(job, data, activation=row)
+        ticket = self._claim(expected_wire=(job_id, expected))
+        if ticket is None:
+            return None
+        _, payload = ticket
+        try:
+            result = placement_check._measure(payload, row, recheck)
+        except Exception:
+            req = job.request
+            result = CheckResult(req.binding.snapshot.revision, *req.key, "ERROR", "UNKNOWN",
+                                 input_hash=req.input_hash)
+        return self.finish(job_id, result), result
 
     def run_one(self, local_checker):
         """确定性本地替身接收与预留时相同的 UTF-8 描述符；异常不是工程违规。"""
