@@ -200,6 +200,10 @@ def _match(rule, subject, fragment):
     if (subject.role == _CIRCUIT_ROLE) != (rule.validator == _CIRCUIT_VALIDATOR):
         return None
     select = rule.selector
+    # 同一目录新增位姿规则时，不把旧的网/线通配规则扩到器件位置。
+    if (rule.domain == "native" and subject.role == "placement"
+            and subject.object_id.startswith("placement/") and "placement" not in select.roles):
+        return None
     unknown = []
     for field, wanted, current in (("role", select.roles, subject.role),
                                    ("object", select.objects, subject.object_id),

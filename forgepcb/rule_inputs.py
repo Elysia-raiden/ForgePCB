@@ -2,8 +2,8 @@
 
 支持逻辑域单一 channel（含其明确工况、区域、信号层）及专用验证器显式启用的
 当前工况电路场景，原生域全部网络与单层线铜。原生读回无工况，必须另给可信工况；
-接口由规则的稳定网络 ID
-显式指定，不能从名称、位号推断。跨线检查在 Rule.required_inputs 列出额外
+显式选择 placement 角色时按持久器件键展开位姿。
+接口由规则的稳定网络 ID 显式指定，不能从名称、位号推断。跨线检查在 Rule.required_inputs 列出额外
 的 rule-input/<id> 根；线段仅支持整段例外，不推断分区、面铜或导通。
 """
 from collections import defaultdict
@@ -88,7 +88,13 @@ def project(data, *, mode=None, rules=()):
     if type(data) is NativeReadback and mode is not None:
         facts = data.snapshot()
         missing = ("trace-coverage",) if data.physical.traces is None else ()
-        return View(facts, mode, tuple(_native_subjects(data)), missing)
+        subjects = tuple(_native_subjects(data))
+        if any(rule.domain == "native" and mode in rule.modes and "placement" in rule.selector.roles
+               for rule in rules):
+            # 依据完整身份投影而非仅遍历已读到的位姿；缺位姿也须有待核对象。
+            subjects += tuple(Subject(fact.object_id, "placement", None, (Fragment("pose"),))
+                              for fact in facts.facts if fact.object_id.startswith("placement/"))
+        return View(facts, mode, subjects, missing)
     raise ValueError("需要规范逻辑输入（自带工况）或原生读回（另需工况）")
 
 
