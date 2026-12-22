@@ -135,7 +135,7 @@ def _history(state, prefix):
         raise ValueError("事件缺号或现场与历史不一致")
 
 
-def _payload(job, data, *, claim_boundary=None):
+def _payload(job, data, *, claim_boundary=None, activation=None):
     """只取检查依赖闭包的事实引用、直接选择的器件参数和绑定，不传原件或整工程。"""
     req = job.request
     binding = req.binding
@@ -157,6 +157,20 @@ def _payload(job, data, *, claim_boundary=None):
                     check_id=binding.check_id, scope=binding.scope, version=binding.checker_version,
                     input_hash=req.input_hash, runtime_epoch=req.runtime_epoch,
                     facts=facts, parts=parts, widths_nm=widths)
+    if (binding.snapshot.snapshot_kind == "native" and activation is not None
+            and activation["fragment_id"] == "pose"):
+        # 只披露命中对象；其余位姿即使是显式依赖，也只提供上方的事实引用。
+        key = activation["object_id"]
+        if (key not in binding.roots or "placement" not in activation["selector"]["roles"]
+                or (activation["check_id"], activation["scope"]) != req.key
+                or activation["input_hash"] != req.input_hash or not req.input_hash):
+            raise ValueError("位姿与当前检查范围不符")
+        position, = (p for p in data.physical.placements if "placement/" + p.component_id == key)
+        pose = asdict(position.pose)
+        if digest(pose) != facts[key][1]:
+            raise ValueError("位姿与本次读回不符")
+        envelope["placement"] = dict(object_id=key, pose=pose, metric=activation["metric"],
+                                     unit=activation["unit"], interval=activation["interval"])
     if claim_boundary is not None:
         pin, task_generation = claim_boundary
         envelope.update(workspace_pin=pin, task_generation=task_generation)
@@ -275,9 +289,13 @@ class ContinuousVerification:
     @property
     def jobs(self):
         """各域当前有效范围的最新请求，含等待原因、原始代次、引用来源。"""
-        return tuple(self._queues[d].latest((a["check_id"], a["scope"]))
-                     for d, plan in self._plans.items() for a in plan["activations"]
-                     if a["applicability"] != "NOT_APPLICABLE" and self._eligible(d, a))
+        return tuple(job for job, _ in self._active_jobs())
+
+    def _active_jobs(self):
+        for domain, plan in self._plans.items():
+            for row in plan["activations"]:
+                if row["applicability"] != "NOT_APPLICABLE" and self._eligible(domain, row):
+                    yield self._queues[domain].latest((row["check_id"], row["scope"])), row
 
     def _eligible(self, domain, row):
         return (not self._configuration or domain == "logical"
@@ -529,11 +547,12 @@ class ContinuousVerification:
         """根据当前持有量刷新可排状态。仅为预检，并发竞争在交付前由账本裁决。"""
         limits = self._ledger.budget
         usage = self._ledger.audit()
-        for job in self.jobs:
+        for job, activation in self._active_jobs():
             if job.state != "QUEUED" and job.reason != "budget_reservation_denied":
                 continue
             domain = job.request.binding.snapshot.snapshot_kind
-            payload = _payload(job, self._version["inputs"][domain], claim_boundary=self._boundary())
+            payload = _payload(job, self._version["inputs"][domain], claim_boundary=self._boundary(),
+                               activation=activation)
             available = (not usage["overrun"] and usage["calls"] < limits.max_calls
                          and usage["bytes"] + len(payload.encode()) <= limits.max_bytes
                          and usage["held_micros"] + job.request.estimate_micros <= limits.max_cost_micros
@@ -681,7 +700,7 @@ class ContinuousVerification:
             boundary = self._boundary()
             if constraint is not None and (boundary is None or boundary[0] != constraint.pin):
                 raise ConfiguredClaimRefused("actual configured claim does not match the authorized pin")
-            payload = _payload(job, data, claim_boundary=boundary)
+            payload = _payload(job, data, claim_boundary=boundary, activation=activation)
             row = dict(operation=digest(job.job_id), role="verification", **_claim_identity(req),
                        page_hash=digest(payload), wire_bytes=len(payload.encode()),
                        input_tokens=None, upper_bound=req.estimate_micros)
