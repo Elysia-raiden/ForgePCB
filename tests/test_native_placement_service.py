@@ -21,7 +21,7 @@ from test_verification_service import BUDGET, NATIVE, response, start
 
 
 class NativePlacementServiceTests(TestCase):
-    def setUp(self):
+    def setUp(self, *, move_x_nm=201):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
@@ -32,7 +32,7 @@ class NativePlacementServiceTests(TestCase):
         self.a = "placement/" + ids["orig"]
         self.b = "placement/" + ids["fixed"]
         self.target = native_child(first, design, placements=tuple(
-            replace(p, pose=replace(p.pose, x_nm=201)) if p.component_id == ids["orig"] else p
+            replace(p, pose=replace(p.pose, x_nm=move_x_nm)) if p.component_id == ids["orig"] else p
             for p in first.physical.placements))
         task = replace(TASK, requirements=(("D1", "Move A only"),),
                        rules=(("native", self.a),), sources=SOURCES)

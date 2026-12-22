@@ -21,6 +21,7 @@ import sqlite3
 from . import circuit_evidence, rule_inputs
 from .context_ledger import Ledger
 from .events import EventLog
+from .placement_watch import PlacementUnavailable, PlacementWatch
 from .project import canonical, digest
 from .receipts import CheckResult
 from .source_checks import Source
@@ -222,11 +223,19 @@ class ConfiguredClaim:
 
 class ContinuousVerification:
     def __init__(self, workspace, rules, policies, ledger, observe_scene, *,
-                 observe_runtime=None, exceptions=(), expected=None, _configuration=False):
+                 observe_runtime=None, exceptions=(), expected=None, _configuration=False,
+                 saved_placement=None):
         if not isinstance(workspace, Workspace) or type(ledger) is not Ledger or not callable(observe_scene):
             raise ValueError("需要工程、预算池与独立现场读回")
         if observe_runtime is not None and not callable(observe_runtime):
             raise ValueError("运行端读回须为本地可调用对象")
+        if saved_placement is not None:
+            if (type(saved_placement) is not PlacementWatch or type(workspace) is not Workspace
+                    or _configuration or exceptions):
+                raise ValueError("保存位姿复验需要独立的单器件原生工作区")
+            rules = tuple(rules)
+        self._placement_watch = saved_placement
+        self._placement_epoch = None
         self._runtime_observer = observe_runtime
         self._runtime_seen = {}
         self._runtime_high = {}
@@ -309,6 +318,10 @@ class ContinuousVerification:
             if (type(scene) is not str or not scene.strip()
                     or self._ledger.budget.project != state["task"].project_id):
                 raise ValueError("现场未核实或预算池工程不匹配")
+            if self._placement_watch is not None:
+                epoch = self._placement_watch.observe(self._workspace, state, self._rules)
+                state["placement_epoch"] = epoch
+                scene = digest([scene, epoch])
             if (self._scene is not None and scene != self._scene) or "parent_drift" in state["blockers"]:
                 self._dirty = True
             return state, scene
@@ -534,6 +547,8 @@ class ContinuousVerification:
         if self._uncertain_claims:
             blockers = (*blockers, "claim_reconciliation_required")
         self._scene = scene
+        # A read-only barrier may see a newer grant, but must not retarget a pending claim.
+        self._placement_epoch = state.get("placement_epoch")
         self._pin = state["pin"]
         self._prefix = (len(state["evidence"]), digest(state["evidence"]))
         self._budget()
@@ -620,6 +635,8 @@ class ContinuousVerification:
                     except (OSError, ValueError, sqlite3.Error) as error:
                         raise ConfiguredClaimRefused("configured claim lost its guarded Workspace cut") from error
                     object.__setattr__(constraint, "_entered_guard", True)
+                if self._placement_watch is not None:
+                    self._placement_watch.confirm(self._placement_epoch)
                 may_have_hold = True
                 try:
                     self._ledger._reserve([row])
@@ -660,6 +677,8 @@ class ContinuousVerification:
         return self._claim(constraint=constraint, confirm_reserve=confirm_reserve)
 
     def _claim(self, *, constraint=None, confirm_reserve=None, expected_wire=None):
+        if self._placement_watch is not None and expected_wire is None:
+            return None  # Only run_placement can dispatch on this bound service.
         if confirm_reserve is not None and (constraint is None or not callable(confirm_reserve)):
             raise ConfiguredClaimRefused("reserve confirmation needs an explicit configured claim")
         if constraint is not None:
@@ -668,6 +687,10 @@ class ContinuousVerification:
             object.__setattr__(constraint, "_started", True)
         try:
             state = self.sync() if constraint is None else self.sync(expected=constraint.pin)
+        except PlacementUnavailable:
+            if self._placement_watch is not None:
+                return None
+            raise
         except WorkspacePinMismatch:
             raise  # Refused authorization is not an ordinary empty queue.
         except (ValueError, sqlite3.Error, OSError):
@@ -823,6 +846,8 @@ class ContinuousVerification:
         """不消费事件、不排新作业；单独读取全量工程、任务工况、外部现场和规则。"""
         try:
             state, scene = self._read()
+        except PlacementUnavailable:
+            return dict(state="BLOCKED", blockers=("saved_placement_unverified",), domains={})
         except (ValueError, sqlite3.Error, OSError):
             return dict(state="BLOCKED", blockers=("reconciliation_required",), domains={})
         blockers = set(state["blockers"]) | set(unresolved)
