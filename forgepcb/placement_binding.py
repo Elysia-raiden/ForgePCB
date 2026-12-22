@@ -1,13 +1,15 @@
 """Read-only comparison of one saved placement with an independently pinned capture."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from . import native_files as nf
 from .constraints import scaled_integer
 from .event_inputs import NativeReadback
+from .events import impact
 from .identity_history import Head
 from .pose_delta import InstanceLink
-from .project_host import ProjectHost
+from .project_host import ProjectHost, _inventory
+from .transaction_inputs import IncompleteNativeInput
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,10 @@ def _current(provider):
         scope = provider()
     except Exception:
         return None
+    return _valid_scope(scope)
+
+
+def _valid_scope(scope):
     if (type(scope) is not PlacementScope or type(scope.target) is not InstanceLink
             or type(scope.locked) is not bool or type(scope.head) is not Head
             or type(scope.head.generation) is not int or type(scope.target.instance) is not tuple
@@ -100,5 +106,87 @@ def compare(host, data, *, current):
         if not authorized() or not cut.current() or not authorized():
             return dict(status="STALE")
         return result
+    except nf._ERRORS:
+        return dict(status="UNVERIFIED")
+
+
+def preview_change(previous_host, before, current_host, after, *, current):
+    """Show one adjacent pose change, without manufacturing a commit or a receipt.
+
+    The trusted owner supplies both grants together, in order, with the same
+    coordinate datum. This narrow path rejects rekeys. Incomplete captures
+    still require a full recheck; the delta is never a dispatch instruction.
+    """
+    def grants():
+        try:
+            pair = current()
+        except Exception:
+            return None
+        if type(pair) is tuple and len(pair) == 2 and all(map(_valid_scope, pair)):
+            return pair
+        return None
+
+    def location(row, snapshot):
+        # Report coverage by kind, not unrelated component or net identities.
+        gaps = () if snapshot.complete else IncompleteNativeInput(snapshot).native_gaps
+        return dict(observation_id=row["observation_id"], line=row["line"], pose=row["saved"],
+                    gaps={g["kind"]: g["count"] for g in gaps})
+
+    pair = grants()
+    if (not pair or type(before) is not NativeReadback or type(after) is not NativeReadback
+            or type(previous_host) is not ProjectHost or type(current_host) is not ProjectHost
+            or previous_host is current_host):
+        return dict(status="UNVERIFIED")
+    left, right = pair
+    hosts = (previous_host, current_host)
+    cuts = tuple(host.cut for host in hosts)
+
+    def same_sessions():
+        return all(cut is not None and host.cut is cut and not host.closed and host.key == scope.observation_id
+                   for host, cut, scope in zip(hosts, cuts, pair))
+
+    def retained():
+        return grants() == pair and same_sessions()
+
+    try:
+        if (left.target != right.target or left.document != right.document
+                or left.observation_id == right.observation_id
+                or after.observation()["parent"] != asdict(before.expected)
+                or after.physical.parent_sha256 != before.expected_physical_sha256):
+            return dict(status="UNVERIFIED")
+        rows = []
+        for host, data, scope in zip(hosts, (before, after), pair):
+            result = compare(host, data, current=lambda scope=scope: scope if retained() else None)
+            if result["status"] != "MATCH":
+                return dict(status=result["status"])
+            rows.append(result)
+        old, new = before.snapshot(), after.snapshot()
+        change = impact(old, new)
+        a, b = (row["saved"] for row in rows)
+        reply = dict(status="REFERENCE_ONLY", object_id=rows[0]["object_id"],
+                     before=location(rows[0], old), after=location(rows[1], new),
+                     changed=tuple(key for key in a if a[key] != b[key]),
+                     delta_nm=(b["x_nm"] - a["x_nm"], b["y_nm"] - a["y_nm"]),
+                     full_recheck=change.full_recheck, authorizes_dispatch=False,
+                     engineering_approval=False)
+        # A quick inventory can reject a changed set but cannot witness file
+        # contents or the session. Bracket the successor with full predecessor
+        # reads, then confirm both live observation identities after disk I/O.
+        # This serial handoff is not an atomic filesystem snapshot.
+        if not retained():
+            return dict(status="STALE")
+        try:
+            if any(_inventory(host.root)[1] != cut.stamps for host, cut in zip(hosts, cuts)):
+                return dict(status="STALE")
+        except (OSError, ValueError):
+            return dict(status="STALE")
+        if not (cuts[0].current() and cuts[1].current() and cuts[0].current() and retained()):
+            return dict(status="STALE")
+        # The last owner sample above is the observation point. Both byte
+        # witnesses must span it. Check live session identities locally after
+        # these reads; calling the provider again would move that point.
+        if not cuts[1].current() or not cuts[0].current() or not same_sessions():
+            return dict(status="STALE")
+        return reply
     except nf._ERRORS:
         return dict(status="UNVERIFIED")
