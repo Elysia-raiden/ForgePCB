@@ -362,8 +362,10 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
         measurements.append(dict(group=group, code=code, status=state, source=asdict(source),
                                  objects=subjects, **details))
 
-    def margin(group, code, source, subjects, observed, minimum, **details):
-        state = ("FAIL" if observed is not None and (observed < 0 or minimum is not None and observed < minimum)
+    def margin(group, code, source, subjects, observed, minimum, *, known_lower_bound=None, **details):
+        # A lower bound can prove failure without identifying the exact minimum.
+        bound = minimum if minimum is not None else known_lower_bound
+        state = ("FAIL" if observed is not None and (observed < 0 or bound is not None and observed < bound)
                  else "UNKNOWN" if observed is None or minimum is None else "PASS")
         row(group, code, state, source, subjects, measured_nm=observed, minimum_nm=minimum,
             margin_nm=observed - minimum if observed is not None and minimum is not None else None,
@@ -485,11 +487,12 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
                            _gap(sweep, world[other_id], True), access.gap_nm, **extra)
             for obstacle in scene.obstacles:
                 if obstacle.blocks_access and pose.face in obstacle.faces:
-                    clearance = None if obstacle.gap_nm is None or access.gap_nm is None else max(
-                        obstacle.gap_nm, access.gap_nm)
+                    limits = (obstacle.gap_nm, access.gap_nm)
+                    lower_bound = max((limit for limit in limits if limit is not None), default=None)
+                    clearance = None if None in limits else lower_bound
                     margin("access", "service_" + obstacle.purpose, obstacle.source,
                            (key, obstacle.obstacle_id), _gap(sweep, obstacle.box, not obstacle.planar),
-                           clearance, **extra)
+                           clearance, known_lower_bound=lower_bound, **extra)
 
     def summarize(rows, empty="NOT_REQUESTED"):
         states = {item["status"] for item in rows}
