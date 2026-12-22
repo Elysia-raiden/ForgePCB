@@ -906,7 +906,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      residual_intent_path: Path | None = None,
                      verification_report_path: Path | None = None, bom_path: Path | None = None,
                      positions_path: Path | None = None, assembly_bom_path: Path | None = None,
-                     assembly_positions_path: Path | None = None) -> NativeFilesReport:
+                     assembly_positions_path: Path | None = None,
+                     _keep_check=None) -> NativeFilesReport:
     """Fence the explicit native and independently retained auxiliary originals."""
     try:
         retained = _json_input(identity_path, limit=_RECORD_LIMIT)
@@ -1225,7 +1226,19 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
         current_assets = (("identity", retained), *stored.items(),
                           *(("current_native_files", row) for row in _captured_assets(current_captures[0])))
         try:
-            _close_captured_inputs((*current_assets, *parent_assets), verify_payloads=bool(parent_assets))
+            selected = (*current_assets, *parent_assets)
+            _close_captured_inputs(selected, verify_payloads=bool(parent_assets))
         except _Stop as failure:
             return _withheld(True, failure.gap)
+        if _keep_check is not None:
+            # Only this request can recheck the exact admitted set. Do not
+            # expose source bytes or reopen unrelated optional paths.
+            def current():
+                try:
+                    _close_captured_inputs(selected, verify_payloads=True)
+                except _Stop:
+                    return False
+                return True
+
+            _keep_check(current)
     return report

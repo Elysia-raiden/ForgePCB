@@ -899,7 +899,7 @@ def _selected(required):
     return selected
 
 
-def inspect(files, *, required, identity_path=None, **evidence_paths):
+def inspect(files, *, required, identity_path=None, _keep_check=None, **evidence_paths):
     """Evaluate only requested domains, retaining the existing exact read fence."""
     from . import native_files
 
@@ -912,6 +912,7 @@ def inspect(files, *, required, identity_path=None, **evidence_paths):
                                                   ("rectangular_copper", "rectangular-copper")) if cli in selected)
     observed = (native_files.inspect(files) if identity_path is None
                 else native_files.inspect_retained(files, identity_path=identity_path,
+                                                   _keep_check=_keep_check,
                                                    saved_pcb_nets="saved-pcb-nets" in selected,
                                                    assembly_tables="assembly-tables" in selected,
                                                    table_poses="saved-position-tables" in selected,

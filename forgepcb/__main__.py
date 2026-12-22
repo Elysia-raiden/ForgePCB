@@ -149,6 +149,9 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     if args.command == "control":
         from . import control
         return control.build(args,export)
+    if args.command == "host":
+        from . import project_host
+        return project_host.command(args)
     if args.command == "assign":
         from . import resources
         return resources.command(args)
@@ -237,6 +240,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    from . import project_host
+    project_host.add_parser(commands)
     p = commands.add_parser("control", help="分配接口，生成双页 MCU 控制板并进行客户端复验")
     p.add_argument("source", type=Path)
     for field in ("library","layout","scripts","format-dir","out"):
@@ -432,7 +437,11 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                               and data.get("status") in {"HOLD", "UNVERIFIED"})
                           or (args.config_action == "results"
                               and data.get("status") in {"HOLD", "UNVERIFIED"}))
-        if args.command == "circuit":
+        if args.command == "host":
+            if data is None:
+                return 0
+            code = int(data["status"] not in ("OBSERVED", "COPIED"))
+        elif args.command == "circuit":
             code = circuit_cli.exit_code(args, data)
         elif args.command == "native-files":
             code = (int(data["strict"]["state"] != "MATCH") if "strict" in data
@@ -443,7 +452,7 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     if args.command == "workbench" and code == 0:
         return 0
     # Machine-facing commands also work when redirected to a legacy Windows codepage.
-    line = json.dumps(data, ensure_ascii=args.command in ("config", "circuit", "workbench", "native-files"), separators=(",", ":"))
+    line = json.dumps(data, ensure_ascii=args.command in ("config", "circuit", "workbench", "native-files", "host"), separators=(",", ":"))
     print(line)
     if measure:
         print(json.dumps({"command": args.command, "exit": code, "input_file_bytes": size,

@@ -1,0 +1,368 @@
+"""Single-process local project host. Observations are not grants or approvals."""
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+import stat
+import sys
+import tempfile
+
+from . import native_files as nf, native_file_strict as strict, project
+from .nets import unique_object
+
+
+def _stamp(root, key):
+    # Empty variant/config files are legitimate opaque sidecars, not empty
+    # schematic pages. Do not relax the native document reader.
+    path = root / key
+    if path.suffix.lower() in (".evar", ".ecfg"):
+        info = path.lstat()
+        if not info.st_size:
+            if not stat.S_ISREG(info.st_mode) or nf._is_link(info) or info.st_nlink != 1:
+                raise ValueError("无效的工程附属文件")
+            return (nf._ident(root.lstat()), (), nf._ident(info), 0,
+                    info.st_mtime_ns, info.st_ctime_ns)
+    return nf._stamp(root, key, limit=nf._FILE_LIMIT)
+
+
+def _bytes(root, key, stamp):
+    if stamp[3]:
+        return nf._selected_bytes(root, key, stamp, limit=nf._FILE_LIMIT)
+    if _stamp(root, key) != stamp:
+        raise ValueError("附属文件已变化")
+    return b""
+
+
+def _inventory(root):
+    if nf._is_link(root.lstat()) or not root.is_dir():
+        raise ValueError("请选择真实工程目录")
+    paths = tuple(project.native_files(root))
+    if len(paths) > 3 * nf._PAGE_LIMIT + 2:
+        raise ValueError("超出本地单板观察范围")
+    entries = [p for p in paths if p.suffix.lower() == ".eprj3"]
+    pages = tuple(p for p in paths if p.suffix.lower() == ".esch2")
+    boards = [p for p in paths if p.suffix.lower() == ".epcb2"]
+    if len(entries) != 1 or entries[0].parent != root or len(boards) != 1:
+        raise ValueError("要求一个根入口和一块 PCB，不自动选择候选")
+    files = nf.NativeFileSet(entries[0], pages, boards[0])
+    nf._selected(files)
+    names = tuple(p.relative_to(root).as_posix() for p in paths)
+    if not all(nf._relative(k) for k in names) or len({k.casefold() for k in names}) != len(names):
+        raise ValueError("原生路径不唯一或不受支持")
+    stamps = {k: _stamp(root, k) for k in names}
+    if sum(v[3] for v in stamps.values()) > nf._SET_LIMIT:
+        raise ValueError("本次原件总量超过限制")
+    return files, stamps
+
+
+@dataclass(frozen=True)
+class _Cut:
+    files: nf.NativeFileSet
+    stamps: dict
+    hashes: dict
+
+    @classmethod
+    def capture(cls, root):
+        files, stamps = _inventory(root)
+        hashes = {k: sha256(_bytes(root, k, s)).hexdigest()
+                  for k, s in stamps.items()}
+        if _inventory(root)[1] != stamps:
+            raise ValueError("捕获期间文件集已变更")
+        return cls(files, stamps, hashes)
+
+    @property
+    def fingerprint(self):
+        return project.digest(self.hashes)
+
+    def current(self):
+        try:
+            return self == self.capture(self.files.entry.parent)
+        except (OSError, ValueError):
+            return False
+
+
+def export_copy(root, destination, expected):
+    """Copy native originals only, never workspaces, sidecar reports or credentials."""
+    from .builder import _promote_preflight
+
+    root, destination = root.absolute(), destination.absolute()
+    if (destination.exists() or destination.is_symlink() or
+            destination.resolve().is_relative_to(root.resolve(strict=True))):
+        raise ValueError("导出须选择原工程之外的新目录")
+    cut = _Cut.capture(root)
+    if cut.fingerprint != expected:
+        raise ValueError("工程指纹已变化，拒绝导出")
+    project.validate(root, cut.hashes)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        for name, stamp in cut.stamps.items():
+            output = stage / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open("xb") as stream:
+                stream.write(_bytes(root, name, stamp))
+        if project.snapshot(stage) != cut.hashes or not cut.current():
+            raise ValueError("原件或导出副本变化")
+        _promote_preflight(stage, destination)
+    return dict(status="COPIED", scope="native_files_only", fingerprint=expected,
+                files=len(cut.hashes), engineering_approval=False)
+
+
+def _sources(manifest):
+    if manifest is None:
+        return {}
+    raw = nf._json_input(manifest, limit=nf._RECORD_LIMIT)[3]
+    doc = json.loads(raw, object_pairs_hook=unique_object)
+    if (type(doc) is not dict or set(doc) != {"format", "files"}
+            or doc["format"] != "forgepcb.host-sources/1" or type(doc["files"]) is not dict):
+        raise ValueError("来源目录格式错误")
+    allowed = {"identity_path"} | {k for _, roles in strict._CHECKS.values() for k in roles}
+    result = {}
+    for role, key in doc["files"].items():
+        slot = role + "_path"
+        if slot not in allowed or not nf._relative(key):
+            raise ValueError("未知来源或非法相对路径")
+        result[slot] = manifest.absolute().parent / key
+    return result
+
+
+
+def _reference_view(cut, state, ref):
+    """Reconstruct literal occurrences, never a netlist, library choice or UID alias."""
+    from . import jlc_adapter
+
+    hits, count, skipped = [], 0, []
+    for key, stamp in cut.stamps.items():
+        suffix = Path(key).suffix.lower()
+        if suffix not in (".esch2", ".epcb2"):
+            continue
+        raw = _bytes(cut.files.entry.parent, key, stamp)
+        evidence = jlc_adapter._Evidence()
+        artifact = jlc_adapter.artifact(raw, location=key)
+        doc = jlc_adapter._records(artifact, evidence, read_pad_nets=False, composite=True)
+        if not doc or doc[0][0] != ("PCB" if suffix == ".epcb2" else "SCH_PAGE"):
+            skipped.append(key)
+            continue
+        (kind, uid), records, _, _ = doc
+        attributes = {}
+        for attr in records.get("ATTR", ()):
+            data = attr.body or {}
+            if data.get("key") == "Designator" and nf._label(data.get("parentId")):
+                attributes.setdefault(data["parentId"], []).append((data.get("value"), attr.source.locator))
+        for part in records.get("COMPONENT", ()):
+            local = part.header["id"]
+            refs = list(attributes.get(local, ()))
+            inline = (part.body or {}).get("attrs")
+            if type(inline) is dict and "Designator" in inline:
+                refs.append((inline["Designator"], part.source.locator))
+            if not any(value == ref for value, _ in refs):
+                continue
+            count += 1
+            if len(hits) < 32:
+                hits.append(dict(file=key, domain=kind, document=uid, local_id=local,
+                                 source=part.source.locator, ticket=part.source.ticket,
+                                 designation_source=next(loc for v, loc in refs if v == ref),
+                                 conflicting=any(v != ref for v, _ in refs)))
+    return dict(status="REFERENCE_ONLY", native_state=state, designator=ref, items=hits,
+                total_observed=count, omitted=count-len(hits), skipped=skipped,
+                connectivity="UNVERIFIED", selected_library=None, engineering_approval=False)
+
+
+class ProjectHost:
+    """One owner, one project and one current observation per stdio session."""
+
+    def __init__(self, root, *, sources=None, parent_root=None):
+        self.root = root.absolute()
+        self.sources = _sources(sources)
+        self.manifest = sources
+        self.parent_root = parent_root
+        self.closed = False
+        self._retire()
+
+    def _retire(self):
+        self.key = self.cut = self.native_state = None
+
+    def _observe(self):
+        self._retire()
+        cut = _Cut.capture(self.root)
+        report = nf.inspect(cut.files)
+        if not cut.current():
+            return dict(status="STALE")
+        self.key, self.cut, self.native_state = secrets.token_hex(16), cut, report.state
+        return dict(status=report.state, observation_id=self.key,
+                    fingerprint=cut.fingerprint, native=report.record(),
+                    scope="reference_only", engineering_approval=False)
+
+    def _sources_current(self):
+        # Compare role mappings, not JSON formatting or Windows path aliases.
+        try:
+            current = _sources(self.manifest)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return False
+        return (current.keys() == self.sources.keys() and
+                all(str(path) == str(self.sources[role]) for role, path in current.items()))
+
+    def _check(self, domains):
+        if type(domains) is not list or not domains or any(d not in strict.DOMAINS for d in domains):
+            raise ValueError("请选择受支持的检查域")
+        slots = {"identity_path"} | {s for d in domains for s in strict._CHECKS[d][1]}
+        paths = {s: p for s, p in self.sources.items() if s in slots}
+        parent = None
+        if "parent_files" in slots and self.parent_root is not None:
+            parent = self.parent_root.absolute()
+            paths["parent_files"], parent_stamps = _inventory(parent)
+        rechecks = []
+        report = strict.inspect(self.cut.files, required=domains, _keep_check=rechecks.append, **paths)
+        answer = dict(status=report["strict"]["state"], result=report,
+                      unconfigured_roles=sorted(s.removesuffix("_path") for s in slots - paths.keys()))
+        # A retained observation has exactly one joint fence, even with
+        # multiple domains. Unbound diagnostics need no retained payload.
+        retained = report["state"] == "OBSERVED" and report["identity_state"] == "MATCH"
+        if not rechecks and not retained and answer["status"] == "UNVERIFIED":
+            return answer, None
+        if len(rechecks) != 1 or not callable(rechecks[0]):
+            return {"status": "STALE"}, None
+        recheck = rechecks[0]
+        if parent is None:
+            return answer, recheck
+
+        def current_pair():
+            if not recheck():
+                return False
+            # The reader fences admitted originals, not files added after
+            # enumeration. A second native page changes the predecessor.
+            try:
+                return _inventory(parent)[1] == parent_stamps
+            except (ValueError, OSError):
+                return False
+
+        return answer, current_pair
+
+    def request(self, msg):
+        if self.closed:
+            return dict(status="CLOSED")
+        if type(msg) is not dict:
+            raise ValueError("请求须为对象")
+        if msg == {"op": "close"}:
+            self.closed = True
+            self._retire()
+            return dict(status="CLOSED")
+        if msg == {"op": "observe"}:
+            return self._observe()
+        if self.cut is None or msg.get("observation_id") != self.key:
+            return dict(status="STALE")
+        if not self.cut.current():
+            self._retire()
+            return dict(status="STALE")
+        recheck = None
+        checking = msg.get("op") == "check"
+        if checking and set(msg) == {"op", "observation_id", "required"}:
+            if not self._sources_current():
+                self._retire()
+                return dict(status="STALE")
+            answer, recheck = self._check(msg["required"])
+        elif msg.get("op") == "references" and set(msg) == {"op", "observation_id", "designator"}:
+            if not nf._label(msg["designator"]):
+                raise ValueError("请给出精确位号")
+            answer = _reference_view(self.cut, self.native_state, msg["designator"])
+        else:
+            raise ValueError("不支持该操作")
+        if (answer.get("status") == "STALE" or not self.cut.current()
+                or (recheck is not None and not recheck())
+                or (checking and not self._sources_current())):
+            self._retire()
+            return dict(status="STALE")
+        return dict(answer, observation_id=self.key, fingerprint=self.cut.fingerprint)
+
+
+class LogicalHost:
+    """A separate pinned Workspace, not an inferred binding to any board."""
+
+    def __init__(self, db, origin, pin):
+        from .configuration_service import ConfigurationService
+
+        if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
+            raise ValueError("逻辑会话需要独立保存的可信尾针")
+        self.service = ConfigurationService.open(db, origin, expected_pin=pin)
+        self.pin = pin
+        self.key = None
+        self.closed = False
+
+    def request(self, msg):
+        if self.closed or msg == {"op": "close"}:
+            self.closed, self.key = True, None
+            return dict(status="CLOSED")
+        if type(msg) is not dict:
+            raise ValueError("请求须为对象")
+        if msg == {"op": "observe"}:
+            self.key = None
+            data = self.service.show(expected_pin=self.pin)
+            self.key = secrets.token_hex(16)
+            fields = ("project_id", "revision", "generation", "configuration_status", "workspace_blockers")
+            return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
+                        logical={k: data[k] for k in fields}, engineering_approval=False)
+        if not self.key or msg.get("observation_id") != self.key:
+            return dict(status="STALE")
+        if (msg.get("op") != "query" or set(msg) != {"op", "observation_id", "target"}
+                or not nf._label(msg["target"])):
+            raise ValueError("仅支持显式的只读对象查询")
+        try:
+            data = self.service.query(msg["target"], expected_pin=self.pin)
+        except (ValueError, KeyError, OSError, sqlite3.Error):
+            self.key = None
+            raise
+        return dict(status=data["status"], observation_id=self.key, result=data)
+
+
+def add_parser(commands):
+    parser = commands.add_parser("host", help="打开本地单板会话，观察原件、核对或导出副本")
+    kind = parser.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--root", type=Path, help="原生单板目录")
+    kind.add_argument("--db", type=Path, help="已初始化的逻辑工作区，另需 --origin 和 --pin")
+    parser.add_argument("--origin", type=Path)
+    parser.add_argument("--pin")
+    parser.add_argument("--sources", type=Path, help="可选的独立来源角色目录 JSON")
+    parser.add_argument("--parent-root", type=Path)
+    parser.add_argument("--stdio", action="store_true", help="使用逐行 JSON 的本机会话")
+    parser.add_argument("--export-to", type=Path)
+    parser.add_argument("--expect", help="导出前核对全套原件指纹")
+    return parser
+
+
+def serve(host, source, sink):
+    """No filesystem or write parameters are accepted on the request channel."""
+    for line in source:
+        try:
+            message = json.loads(line, object_pairs_hook=unique_object)
+            result = host.request(message)
+        except (ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error):
+            result = dict(status="ERROR", reason="invalid_request_or_unavailable_input")
+        sink.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
+        sink.flush()
+        if host.closed:
+            break
+
+
+def command(args):
+    if args.db is not None:
+        if (not args.origin or not args.pin or args.sources or args.parent_root or
+                args.export_to or args.expect is not None):
+            raise ValueError("逻辑会话只接受 --db、--origin、--pin 与可选 --stdio")
+        logic = LogicalHost(args.db, args.origin, args.pin)
+        if args.stdio:
+            serve(logic, sys.stdin.buffer, sys.stdout)
+            return None
+        return logic.request({"op":"observe"})
+    if args.origin is not None or args.pin is not None:
+        raise ValueError("原生观察不能借用逻辑工作区的凭据")
+    if args.export_to is not None or args.expect is not None:
+        if (not args.export_to or not args.expect or args.stdio or args.sources or
+                args.parent_root):
+            raise ValueError("导出需单独使用 --root、--export-to 和 --expect")
+        return export_copy(args.root, args.export_to, args.expect)
+    host = ProjectHost(args.root, sources=args.sources, parent_root=args.parent_root)
+    if args.stdio:
+        serve(host, sys.stdin.buffer, sys.stdout)
+        return None
+    return host.request({"op": "observe"})
