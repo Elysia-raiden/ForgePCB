@@ -135,7 +135,8 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
             x, y = p["boardAt"]
             pad = Pad(p["net"], x, y, p["width"], p["height"], p["layer"])
             if not two_sided_smd and (type(pad.layer) is not int or pad.layer != 1
-                                      or p["hole"] or not (pad.width > 0 and pad.height > 0)):
+                                      or p["hole"] or not (pad.width > 0 and pad.height > 0)
+                                      or p.get("shape", "rect") not in ("rect", "RECT")):
                 raise ValueError("仅支持顶层矩形贴片焊盘")
             label = part.get("ref", index) if two_sided_smd else part["ref"]
             shapes.append(pad.copper(f"{label}.{p['num']}"))
