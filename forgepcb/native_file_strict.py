@@ -680,7 +680,13 @@ def _saved_clearance(report):
                                           next_step="select_independently_retained_same_cut_clearance_rules"))
     for row in raw.get("issues", ()):
         if row.get("input") == "board_frame" or row.get("scope") == "board_frame":
-            issues.append(_frame_dependency(row))
+            issue = _frame_dependency(row)
+            if issue["reason"] == "BOARD_OUTLINE_DIMENSIONS_MISMATCH" and issue["state"] == "MISMATCH":
+                sizes = {key: row.get(key) for key in ("observed_size_mil", "expected_size_mil")}
+                if all(type(size) in (list, tuple) and len(size) == 2
+                       and all(type(axis) is str and axis for axis in size) for size in sizes.values()):
+                    issue.update(sizes)
+            issues.append(issue)
             continue
         issue = _bounded_projection(row, default_input="saved_clearance",
                                     next_step="review_original_saved_copper_and_applicable_clearance_rule")
@@ -688,6 +694,17 @@ def _saved_clearance(report):
                     "actual_mil", "source"):
             if row.get(key) is not None:
                 issue[key] = row[key]
+        reason = issue["reason"]
+        if reason == "THROUGH_VIA_DIMENSION" and row.get("dimension") in ("diameter", "drill"):
+            issue["dimension"] = row["dimension"]
+        elif reason == "COPPER_BOARD_EDGE" and row.get("edge") in ("left", "bottom", "right", "top"):
+            issue["edge"] = row["edge"]
+        elif reason == "COPPER_PAIR_SPACING":
+            layers = row.get("native_layers")
+            if (type(layers) in (list, tuple) and 1 <= len(layers) <= 2
+                    and all(type(layer) is int and layer in (1, 2) for layer in layers)
+                    and len(set(layers)) == len(layers)):
+                issue["native_layers"] = layers
         issues.append(issue)
     evaluated = scope["clearance_check"].get("evaluated") is True
     state = _recorded_status(scope["clearance_check"].get("state") if evaluated else None, issues)
