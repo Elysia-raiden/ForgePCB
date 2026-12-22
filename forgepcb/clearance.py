@@ -153,6 +153,9 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
                               or type(t.get("layer")) is not int or not finite(t.get("width"))):
             raise ValueError("线段坐标、尺寸或层错误")
         a, b = t["points"]
+        if (not two_sided_smd and "layer" in t and "width" in t
+                and (type(t["layer"]) is not int or not finite(t["width"]))):
+            raise ValueError("线段尺寸或层错误")
         if tuple(a) == tuple(b) or t["layer"] not in (1, 2) or not t["width"] > 0:
             raise ValueError("线段尺寸或层错误")
         shapes.append(Copper(t["net"], t["layer"], f"走线{i}", (a, b), t["width"]/2))
