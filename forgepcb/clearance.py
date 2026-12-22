@@ -165,7 +165,7 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
         gap = a.gap(b)
         # 即便同网也不允许孔落焊盘或孔间距不足；两个独立焊盘不能重叠。
         if a.net != b.net or (len(a.vertices) != 2 and len(b.vertices) != 2):
-            if gap < rules.clearance or (two_sided_smd and gap == 0):
+            if gap < rules.clearance or ((two_sided_smd or rules.clearance == 0) and gap == 0):
                 raise ValueError(f"{a.name}/{b.name} 净距不足：{gap:.4f} mil")
             closest = gap if closest is None else min(closest, gap)
         elif gap < 0 and groups[i] != groups[j]:
