@@ -101,6 +101,8 @@ def validate(spec,lib,functions):
         named(label)
         exact(port,"instances signals peer")
         for instance in unique(port["instances"]):
+            if instance == "high_z_required":
+                raise ValueError(f"{label} 请求的实例名 {instance} 为停用状态保留")
             if instance not in functions:
                 raise ValueError(f"器件库未提供 {instance}，不推测复用编号")
             if not functions[instance].keys() == port["signals"].keys() == port["peer"].keys():
@@ -181,6 +183,12 @@ def check_modes(report, lib, profile):
     modes = report["modes"]
     if profile.keys() != modes.keys():
         raise ValueError("固件配置未完整覆盖需求模式")
+    # A genuine legacy allocation may have used the inactive marker as an instance name.
+    assignments = report.get("assignments")
+    if isinstance(assignments, dict) and any(
+            isinstance(choice, dict) and choice.get("instance") == "high_z_required"
+            for choice in assignments.values()):
+        raise ValueError("已分配实例名 high_z_required 与停用状态冲突，请重新分配")
     issues = []
     owners = {gpio:pad for pad, names in lib["pads"].items() for gpio in names}
     for mode, active in modes.items():
