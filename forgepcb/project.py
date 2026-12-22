@@ -109,17 +109,38 @@ def card(record):
     return {k: v for k, v in record.items() if k != "files"} | {"file_count": len(record["files"])}
 
 
+def _object_data(db, h, key=None):
+    row = db.execute("SELECT data FROM objects WHERE digest=?", (h,)).fetchone()
+    if not row or type(row[0]) is not bytes or sha256(row[0]).hexdigest() != h:
+        raise ValueError("工程内容损坏" if key is None else f"工程内容损坏：{key}")
+    return row[0]
+
+
+def _verify_objects(db, files, checked):
+    for h in files.values():
+        if h not in checked:
+            _object_data(db, h)
+            checked.add(h)
+
+
 def save(db, root, task, parent=None, expected=None):
     if not task.strip() or len(task) > 500:
         raise ValueError("任务描述应为 1–500 字符")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if parent is not None and revision(db)["revision"] != parent:
-            raise ValueError("已有新检查点，重新运行 resume")
+        checked = set()
+        if parent is not None:
+            previous = revision(db)
+            if previous["revision"] != parent:
+                raise ValueError("已有新检查点，重新运行 resume")
+            # 必须先验回退点，防止快照重新插入丢失的父版对象。
+            _verify_objects(db, previous["files"], checked)
         files = snapshot(root, db=db)
         fingerprint = digest(files)
         if expected is not None and fingerprint != expected:
             raise ValueError("工程与已检查的指纹不一致，拒绝更新基线")
+        # 去重也可能复用父版以外的历史对象，不能只检查当前磁盘。
+        _verify_objects(db, files, checked)
         name = validate(root, files)
         if files != snapshot(root):
             raise ValueError("读取过程中工程发生变化")
@@ -153,7 +174,9 @@ def init(root, state, task):
 
 def resume(root, state, limit=5):
     with closing(open_state(state)) as db:
+        db.execute("BEGIN")
         saved = revision(db)
+        _verify_objects(db, saved["files"], set())
     old, current = saved["files"], snapshot(root)
     delta = sorted(k for k in old.keys() | current.keys() if old.get(k) != current.get(k))
     return card(saved) | {"status": "STALE" if delta else "CURRENT",
@@ -175,13 +198,11 @@ def restore(state, out, token=None):
                         or any(p in ("", ".", "..") or p.rstrip(" .") != p or
                                PureWindowsPath(p).is_reserved() for p in parts)):
                     raise ValueError("检查点包含非法相对路径")
-                row = db.execute("SELECT data FROM objects WHERE digest=?", (h,)).fetchone()
-                if not row or sha256(row[0]).hexdigest() != h:
-                    raise ValueError(f"工程内容损坏：{key}")
+                data = _object_data(db, h, key)
                 target = staging.joinpath(*parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as f:
-                    f.write(row[0])
+                    f.write(data)
             validate(staging, saved["files"])
             if snapshot(staging) != saved["files"]:
                 raise ValueError("恢复校验失败")

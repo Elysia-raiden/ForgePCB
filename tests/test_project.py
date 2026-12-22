@@ -94,3 +94,52 @@ class CheckpointTests(unittest.TestCase):
             project.init(self.root, new, "坏输入")
         self.assertFalse(new.exists())
         self.assertEqual(project.resume(self.root, self.state)["status"], "STALE")
+
+    def test_resume_checks_current_objects_not_only_the_manifest(self):
+        for i, sql in enumerate(("UPDATE objects SET data=x'00'", "UPDATE objects SET data='not a blob'",
+                                 "DELETE FROM objects")):
+            with self.subTest(sql=sql):
+                state = self.parent / f"damaged-{i}.forgepcb"
+                state.write_bytes(self.state.read_bytes())
+                with closing(project.open_state(state, True)) as db, db:
+                    db.execute(sql + " WHERE data=?", (self.pcb.read_bytes(),))
+                with self.assertRaisesRegex(ValueError, "^工程内容损坏$"):
+                    project.resume(self.root, state)
+
+    def test_checkpoint_rejects_missing_parent_before_reinserting_shared_content(self):
+        with closing(project.open_state(self.state, True)) as db:
+            db.execute("DELETE FROM objects WHERE data=?", (self.pcb.read_bytes(),))
+            db.commit()
+            with self.assertRaisesRegex(ValueError, "损坏"):
+                project.save(db, self.root, "不能自行补回", self.initial["revision"], self.initial["fingerprint"])
+            self.assertEqual(db.execute("SELECT count(*) FROM objects").fetchone()[0], 2)
+            self.assertEqual(project.revision(db)["revision"], self.initial["revision"])
+
+    def test_checkpoint_requires_recoverable_parent_even_for_replaced_board(self):
+        with closing(project.open_state(self.state, True)) as db:
+            db.execute("UPDATE objects SET data=x'00' WHERE data=?", (self.pcb.read_bytes(),))
+            db.commit()
+            self.pcb.write_bytes(b"new board")
+            with self.assertRaisesRegex(ValueError, "损坏"):
+                project.save(db, self.root, "新板不能掩盖父版损坏", self.initial["revision"],
+                             project.digest(project.snapshot(self.root)))
+            self.assertEqual(project.revision(db)["revision"], self.initial["revision"])
+
+    def test_reusing_damaged_historical_object_rolls_back_new_objects(self):
+        with closing(project.open_state(self.state, True)) as db:
+            original = self.pcb.read_bytes()
+            self.pcb.write_bytes(b"second board")
+            second = project.save(db, self.root, "第二版", self.initial["revision"],
+                                  project.digest(project.snapshot(self.root)))
+            db.execute("UPDATE objects SET data=x'00' WHERE data=?", (original,))
+            db.commit()
+            self.assertEqual(project.resume(self.root, self.state)["status"], "CURRENT")
+            project.restore(self.state, self.out)
+            self.assertEqual((self.out / self.pcb.name).read_bytes(), b"second board")
+            self.pcb.write_bytes(original)
+            (self.root / "page.esch2").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "损坏"):
+                project.save(db, self.root, "重新引用初版板", second["revision"],
+                             project.digest(project.snapshot(self.root)))
+            self.assertEqual(project.revision(db)["revision"], second["revision"])
+            self.assertEqual(db.execute("SELECT count(*) FROM objects").fetchone()[0], 4)
