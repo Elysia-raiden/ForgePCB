@@ -262,6 +262,14 @@ class ProjectHost:
                 self._retire()
                 return dict(status="STALE")
             answer, recheck = self._check(msg["required"])
+        elif msg.get("op") == "saved-symbol-pins" and set(msg) == {"op", "observation_id", "document", "local_id"}:
+            from . import saved_symbol_pins
+
+            documents = ((key, _bytes(self.root, key, stamp)) for key, stamp in self.cut.stamps.items()
+                         if Path(key).suffix.lower() in (".esch2", ".epcb2"))
+            entry = self.cut.files.entry.name
+            answer = saved_symbol_pins.observe(entry, _bytes(self.root, entry, self.cut.stamps[entry]),
+                                               documents, msg["document"], msg["local_id"])
         elif msg.get("op") == "references" and set(msg) == {"op", "observation_id", "designator"}:
             if not nf._label(msg["designator"]):
                 raise ValueError("请给出精确位号")
