@@ -129,7 +129,8 @@ def load(path):
             len({order[i] for i in copper}) != len(copper)):
         raise ValueError("物理铜层缺失或层序不唯一")
     stack = sorted(copper, key=order.get)
-    if copper[stack[0]] != "TOP" or copper[stack[-1]] != "BOTTOM":
+    if (copper[stack[0]] != "TOP" or copper[stack[-1]] != "BOTTOM"
+            or any(copper[layer] not in ("SIGNAL", "PLANE") for layer in stack[1:-1])):
         raise ValueError("叠层上下表面无法确认")
     traces, unknown = [], []
     for kind, key, data, line in geometry:
