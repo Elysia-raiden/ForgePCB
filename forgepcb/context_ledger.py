@@ -92,8 +92,11 @@ class Ledger:
         with self._transaction() as (_, rows, checkpoint):
             return dict(checkpoint=checkpoint, rows=rows, **_usage(rows))
 
-    def _reserve(self, batch):
-        with self._transaction(write=True) as (db, rows, _):
+    def _reserve(self, batch, *, expected=None, confirm_local=None):
+        """Only a trusted local fence may run here; never invoke a client or another DB."""
+        with self._transaction(write=True) as (db, rows, checkpoint):
+            if expected is not None and expected != checkpoint:
+                raise ValueError("预算历史已变化")
             used = _usage(rows)
             limits = self.budget
             if (used["overrun"] or used["calls"] + len(batch) > limits.max_calls
@@ -103,6 +106,8 @@ class Ledger:
                     or used["held_micros"] + sum(r["upper_bound"] for r in batch)
                     > limits.max_cost_micros):
                 raise ValueError("累计预算不足或费用上界失效")
+            if confirm_local is not None:
+                confirm_local()
             db.executemany("""INSERT INTO calls VALUES
                 (:operation,:role,:target_hash,:input_hash,:page_hash,:policy_hash,
                  :wire_bytes,:input_tokens,:upper_bound,'RESERVED',NULL,NULL)""", batch)

@@ -5,7 +5,7 @@ Only the controller may write it. Its seal detects damage, not rollback. Never
 reconstruct an admission from a budget row, or replay an incomplete operation.
 """
 from contextlib import closing, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
@@ -68,6 +68,42 @@ def _open(path, *, write=False):
         yield db
 
 
+@dataclass(frozen=True)
+class _Review:
+    """Link one in-progress controller operation to a verified earlier failure."""
+
+    owner: "PlacementJournal"
+    operation: str
+    job_id: str
+    pin: str
+    finding: str
+    source: str
+    checkpoint: str
+
+    @property
+    def pending(self):
+        return (self.operation, self.job_id, self.pin, canonical([self.finding, self.source]),
+                "STARTED", None)
+
+    def confirm(self, service, job, pin):
+        if (type(self.owner) is not PlacementJournal or self.owner._service is not service
+                or self.job_id != job.job_id or pin != self.pin):
+            raise ValueError("review belongs to another operation")
+        with _open(self.owner._path) as db:
+            checkpoint, rows = self.owner._check(db)
+        if not rows or rows[-1] != self.pending or checkpoint != self.checkpoint:
+            raise ValueError("review operation no longer current")
+
+    def authorize(self, service, job, finding):
+        self.confirm(service, job, service._pin)
+        history = self.owner._read(self.pin, pending=self.pending)
+        if history["state"] != "VERIFIED_HISTORY" or finding != self.finding or not any(
+                (entry["finding_id"], entry["job_id"], entry["scope"]) ==
+                (finding, self.source, job.request.binding.scope)
+                for entry in history["open_findings"]):
+            raise ValueError("no verified pending failure for this request")
+
+
 class PlacementJournal:
     """No automatic recovery. HOLD requires reconciliation outside this writer."""
 
@@ -100,14 +136,22 @@ class PlacementJournal:
             raise ValueError("service binding changed")
         return _snapshot(db, self._binding)
 
-    def run_once(self, *, operation, expected_pin, job_id, recheck=None):
-        """Reserve the operation identity before dispatch. Never hold SQLite across a callback."""
+    def run_once(self, *, operation, expected_pin, job_id, recheck=None, historical_job=None):
+        """Use historical_job with the exact finding for an explicit cross-session recheck.
+
+        The controller confirms the latest unclosed failure. Its job is a reference,
+        never the job to execute. Ordinary in-session rechecks retain their contract.
+        """
         if (type(operation) is not str or not operation or operation.strip() != operation
                 or not placement_history._sha(expected_pin) or not placement_history._sha(job_id)
-                or (recheck is not None and not placement_history._sha(recheck))):
+                or (recheck is not None and not placement_history._sha(recheck))
+                or (historical_job is not None and (recheck is None or not placement_history._sha(historical_job)))):
             raise ValueError("explicit operation, Workspace cut and job required")
         service = self._service
-        key = (operation, job_id, expected_pin, recheck)
+        # Keep legacy NULL / literal finding keys. A pair is unambiguous and
+        # seals the source job into the operation without changing old rows.
+        link = recheck if historical_job is None else canonical([recheck, historical_job])
+        key = (operation, job_id, expected_pin, link)
         before = service._ledger.audit()
         with _open(self._path, write=True) as db:
             checkpoint, rows = self._check(db)
@@ -123,7 +167,8 @@ class PlacementJournal:
                 return dict(state="HOLD", job_id=job_id)
             job = next((item for item in service.jobs if item.job_id == job_id), None)
             if (service._pin != expected_pin or job is None or job.state != "QUEUED"
-                    or (recheck is not None and not service._queues["native"].has_open_finding(
+                    or (historical_job is None and recheck is not None
+                        and not service._queues["native"].has_open_finding(
                         job.request.key, recheck))):
                 db.execute("INSERT INTO attempts VALUES (?,?,?,?,'DECLINED',NULL)", key)
                 _save(db, self._binding, checkpoint)
@@ -133,7 +178,11 @@ class PlacementJournal:
 
         try:
             try:
-                outcome = service.run_placement(job_id, recheck=recheck)
+                if historical_job is None:
+                    outcome = service.run_placement(job_id, recheck=recheck)
+                else:
+                    review = _Review(self, operation, job_id, expected_pin, recheck, historical_job, checkpoint)
+                    outcome = service._run_placement(job_id, recheck=recheck, review=review)
             except ValueError:
                 # E.g. the other connection advanced at the last Workspace guard.
                 # Only a proven non-claim with an unchanged ledger can be declined.
@@ -173,6 +222,9 @@ class PlacementJournal:
 
     def read(self, *, expected_pin):
         """Reconstruct only the trusted controller cut. Never a live review gate."""
+        return self._read(expected_pin)
+
+    def _read(self, expected_pin, *, pending=None):
         service = self._service
         hold = dict(state="HOLD", reason="controller_history_unavailable", open_findings=None,
                     closed_findings=None, archive=None, authorizes_dispatch=False,
@@ -180,9 +232,12 @@ class PlacementJournal:
         try:
             with _open(self._path) as db:
                 checkpoint, rows = self._check(db)
-            if any(row[4] not in ("DECLINED", "RECORDED") for row in rows):
+            if pending is not None and (not rows or rows[-1] != pending):
                 return hold
-            records = [parse(row[5]) for row in rows if row[4] == "RECORDED"]
+            prior = rows if pending is None else rows[:-1]
+            if any(row[4] not in ("DECLINED", "RECORDED") for row in prior):
+                return hold
+            records = [parse(row[5]) for row in prior if row[4] == "RECORDED"]
             data = canonical(dict(format=placement_history.FORMAT, records=records)).encode()
             anchor = placement_history.Authority(service._workspace.origin, expected_pin,
                                                  checkpoint, sha256(data).hexdigest())

@@ -611,7 +611,7 @@ class ContinuousVerification:
         return matches[0] if len(matches) == 1 and matches[0].state == "QUEUED" else None
 
     def _claim_configured(self, queue, job, row, boundary, *, constraint=None,
-                          runtime_context=None, confirm_reserve=None):
+                          runtime_context=None, confirm_reserve=None, review=None):
         may_have_hold = False
         try:
             # Only these local state transitions run under the Workspace lock, in Workspace → Ledger order.
@@ -640,14 +640,24 @@ class ContinuousVerification:
                     except (OSError, ValueError, sqlite3.Error) as error:
                         raise ConfiguredClaimRefused("configured claim lost its guarded Workspace cut") from error
                     object.__setattr__(constraint, "_entered_guard", True)
-                if self._placement_watch is not None:
-                    self._placement_watch.confirm(self._placement_epoch)
+                if review is not None:
+                    review.confirm(self, job, boundary[0])
+                watch, epoch = self._placement_watch, self._placement_epoch
+                if watch is not None:
+                    watch.confirm(epoch)
                 may_have_hold = True
                 try:
-                    self._ledger._reserve([row])
-                except (ValueError, sqlite3.Error, OverflowError, OSError):
+                    if review is None:
+                        self._ledger._reserve([row])
+                    else:
+                        # Acquiring the budget writer can itself wait. Confirm
+                        # only local bytes and the same publication at insertion;
+                        # the external scene observer must stay outside all locks.
+                        self._ledger._reserve([row], expected=review.checkpoint,
+                                              confirm_local=lambda: watch.confirm(epoch))
+                except (ValueError, sqlite3.Error, OverflowError, OSError) as error:
                     may_have_hold = any(item["operation"] == row["operation"] for item in self._ledger.audit()["rows"])
-                    if may_have_hold:
+                    if may_have_hold or isinstance(error, PlacementUnavailable):
                         raise
                     queue.budget_available(job.job_id, False)
                     return "denied"
@@ -681,7 +691,7 @@ class ContinuousVerification:
         """交付 (job_id, 规范文本) 或 None；先用 R10c 持久预留累计上限。"""
         return self._claim(constraint=constraint, confirm_reserve=confirm_reserve)
 
-    def _claim(self, *, constraint=None, confirm_reserve=None, expected_wire=None):
+    def _claim(self, *, constraint=None, confirm_reserve=None, expected_wire=None, review=None):
         if self._placement_watch is not None and expected_wire is None:
             return None  # Only run_placement can dispatch on this bound service.
         if confirm_reserve is not None and (constraint is None or not callable(confirm_reserve)):
@@ -750,7 +760,7 @@ class ContinuousVerification:
                 q.claim()
                 self._running.add(job.job_id)
             else:
-                outcome = (self._claim_configured(q, job, row, boundary) if constraint is None else
+                outcome = (self._claim_configured(q, job, row, boundary, review=review) if constraint is None else
                            self._claim_configured(q, job, row, boundary, constraint=constraint,
                                                   runtime_context=(data, activation),
                                                   confirm_reserve=confirm_reserve))
@@ -808,6 +818,9 @@ class ContinuousVerification:
 
     def run_placement(self, job_id, *, recheck=None):
         """只尝试本控制端排首的指定位置作业。返回 (签收状态, 回执)，未领取返回 None。"""
+        return self._run_placement(job_id, recheck=recheck, review=None)
+
+    def _run_placement(self, job_id, *, recheck, review):
         from . import placement_check
 
         self._placement_delivery = None
@@ -824,10 +837,16 @@ class ContinuousVerification:
                                     exceptions=self._exceptions)
         row, = (r for r in plan["activations"] if (r["check_id"], r["scope"]) == job.request.key)
         placement_check.validate(row, recheck)
-        if recheck is not None and not self._queues["native"].has_open_finding(job.request.key, recheck):
+        if review is not None:
+            from .placement_journal import _Review
+
+            if type(review) is not _Review or self._placement_watch is None:
+                raise ValueError("缺少历史复核依据")
+            review.authorize(self, job, recheck)
+        elif recheck is not None and not self._queues["native"].has_open_finding(job.request.key, recheck):
             raise ValueError("当前检查范围没有该待复核问题")
         expected = _payload(job, data, activation=row)
-        ticket = self._claim(expected_wire=(job_id, expected))
+        ticket = self._claim(expected_wire=(job_id, expected), review=review)
         if ticket is None:
             return None
         _, payload = ticket
