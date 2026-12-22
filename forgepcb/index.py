@@ -53,7 +53,7 @@ def inspect(content, net, offset, limit, root=None, cache=None):
         if binding.get("status") == "STALE":
             return binding
         items = sorted((part.ref, pin) for part in sch.values()
-                       for pin, name in part.pins.items() if name == net)
+                       for pin, name in part.pins.items() if name != "" and name == net)
         total = len(items)
         sample = items[offset:offset+limit]
         audit = nets.check(sch, pcb, 0)["connectivity"]
