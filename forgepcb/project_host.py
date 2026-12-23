@@ -183,6 +183,61 @@ class ProjectHost:
     def _retire(self):
         self.key = self.cut = self.native_state = None
         self._placement_change = None
+        self._client_drc = self._client_board = None
+
+    def bind_client_drc(self, scope, *, current, read):
+        """Only the local owner may register a retained client check for this observation."""
+        from .client_drc import Scope
+
+        if (self.closed or self.cut is None or self._client_drc is not None or type(scope) is not Scope
+                or not callable(read) or not callable(current) or self.key != scope.observation_id
+                or self.root != self.cut.files.entry.parent
+                or self.cut.fingerprint != scope.fingerprint or self._client_board != scope.document):
+            raise ValueError("需要当前板及独立客户端检查依据")
+        self._client_drc = scope, current, read, self.cut
+
+    def _client_report(self, document):
+        from .client_drc import summarize
+
+        link = self._client_drc
+        if link is None:
+            return dict(status="UNVERIFIED"), None
+        scope, current, read, cut = link
+
+        def attached():
+            return (not self.closed and self._client_drc is link and self.cut is cut
+                    and self.root == cut.files.entry.parent and self.key == scope.observation_id)
+
+        if not attached():
+            return dict(status="STALE"), None
+        if scope.document != document:
+            return dict(status="UNVERIFIED"), None
+
+        def live():
+            try:
+                grant = current()
+            except Exception:
+                return False
+            return type(grant) is type(scope) and grant == scope and attached()
+
+        if not live():
+            return dict(status="STALE"), None
+        try:
+            result = summarize(scope, read())
+        except Exception:
+            result = None
+        if not live():
+            return dict(status="STALE"), None
+
+        def retained():
+            # The last read-only owner sample is the handoff, not a lease.
+            # Corroborate that sample with the saved files on both sides and
+            # reject a session switch even if the new files are identical.
+            return live() and cut.current() and live() and cut.current() and attached()
+
+        if result is None:
+            return dict(status="UNVERIFIED"), retained
+        return dict(result, native_state=self.native_state), retained
 
     def bind_placement_change(self, previous, before, after, *, current):
         """Trusted in-process owner only. Observe again before changing the selection."""
@@ -250,8 +305,11 @@ class ProjectHost:
         if not cut.current():
             return dict(status="STALE")
         self.key, self.cut, self.native_state = secrets.token_hex(16), cut, report.state
+        native = report.record()
+        boards = [r["document_id"] for r in native["files"] if r["role"] == "PCB"]
+        self._client_board = boards[0] if len(boards) == 1 else None
         return dict(status=report.state, observation_id=self.key,
-                    fingerprint=cut.fingerprint, native=report.record(),
+                    fingerprint=cut.fingerprint, native=native,
                     scope="reference_only", engineering_approval=False)
 
     def _sources_current(self):
@@ -322,6 +380,8 @@ class ProjectHost:
                 self._retire()
                 return dict(status="STALE")
             answer, recheck = self._check(msg["required"])
+        elif msg.get("op") == "client-drc" and set(msg) == {"op", "observation_id", "document"}:
+            answer, recheck = self._client_report(msg["document"])
         elif msg.get("op") == "placement-change" and set(msg) == {"op", "observation_id", "document", "local_id"}:
             answer, recheck = self._change(msg["document"], msg["local_id"])
         elif msg.get("op") == "saved-stackup" and set(msg) == {"op", "observation_id", "document"}:
