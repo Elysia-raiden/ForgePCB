@@ -184,6 +184,12 @@ class ProjectHost:
         self.key = self.cut = self.native_state = None
         self._placement_change = None
         self._client_drc = self._client_board = None
+        self._checkpoint_change = None
+
+    def bind_checkpoint_change(self, previous, *, current):
+        from .checkpoint_change import bind
+
+        bind(self, previous, current)
 
     def bind_client_drc(self, scope, *, current, read):
         """Only the local owner may register a retained client check for this observation."""
@@ -380,6 +386,11 @@ class ProjectHost:
                 self._retire()
                 return dict(status="STALE")
             answer, recheck = self._check(msg["required"])
+        elif msg.get("op") == "checkpoint-change" and set(msg) == {"op", "observation_id"}:
+            if self._checkpoint_change is None:
+                answer = dict(status="UNVERIFIED")
+            else:
+                answer, recheck = self._checkpoint_change()
         elif msg.get("op") == "client-drc" and set(msg) == {"op", "observation_id", "document"}:
             answer, recheck = self._client_report(msg["document"])
         elif msg.get("op") == "placement-change" and set(msg) == {"op", "observation_id", "document", "local_id"}:
