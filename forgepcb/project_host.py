@@ -184,6 +184,7 @@ class ProjectHost:
         self.key = self.cut = self.native_state = None
         self._placement_change = None
         self._client_drc = self._client_board = None
+        self._client_nets = None
         self._checkpoint_change = None
         self._checkpoint_review = None
 
@@ -208,16 +209,32 @@ class ProjectHost:
             raise ValueError("需要当前板及独立客户端检查依据")
         self._client_drc = scope, current, read, self.cut
 
-    def _client_report(self, document):
-        from .client_drc import summarize
+    def bind_client_netlists(self, scope, *, current, read):
+        """Register a separate retained pair. One page, one board, no native approval."""
+        from .client_netlists import Scope, matches_documents
 
-        link = self._client_drc
+        if (self.closed or self.cut is None or self._client_nets is not None or type(scope) is not Scope
+                or not callable(read) or not callable(current) or self.key != scope.observation_id
+                or self.root != self.cut.files.entry.parent or self.cut.fingerprint != scope.fingerprint
+                or self._client_board != scope.document
+                or not self.cut.current()):
+            raise ValueError("需要当前观察的独立客户端双表依据")
+        entry = self.cut.files.entry.name
+        documents = ((key, _bytes(self.root, key, stamp)) for key, stamp in self.cut.stamps.items()
+                     if Path(key).suffix.lower() in (".esch2", ".epcb2"))
+        if (not matches_documents(scope, entry, _bytes(self.root, entry, self.cut.stamps[entry]), documents)
+                or not self.cut.current()):
+            raise ValueError("客户端双表的页板归属未核实")
+        self._client_nets = scope, current, read, self.cut
+
+    def _client_report(self, document, get_link, summarize):
+        link = get_link()
         if link is None:
             return dict(status="UNVERIFIED"), None
         scope, current, read, cut = link
 
         def attached():
-            return (not self.closed and self._client_drc is link and self.cut is cut
+            return (not self.closed and get_link() is link and self.cut is cut
                     and self.root == cut.files.entry.parent and self.key == scope.observation_id)
 
         if not attached():
@@ -232,7 +249,7 @@ class ProjectHost:
                 return False
             return type(grant) is type(scope) and grant == scope and attached()
 
-        if not live():
+        if not live() or not cut.current() or not attached():
             return dict(status="STALE"), None
         try:
             result = summarize(scope, read())
@@ -403,7 +420,18 @@ class ProjectHost:
             else:
                 answer, recheck = self._checkpoint_change()
         elif msg.get("op") == "client-drc" and set(msg) == {"op", "observation_id", "document"}:
-            answer, recheck = self._client_report(msg["document"])
+            from . import client_drc
+
+            answer, recheck = self._client_report(msg["document"], lambda: self._client_drc, client_drc.summarize)
+        elif msg.get("op") == "client-nets" and set(msg) == {"op", "observation_id", "document", "uid"}:
+            from . import client_netlists
+
+            uid = msg["uid"]
+            if not nf._label(uid) or not nf._label(msg["document"]):
+                raise ValueError("需要准确板标识和客户端器件 ID")
+            answer, recheck = self._client_report(
+                msg["document"], lambda: self._client_nets,
+                lambda scope, raw: client_netlists.summarize(scope, raw, uid))
         elif msg.get("op") == "placement-change" and set(msg) == {"op", "observation_id", "document", "local_id"}:
             answer, recheck = self._change(msg["document"], msg["local_id"])
         elif msg.get("op") == "saved-stackup" and set(msg) == {"op", "observation_id", "document"}:
