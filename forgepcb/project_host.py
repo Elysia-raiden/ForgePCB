@@ -182,6 +182,66 @@ class ProjectHost:
 
     def _retire(self):
         self.key = self.cut = self.native_state = None
+        self._placement_change = None
+
+    def bind_placement_change(self, previous, before, after, *, current):
+        """Trusted in-process owner only. Observe again before changing the selection."""
+        from .placement_binding import _valid_scope
+
+        if (self.closed or self.cut is None or self._placement_change is not None
+                or type(previous) is not ProjectHost or previous is self or previous.closed
+                or previous.cut is None or self.parent_root is None
+                or self.parent_root.absolute() != previous.root or previous.root == self.root):
+            raise ValueError("需要两份当前观察及预设的前序工程")
+        pair = current()
+        if (type(pair) is not tuple or len(pair) != 2 or not all(map(_valid_scope, pair))
+                or previous.key != pair[0].observation_id or self.key != pair[1].observation_id):
+            raise ValueError("授权与当前观察不匹配")
+        self._placement_change = previous, before, after, current, pair, previous.root, self.root
+
+    def _change(self, document, local_id):
+        from .placement_binding import preview_change, _valid_scope
+
+        link = self._placement_change
+        if link is None:
+            return dict(status="UNVERIFIED"), None
+        previous, before, after, provider, pair, old_root, new_root = link
+        if (document, local_id) != (pair[1].document, pair[1].target.component_key):
+            return dict(status="UNVERIFIED"), None
+
+        def same_link():
+            return (self._placement_change is link and not self.closed and not previous.closed
+                    and self.key == pair[1].observation_id and previous.key == pair[0].observation_id
+                    and previous.root == old_root and self.root == new_root
+                    and isinstance(self.parent_root, Path) and self.parent_root.absolute() == old_root)
+
+        def current():
+            try:
+                live = provider()
+            except Exception:
+                live = None
+            if (type(live) is tuple and len(live) == 2 and all(map(_valid_scope, live))
+                    and live == pair and same_link()):
+                return pair
+            # A transient loss is a retirement, not a request to try again.
+            if self._placement_change is link:
+                self._placement_change = None
+            return None
+
+        def retained():
+            # The late owner sample is the handoff point. Check the two
+            # capture contents on both sides and the live sessions last.
+            left, right = previous.cut, self.cut
+            return (current() is not None and left.current() and right.current()
+                    and current() is not None and right.current() and left.current()
+                    and previous.cut is left and self.cut is right and same_link())
+
+        result = preview_change(previous, before, self, after, current=current)
+        if self._placement_change is not link:
+            return dict(status="STALE"), None
+        if result["status"] == "REFERENCE_ONLY":
+            result = dict(result, document=document, local_id=local_id)
+        return result, retained
 
     def _observe(self):
         self._retire()
@@ -262,6 +322,8 @@ class ProjectHost:
                 self._retire()
                 return dict(status="STALE")
             answer, recheck = self._check(msg["required"])
+        elif msg.get("op") == "placement-change" and set(msg) == {"op", "observation_id", "document", "local_id"}:
+            answer, recheck = self._change(msg["document"], msg["local_id"])
         elif msg.get("op") == "saved-stackup" and set(msg) == {"op", "observation_id", "document"}:
             from . import saved_stackup
 
