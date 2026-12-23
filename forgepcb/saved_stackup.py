@@ -43,6 +43,9 @@ def _rows(saved):
                            layer_line=decl.line, layer_ticket=decl.ticket,
                            physical_line=physical.line, physical_ticket=physical.ticket,
                            z_index=body["zIndex"], material_state=_material(body),
+                           # Keep the raw slots stable; absence is not an explicit JSON null.
+                           omitted_quantities=[field for field in ("thickness", "permittivity", "lossTangent")
+                                               if field not in body],
                            thickness_raw=_raw(body.get("thickness")),
                            permittivity_raw=_raw(body.get("permittivity")),
                            loss_tangent_raw=_raw(body.get("lossTangent"))))

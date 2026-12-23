@@ -82,6 +82,41 @@ class SavedStackupTests(TestCase):
                 self.assertEqual(data["status"], "UNVERIFIED")
                 self.assertNotIn("layers", data)
 
+    def test_quantity_omission_null_and_zero_have_distinct_wire_evidence(self):
+        fields = ("thickness", "permittivity", "lossTangent")
+        names = ("thickness_raw", "permittivity_raw", "loss_tangent_raw")
+        states = (({}, None), (dict.fromkeys(fields), None), (dict.fromkeys(fields, 0), "0"))
+        answers = []
+        for values, expected in states:
+            top = self.host.request(self.load(physical(1, 20, ticket=3, **values)))["layers"][0]
+            for name in names:
+                self.assertEqual(top[name], expected)
+            answers.append(top)
+        self.assertNotEqual(answers[0], answers[1])
+        self.assertEqual(answers[0]["omitted_quantities"], list(fields))
+        for present in answers[1:]:
+            self.assertEqual(present["omitted_quantities"], [])
+
+    def test_omissions_follow_only_the_winning_row(self):
+        older = physical(1, 20, ticket=2, material="private", permittivity=3, lossTangent=1)
+        winner = physical(1, 20, ticket=3, material="", thickness=None, lossTangent=0)
+        for rows in ((older, winner), (winner, older)):
+            reply = self.host.request(self.load(*rows))
+            self.assertEqual(reply["status"], "REFERENCE_ONLY")
+            top = reply["layers"][0]
+            self.assertEqual(top["omitted_quantities"], ["permittivity"])
+            self.assertIsNone(top["thickness_raw"])
+            self.assertIsNone(top["permittivity_raw"])
+            self.assertEqual(top["loss_tangent_raw"], "0")
+            self.assertEqual(top["material_state"], "EMPTY")
+            self.assertNotIn("private", json.dumps(reply))
+            self.assertEqual(reply["thickness_unit"], "UNVERIFIED")
+            self.assertEqual(reply["manufacturing_stackup"], "UNVERIFIED")
+            self.assertFalse(reply["engineering_approval"])
+        for field in ("thickness", "permittivity", "lossTangent"):
+            invalid = physical(1, 20, ticket=3, **{field: ""})
+            self.assertNotIn("layers", self.host.request(self.load(invalid)))
+
     def test_target_and_retirement(self):
         req = self.load()
         self.assertEqual(self.host.request(req | {"document": "sheet"})["status"], "UNVERIFIED")
