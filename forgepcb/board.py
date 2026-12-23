@@ -19,6 +19,23 @@ def normalized(key):
     return key
 
 
+def _partition_record(line):
+    quoted = escaped = False
+    for i, char in enumerate(line):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char == "|" and line[i:i + 2] == "||":
+            return line[:i], "||", line[i + 2:]
+    return line, "", ""
+
+
 def records(path: Path):
     """只在 PCB 文档内合并票据。类型变化、删除也参与同一 ID 的竞争。"""
     rows = {}
@@ -28,7 +45,7 @@ def records(path: Path):
         for i, line in enumerate(stream, 1):
             if not line.strip():
                 continue
-            header, sep, body = line.rstrip("\n").partition("||")
+            header, sep, body = _partition_record(line.rstrip("\n"))
             # 有的保存版本省略最后一个终止符。仅在 EOF 且 JSON 完整时接受。
             if sep and not line.endswith("\n") and not body.endswith("|"):
                 if not isinstance(decode(body), dict):
