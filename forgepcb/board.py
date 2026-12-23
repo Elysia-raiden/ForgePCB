@@ -46,6 +46,8 @@ def records(path: Path):
                     if board_id and board_id != uid:
                         raise ValueError("不支持多个 PCB 文档")
                     board_id, client = uid, required(meta, "client")
+                    if "pend" in head or "revoke" in head:
+                        raise ValueError(f"第 {i} 行涉及不支持的协同或文档删除状态")
                 continue
             if client is None:
                 continue
