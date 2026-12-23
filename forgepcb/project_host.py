@@ -185,6 +185,12 @@ class ProjectHost:
         self._placement_change = None
         self._client_drc = self._client_board = None
         self._checkpoint_change = None
+        self._checkpoint_review = None
+
+    def bind_checkpoint_review(self, previous, before, after, *, current):
+        from .checkpoint_change import bind_review
+
+        bind_review(self, previous, before, after, current)
 
     def bind_checkpoint_change(self, previous, *, current):
         from .checkpoint_change import bind
@@ -386,6 +392,11 @@ class ProjectHost:
                 self._retire()
                 return dict(status="STALE")
             answer, recheck = self._check(msg["required"])
+        elif msg.get("op") == "checkpoint-review" and set(msg) == {"op", "observation_id", "document", "local_id"}:
+            if self._checkpoint_review is None:
+                answer = dict(status="UNVERIFIED")
+            else:
+                answer, recheck = self._checkpoint_review(msg["document"], msg["local_id"])
         elif msg.get("op") == "checkpoint-change" and set(msg) == {"op", "observation_id"}:
             if self._checkpoint_change is None:
                 answer = dict(status="UNVERIFIED")
