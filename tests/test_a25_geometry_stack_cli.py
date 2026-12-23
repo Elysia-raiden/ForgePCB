@@ -222,11 +222,16 @@ class A25LayerCliTests(TestCase):
 
     def test_saved_records_not_independent_manufactured_stack(self):
         code, section = self.cold()
-        self.assertEqual((code, section["state"], section["record_coverage"]["state"]), (0, "MATCH", "OBSERVED"))
+        self.assertEqual((code, section["state"], section["record_coverage"]["state"]), (1, "UNVERIFIED", "OBSERVED"))
+        self.assertEqual(section["thickness_basis"], dict(state="UNVERIFIED", format_declared_unit="0.1mm",
+                                                         reason="independent_thickness_unit_unverified"))
+        self.assertEqual([r["reason"] for r in section["issues"]], ["independent_thickness_unit_unverified"])
         self.assertEqual(section["independent_constraints"]["state"], "UNVERIFIED")
         self.assertIn("total_board_thickness", section["outside_scope"])
         actual = {row["native_layer"]: row for row in section["record_coverage"]["items"]}
-        self.assertEqual({row["thickness_nm"] for row in actual.values()}, {35_000})
+        self.assertEqual({row["thickness_nm"] for row in actual.values()}, {None})
+        self.assertEqual({row["native_thickness_value"] for row in actual.values()}, {"0.35"})
+        self.assertEqual({row["native_thickness_unit"] for row in actual.values()}, {None})
         self.assertTrue(all(row["physical_locator"] and ":" in row["physical_locator"] for row in actual.values()))
 
     def test_missing_editor_distinct_and_no_silent_thickness_default(self):
@@ -245,7 +250,9 @@ class A25LayerCliTests(TestCase):
         self.assertEqual((code, body["strict"]["state"]), (1, "UNVERIFIED"))
         sections = {row["domain"]: row for row in body["strict"]["domains"]}
         self.assertEqual((sections["board-frame"]["state"], sections["layer-thickness"]["state"]),
-                         ("UNVERIFIED", "MATCH"))
+                         ("UNVERIFIED", "UNVERIFIED"))
+        self.assertEqual(sections["layer-thickness"]["record_coverage"]["state"], "OBSERVED")
+        self.assertEqual(sections["layer-thickness"]["issues"][0]["reason"], "independent_thickness_unit_unverified")
         self.assertIn("optional_consumer_source_alias", {r["reason"] for r in sections["board-frame"]["issues"]})
         self.assertEqual(self.case._freeze(), fixed)
 
@@ -280,7 +287,8 @@ class A25LayerCliTests(TestCase):
         (domain,) = json.loads(run.stdout)["strict"]["domains"]
         rows = {row["native_layer"]: row for row in domain["record_coverage"]["items"]}
         self.assertEqual((rows["1"]["state"], rows["1"]["thickness_nm"], rows["1"]["physical_index"]),
-                         ("OBSERVED", 35_000, None))
+                         ("OBSERVED", None, None))
+        self.assertEqual(rows["1"]["native_thickness_value"], "0.35")
         self.assertEqual((rows["2"]["state"], rows["2"]["thickness_nm"]), ("UNVERIFIED", None))
         issue = next(row for row in domain["issues"] if row["reason"] == "duplicate_layer_ticket")
         self.assertEqual((issue["native_layer"], issue["file"]), ("2", files.pcb.name))

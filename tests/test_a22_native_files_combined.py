@@ -126,7 +126,8 @@ class A22NativeFilesCombinedTests(TestCase):
         self.assertEqual(len(answer["files"]), 4)
         geometry, endpoints = (answer["consumers"][name] for name in ("geometry", "endpoints"))
         self.assertEqual(geometry["outline"]["state"], "OBSERVED")
-        self.assertEqual(geometry["thickness"]["state"], "OBSERVED")
+        self.assertEqual(geometry["thickness"]["state"], "UNVERIFIED")
+        self.assertEqual([r["native_thickness_value"] for r in geometry["thickness"]["items"]], ["0.35"] * 3)
         pose, = geometry["file_placements"]["items"]
         self.assertEqual((pose["object_id"], pose["face"], pose["rotation_mdeg"]), (UID, "back", 164375))
         self.assertNotEqual(geometry["pose_check"]["state"], "MATCH")  # No independent pose/lock receipt.

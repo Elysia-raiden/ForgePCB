@@ -171,12 +171,16 @@ def _lane(state="UNVERIFIED", items=()):
 
 
 _STACK_SCOPE = "active_copper_and_explicit_physical_records"
-_THICKNESS_UNIT = "0.1mm"  # Existing JLC saved LAYER_PHYS contract, not the canvas unit.
+# Static format declaration is useful for parsing, not independent unit evidence.
+_FORMAT_THICKNESS_UNIT = "0.1mm"
+_UNIT_GAP = "independent_thickness_unit_unverified"
 _LAYER_KINDS = {"LAYER", "LAYER_PHYS"}
 
 
 def _stackup_shell():
     return dict(record_coverage=dict(_lane(), scope=_STACK_SCOPE),
+                thickness_basis=dict(state="UNVERIFIED", reason=_UNIT_GAP,
+                                     format_declared_unit=_FORMAT_THICKNESS_UNIT),
                 independent_constraints=dict(state="UNVERIFIED",
                     reason="independent_same_version_stackup_specification_missing"),
                 issues=[])
@@ -337,8 +341,7 @@ def _stack_layer(layer, declaration, physical, board_line, issue, blocked):
     before = len(issue.items)
     declared_at = None if declaration is None else declaration.line
     physical_at = None if physical is None else physical.line
-    role = name = order = thickness = raw_value = None
-    identified = False
+    role = name = order = raw_value = None
     if ("LAYER", layer) in blocked:
         pass  # Present but ambiguous; its exact originals are reported separately.
     elif declaration is None or declaration.body is None:
@@ -359,7 +362,6 @@ def _stack_layer(layer, declaration, physical, board_line, issue, blocked):
             issue("unsupported_native_layer_or_role", layer, declared_at, "layerType")
         if body.get("use") is not True:
             issue("layer_enablement_unverified", layer, declared_at, "use")
-        identified = matches_id and known_role and body.get("use") is True
     if ("LAYER_PHYS", layer) in blocked:
         pass  # No active physical record can be chosen for this key.
     elif physical is None or physical.body is None:
@@ -367,7 +369,6 @@ def _stack_layer(layer, declaration, physical, board_line, issue, blocked):
     else:
         body = physical.body
         if type(body.get("layerId", layer)) is not int or body.get("layerId", layer) != layer:
-            identified = False
             issue("layer_id_mismatch", layer, physical_at, "layerId")
         order = body.get("zIndex")
         if type(order) is not int:
@@ -382,19 +383,18 @@ def _stack_layer(layer, declaration, physical, board_line, issue, blocked):
             issue("missing_layer_thickness", layer, physical_at, "thickness")
         else:
             try:
-                raw = jlc_adapter._quantity(body["thickness"], _THICKNESS_UNIT)
+                raw = jlc_adapter._quantity(body["thickness"], _FORMAT_THICKNESS_UNIT)
                 raw_value = raw.value
+                # Keep format precision and positivity checks; never publish this conversion.
                 converted = adapters.Thickness(str(layer), raw, issue.location(physical_at)).nm
                 if converted <= 0:
                     raise ValueError
-                if identified and not extra:
-                    thickness = converted
             except _ERRORS:
                 issue("invalid_layer_thickness_value", layer, physical_at, "thickness")
     verified = len(issue.items) == before and all((kind, layer) not in blocked for kind in _LAYER_KINDS)
     return dict(native_layer=str(layer), role=role, name=name, z_index=order, physical_index=None,
-                native_thickness_value=raw_value, native_thickness_unit=_THICKNESS_UNIT if thickness is not None else None,
-                thickness_nm=thickness, state="OBSERVED" if verified else "UNVERIFIED",
+                native_thickness_value=raw_value, native_thickness_unit=None,
+                thickness_nm=None, state="OBSERVED" if verified else "UNVERIFIED",
                 layer_locator=issue.location(declared_at) if declared_at is not None else None,
                 physical_locator=issue.location(physical_at) if physical_at is not None else None)
 
@@ -551,15 +551,16 @@ def _project_geometry(result, observation):
                            source=records.get(("LAYER", _layer_id("LAYER", native)), path),
                            physical_source=locator))
         item = thicknesses.get(native)
+        code = _UNIT_GAP
         if item is None:
             code = "invalid_layer_thickness_or_record" if (locator, phys) in invalid else "missing_layer_thickness"
             result["gaps"].append(_gap(code, locator, phys))
-        thickness.append(dict(native_layer=native, state="OBSERVED" if item is not None else "UNVERIFIED",
-                              nm=item.nm if item is not None else None, locator=locator))
+        thickness.append(dict(native_layer=native, state="UNVERIFIED", nm=None, locator=locator,
+                              native_thickness_value=item.source.value if item is not None else None,
+                              reason=code))
     if layers:
         result["layers"] = _lane("OBSERVED", layers)
-        status = "OBSERVED" if all(row["state"] == "OBSERVED" for row in thickness) else "UNVERIFIED"
-        result["thickness"] = _lane(status, thickness)
+        result["thickness"] = _lane("UNVERIFIED", thickness)
     if observation.placements:
         result["file_placements"] = _lane("OBSERVED", [
             dict(object_id=row.source.native_id, face=row.source.board_face,

@@ -621,6 +621,8 @@ def _layer_thickness(report):
                  outside_scope=("total_board_thickness", "manufacturing_stackup", "process"))
     if blocked is not None:
         return dict(scope, **blocked)
+    scope["thickness_basis"] = raw.get("thickness_basis", dict(
+        state="UNVERIFIED", reason="independent_thickness_unit_unverified"))
     allowed = raw.get("independent_constraints", {})
     if allowed.get("state") == "UNVERIFIED":
         scope["independent_constraints"] = allowed
@@ -642,7 +644,12 @@ def _layer_thickness(report):
                 issue["file"] = locator
         issues.append(issue)
     status = _recorded_status(coverage.get("state"), issues)
-    if not issues and status != "MATCH":
+    if status == "MATCH":
+        # Literal coverage cannot establish the physical scale of a saved number.
+        status = "UNVERIFIED"
+        issues.append(_issue(status, scope["thickness_basis"]["reason"], input="saved_pcb_stackup",
+                             next_step="verify_thickness_unit_from_independent_same_version_source"))
+    elif not issues:
         issues.append(_issue("UNVERIFIED", "saved_layer_thickness_records_unverified", input="saved_pcb_stackup",
                              next_step="review_original_saved_layer_and_supported_editor"))
     return dict(scope, **_result(status, issues))

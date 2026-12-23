@@ -73,7 +73,20 @@ class A25LayerRecordTests(unittest.TestCase):
         return geometry.read_stackup(snap, editor=editor), files.pcb.name
 
     def rows(self, view):
+        for item in view["record_coverage"]["items"]:
+            self.assertIsNone(item["native_thickness_unit"])
+            self.assertIsNone(item["thickness_nm"])
         return {row["native_layer"]: row for row in view["record_coverage"]["items"]}
+
+    def test_distinct_literals_do_not_establish_the_unit(self):
+        raw = original.board()
+        for layer, value in ((1, 1.379), (2, 1.378)):
+            raw, _ = edit(raw, "LAYER_PHYS", layer, lambda body: body | {"thickness": value})
+        view, _ = self.results(raw)
+        self.assertEqual(view["record_coverage"]["state"], "OBSERVED")
+        self.assertEqual(view["thickness_basis"]["state"], "UNVERIFIED")
+        rows = self.rows(view)
+        self.assertEqual([rows[k]["native_thickness_value"] for k in ("1", "2")], ["1.379", "1.378"])
 
     def test_current_saved_coverage_and_same_named_layers_are_distinct(self):
         first = original.device() + original.board()
@@ -92,7 +105,7 @@ class A25LayerRecordTests(unittest.TestCase):
         self.assertEqual([(r["native_layer"], r["name"], r["role"], r["physical_index"], r["z_index"])
                           for r in items], [("1", "同一名称", "TOP", 0, 0), ("2", "同一名称", "BOTTOM", 1, 4)])
         self.assertEqual([(r["native_thickness_value"], r["native_thickness_unit"], r["thickness_nm"])
-                          for r in items], [("0.35", "0.1mm", 35000)] * 2)
+                          for r in items], [("0.35", None, None)] * 2)
         for row in items:
             native_id = int(row["native_layer"])
             self.assertEqual(row["physical_locator"], f"{files.pcb.name}:{where(first, 'LAYER_PHYS', native_id)}")
@@ -104,19 +117,19 @@ class A25LayerRecordTests(unittest.TestCase):
         extra = original.row("LAYER_PHYS", ["LAYER_PHYS", 2], {"zIndex": 4, "thickness": 0.72}, 91)
         total = original.row("META", "board-total", {"totalThickness": 1.6}, 60)
         base, _ = self.results(old)
-        self.assertEqual(self.rows(base)["2"]["thickness_nm"], 35000)
+        self.assertEqual(self.rows(base)["2"]["native_thickness_value"], "0.35")
         prefix, tail = old.split("\r\n", 1)
         for text in (old + extra + total, prefix + "\r\n" + extra + tail + total):
             with self.subTest(early=text.startswith(prefix + "\r\n" + extra)):
                 result, path = self.results(text)
                 self.assertEqual(result["record_coverage"]["state"], "OBSERVED", result)
                 top, bottom = self.rows(result)["1"], self.rows(result)["2"]
-                self.assertEqual((top["thickness_nm"], bottom["thickness_nm"]), (35000, 72000))
+                self.assertEqual((top["native_thickness_value"], bottom["native_thickness_value"]), ("0.35", "0.72"))
                 self.assertEqual(bottom["physical_locator"], f"{path}:{where(text, 'LAYER_PHYS', 2, ticket=91)}")
         missing, line = edit(old + total, "LAYER_PHYS", 2, lambda _: {"zIndex": 4})
         held, path = self.results(missing)
         self.assertEqual(held["record_coverage"]["state"], "UNVERIFIED")
-        self.assertEqual(self.rows(held)["1"]["thickness_nm"], 35000)
+        self.assertEqual(self.rows(held)["1"]["native_thickness_value"], "0.35")
         self.assertIsNone(self.rows(held)["2"]["thickness_nm"])
         self.assertIn(dict(code="missing_layer_thickness", native_layer="2", locator=f"{path}:{line}", field="thickness"),
                       held["issues"])
@@ -130,7 +143,7 @@ class A25LayerRecordTests(unittest.TestCase):
                 raw, _ = edit(original.board(), removed, 2, lambda _: None)
                 got, path = self.results(raw)
                 self.assertEqual(got["record_coverage"]["state"], "UNVERIFIED")
-                self.assertEqual(self.rows(got)["1"]["thickness_nm"], 35000)
+                self.assertEqual(self.rows(got)["1"]["native_thickness_value"], "0.35")
                 row = self.rows(got)["2"]
                 self.assertEqual(row["state"], "UNVERIFIED")
                 self.assertIsNone(row["thickness_nm"])
@@ -145,8 +158,8 @@ class A25LayerRecordTests(unittest.TestCase):
             native_poses._read_saved((old + repeat).encode(), original.PCB)
         self.assertEqual(got["record_coverage"]["state"], "UNVERIFIED")
         rows = self.rows(got)
-        self.assertEqual((rows["1"]["thickness_nm"], rows["1"]["state"], rows["1"]["physical_index"]),
-                         (35000, "OBSERVED", None))
+        self.assertEqual((rows["1"]["native_thickness_value"], rows["1"]["state"], rows["1"]["physical_index"]),
+                         ("0.35", "OBSERVED", None))
         self.assertEqual(rows["1"]["physical_locator"], f"{path}:{where(old, 'LAYER_PHYS', 1)}")
         self.assertEqual((rows["2"]["state"], rows["2"]["thickness_nm"], rows["2"]["physical_locator"]),
                          ("UNVERIFIED", None, None))
@@ -177,7 +190,7 @@ class A25LayerRecordTests(unittest.TestCase):
                 got, path = self.results(raw)
                 rows = self.rows(got)
                 self.assertEqual(got["record_coverage"]["state"], "UNVERIFIED")
-                self.assertEqual((rows["1"]["thickness_nm"], rows["1"]["physical_index"]), (35000, None))
+                self.assertEqual((rows["1"]["native_thickness_value"], rows["1"]["physical_index"]), ("0.35", None))
                 self.assertEqual((rows["2"]["thickness_nm"], rows["2"]["physical_locator"]), (None, None))
                 gap, = got["issues"]
                 self.assertEqual((gap["native_layer"], gap["code"]), ("2", "duplicate_layer_ticket"))
@@ -204,7 +217,7 @@ class A25LayerRecordTests(unittest.TestCase):
                 raw, line = edit(original.board(), "LAYER_PHYS", 2, lambda body: body | change)
                 got, path = self.results(raw)
                 self.assertEqual(got["record_coverage"]["state"], "UNVERIFIED")
-                self.assertEqual(self.rows(got)["1"]["thickness_nm"], 35000)
+                self.assertEqual(self.rows(got)["1"]["native_thickness_value"], "0.35")
                 self.assertIsNone(self.rows(got)["2"]["thickness_nm"])
                 self.assertIn(dict(code=code, native_layer="2", locator=f"{path}:{line}", field=field), got["issues"])
 

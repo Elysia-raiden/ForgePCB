@@ -118,7 +118,11 @@ class NativeFileGeometryTests(unittest.TestCase):
         self.assertEqual(result["frame"]["x_basis"], (-1, 0))
         self.assertEqual({x for x,_ in result["outline"]["items"][0]["outer_nm"]}, {25_400, -2_514_600})
         self.assertEqual([row["native_layer"] for row in result["layers"]["items"]], ["1", "2"])
-        self.assertEqual([row["nm"] for row in result["thickness"]["items"]], [35_000, 35_000])
+        self.assertEqual([row["nm"] for row in result["thickness"]["items"]], [None, None])
+        self.assertEqual(result["thickness"]["state"], "UNVERIFIED")
+        for row in result["thickness"]["items"]:
+            self.assertEqual((row["native_thickness_value"], row["state"], row["reason"]),
+                             ("0.35", "UNVERIFIED", "independent_thickness_unit_unverified"))
         pose, = result["file_placements"]["items"]
         self.assertEqual((pose["object_id"], pose["x_nm"], pose["y_nm"], pose["rotation_mdeg"], pose["face"]),
                          (composite.UID, -114_300, -50_800, 270_000, "back"))
@@ -135,7 +139,9 @@ class NativeFileGeometryTests(unittest.TestCase):
         self.assertEqual(result["thickness"]["state"], "UNVERIFIED")
         top, bottom = result["thickness"]["items"]
         self.assertEqual((top["native_layer"], top["nm"], bottom["native_layer"], bottom["nm"]),
-                         ("1", 35_000, "2", None))
+                         ("1", None, "2", None))
+        self.assertEqual((top["native_thickness_value"], bottom["native_thickness_value"]), ("0.35", None))
+        self.assertEqual(bottom["reason"], "invalid_layer_thickness_or_record")
         self.assertTrue(any(gap["native_id"] == '["LAYER_PHYS",2]'
                             and gap["locator"].startswith(snapshot.pcb.relative_path + ":")
                             for gap in result["gaps"]), result["gaps"])
