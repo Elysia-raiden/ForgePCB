@@ -1,13 +1,14 @@
 """Compare two already-admitted static PCB geometry observations, not layouts to write."""
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal
 from hashlib import sha256
 
 from . import adapters, frame_audit, jlc_adapter, original_index, source_locator
 
 
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, ArithmeticError, RecursionError)
-_UNVERIFIED = ["unobserved_stack_materials_and_dielectric", "physical_layer_identity_and_net_content",
+_UNVERIFIED = ["absolute_layer_thickness", "unobserved_stack_materials_and_dielectric", "physical_layer_identity_and_net_content",
                "real_editor_reopen_and_measurement", "impedance_and_manufacturing", "write_authority"]
 
 
@@ -36,7 +37,7 @@ def _thicknesses(values):
     if type(values) is not tuple or any(type(row) is not adapters.Thickness for row in values):
         raise ValueError
     result = {row.layer: row for row in values}
-    if len(result) != len(values) or any(row.nm <= 0 for row in values):
+    if len(result) != len(values) or any(not row.valid_record() for row in values):
         raise ValueError
     return result
 
@@ -118,7 +119,8 @@ def _checked_stack(observation, pcb, evidence):
             thickness = typed.get(native)
             physical = _original(physical_records[native])
             rows.append({"physical_index": slot, "native_layer": native, "role": roles[int(native)],
-                         "thickness_nm": thickness.nm if thickness is not None else None,
+                         "native_thickness_value": thickness.source.value if thickness is not None else None,
+                         "thickness_nm": None,
                          "layer_source": _original(layer_records[native]), "physical_source": physical})
             if thickness is None:
                 missing.append({"code": "missing_layer_thickness", "physical_index": slot, "source": physical})
@@ -148,14 +150,20 @@ def _checked_outline(observation, pcb, roles):
         return {"issue": {"code": "unverified_single_linear_outline", "sources": original}}
 
 
+def _literal(row):
+    value = row["native_thickness_value"]
+    return Decimal(value) if value is not None else None
+
+
 def _layer_key(row):
-    return row["role"], row["thickness_nm"]
+    return row["role"], _literal(row)
 
 
 def _layer_delta(first, last):
     a, b = first["rows"], last["rows"]
     issues = [{"side": side, **issue} for side, group in (("before", first), ("after", last)) for issue in group["issues"]]
     result = {"status": "UNKNOWN", "numeric_status": "UNKNOWN", "physical_order_status": "UNKNOWN",
+              "thickness_basis": "saved_number_only", "absolute_thickness_status": "UNKNOWN",
               "before": a, "after": b, "changes": [], "issues": issues}
     if not (a and b):
         return result
@@ -165,9 +173,9 @@ def _layer_delta(first, last):
             fields = ["physical_layer_added" if old is None else "physical_layer_removed"]
         else:
             fields = ["role"] if old["role"] != new["role"] else []
-            if (old["thickness_nm"] is not None and new["thickness_nm"] is not None
-                    and old["thickness_nm"] != new["thickness_nm"]):
-                fields.append("thickness_nm")
+            x, y = _literal(old), _literal(new)
+            if x is not None and y is not None and x != y:
+                fields.append("native_thickness_value")
         if fields:
             result["changes"].append({"physical_index": slot, "fields": fields, "before": old, "after": new})
     if result["changes"]:
@@ -176,7 +184,7 @@ def _layer_delta(first, last):
         return result  # per-slot changes can be known without full equivalence
 
     # The numeric projection is the ordered sequence of reported role and
-    # exact nm thickness. It is not a persistent layer-to-layer mapping.
+    # saved numbers. It is not an absolute thickness or persistent layer identity.
     old_values, new_values = tuple(map(_layer_key, a)), tuple(map(_layer_key, b))
     old_counts, new_counts = Counter(old_values), Counter(new_values)
     homogeneous = sorted(key for key in old_counts.keys() | new_counts.keys()
@@ -191,7 +199,8 @@ def _layer_delta(first, last):
         # Common label movements are diagnostic only; absence of common labels
         # (or keeping the old ones) cannot prove the order of the group.
         result["issues"].append({"code": "ambiguous_layer_order_vs_relabel", "sources": moved,
-                                 "groups": [{"role": role, "thickness_nm": thickness,
+                                 "groups": [{"role": role, "thickness_nm": None,
+                                             "native_thickness_value": str(thickness),
                                              "before": [row for row in a if _layer_key(row) == (role, thickness)],
                                              "after": [row for row in b if _layer_key(row) == (role, thickness)]}
                                             for role, thickness in homogeneous]})
@@ -228,10 +237,10 @@ def _report(scope):
 def compare(before: adapters.Observation, after: adapters.Observation) -> dict:
     """Compare admitted, same-board ordered roles/thicknesses and canonical outline.
 
-    Separates exact role/thickness numbers from the order of distinguishable
+    Separates roles and saved numbers from the order of distinguishable
     physical descriptors. Identical descriptors do not establish which layer
     went where, even when the same native IDs are present in both captures.
-    Uses absolute canonical nm, ignoring only the traversal and start of a
+    Only the outline uses canonical nm, ignoring the traversal and start of a
     known rectangle. No board registration, signing, stack design, general
     outline recovery, editor access or impedance calculation is performed.
     """
@@ -320,7 +329,7 @@ def _physical_only_gap(row, roles, outline_layer, physical_rows):
             or body.keys() - {"layerId", "zIndex", "thickness"}
             or any(other is not row and other.body.get("zIndex") == z for other in physical_rows)):
         return False
-    # LAYER_PHYS thickness follows _stack's native 0.1 mm contract, not PCB coordinate mil.
+    # Match the format precision check only, without certifying a physical unit.
     thickness = (adapters._integer(jlc_adapter._quantity(body["thickness"], "0.1mm").exact("length"))
                  if "thickness" in body else None)
     if layer not in roles:
@@ -456,8 +465,8 @@ def _changed_sources(outline, stack, prove):
             bits = []
             fields = change["fields"]
             physical = ["zIndex"]  # locates the row participating in ordered depth
-            if "thickness_nm" in fields or (any(f.startswith("physical_layer_") for f in fields)
-                                            and row["thickness_nm"] is not None):
+            if "native_thickness_value" in fields or (any(f.startswith("physical_layer_") for f in fields)
+                                                      and row["native_thickness_value"] is not None):
                 physical.append("thickness")
             bits.append(prove(side, row["physical_source"], tuple(physical)))
             if "role" in fields or any(f.startswith("physical_layer_") for f in fields):
@@ -472,7 +481,7 @@ def compare_with_sources(before: adapters.Observation, after: adapters.Observati
                          before_review: SourceReview | None, after_review: SourceReview | None) -> dict:
     """A06: compare reviewed frames and release only the granted original evidence.
 
-    A04's default compare() is unchanged and is not a source/permission
+    The default compare() reports saved layer numbers, not a source/permission
     assertion. Here the exact whole-original read authority must precede
     parsing/hashing; no path is opened. A separately confirmed physical-
     stack-only gap leaves stack UNKNOWN without discarding an independently

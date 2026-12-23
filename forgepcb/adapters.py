@@ -224,14 +224,32 @@ class Gap:
 
 
 @dataclass(frozen=True)
+class ThicknessLiteral:
+    """A saved number and its format declaration, without a verified scale."""
+    value: str
+    format_declared_unit: str
+
+    def __post_init__(self):
+        # Retain format precision, range and positivity checks, not a measurement.
+        declared = Quantity(self.value, self.format_declared_unit)
+        if _integer(declared.exact("length")) <= 0:
+            raise ValueError("层厚原数必须为正")
+
+
+@dataclass(frozen=True)
 class Thickness:
     layer: str
-    source: Quantity
+    source: Quantity | ThicknessLiteral
     locator: str
 
     @property
-    def nm(self):
+    def nm(self) -> int | None:
+        if type(self.source) is ThicknessLiteral:
+            return None
         return _integer(self.source.exact("length"))
+
+    def valid_record(self) -> bool:
+        return type(self.source) is ThicknessLiteral or (type(self.source) is Quantity and self.nm > 0)
 
 
 @dataclass(frozen=True)
@@ -459,7 +477,7 @@ def read(adapter: Adapter, artifact: Artifact, scope: Scope, *, project_id: str,
                 if native.thicknesses:
                     ids = [t.layer for t in native.thicknesses]
                     if (len(set(ids)) != len(ids) or not set(ids) <= dict(report["layers"]).keys()
-                            or any(t.nm <= 0 for t in native.thicknesses)):
+                            or any(not t.valid_record() for t in native.thicknesses)):
                         raise ValueError("未知层厚或物理层")
                     report["thicknesses"] = native.thicknesses
             except ValueError:

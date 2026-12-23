@@ -103,27 +103,29 @@ class StackCrosscheckTests(unittest.TestCase):
         self.assertEqual([call.kwargs["scope"] for call in audit.call_args_list], [("stack",)] * 2)
         self.assertEqual([case[0].geometry.related[0].raw for case in (old, new)], originals)
         self.assertEqual((result["status"], result["outline"]["status"], result["outline"]["snapshot_status"]),
-                         ("MATCH", "MATCH", "NOT_OBSERVED"))
-        self.assertEqual(result["shared_delta"]["distinguishable_copper_order"], "MATCH")
-        self.assertEqual(result["shared_delta"]["order_retention"], "PRESERVED")
+                         ("UNKNOWN", "MATCH", "NOT_OBSERVED"))
+        self.assertEqual(result["stack_source"]["physical_order_status"], "MATCH")
+        self.assertEqual(result["shared_delta"]["distinguishable_copper_order"], "UNKNOWN")
+        self.assertEqual(result["shared_delta"]["order_retention"], "UNKNOWN")
 
-    def test_real_order_swap_preserved_or_hidden_by_one_or_both_snapshots(self):
+    def test_saved_order_swap_and_independent_snapshot_order_conflicts(self):
         old = self.fixture("pre")
         swapped = (COPPER[0], COPPER[2], COPPER[1], COPPER[-1])
         new = self.fixture("post", stack=SWAP, copper=swapped)
         valid = self.check(old, new)
         delta = valid["shared_delta"]
         self.assertEqual((valid["status"], delta["status"], delta["distinguishable_copper_order"],
-                          delta["order_retention"]), ("MATCH", "CHANGED", "CHANGED", "PRESERVED"))
-        self.assertEqual([r["retention"] for r in delta["thickness_changes"]], ["PRESERVED", "PRESERVED"])
+                          delta["order_retention"]), ("UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN"))
+        self.assertEqual(delta["thickness_changes"], [])
+        self.assertEqual(valid["stack_source"]["physical_order_status"], "CHANGED")
+        self.assertEqual(valid["versions"]["after"]["observed"]["order"], "MATCH")
         for presented, reference in ((COPPER, swapped), (swapped, COPPER), (COPPER, COPPER)):
             with self.subTest(presented=presented, reference=reference):
                 new = self.fixture("post", stack=SWAP, copper=presented, peer_copper=reference)
                 result = self.check(old, new)
                 self.assertEqual(result["status"], "DIFFERENT")
-                self.assertEqual(result["shared_delta"]["order_retention"], "DIFFERENT")
-                self.assertEqual([r["retention"] for r in result["shared_delta"]["thickness_changes"]],
-                                 ["DIFFERENT", "DIFFERENT"])
+                self.assertEqual(result["shared_delta"]["order_retention"], "UNKNOWN")
+                self.assertEqual(result["shared_delta"]["thickness_changes"], [])
                 self.assertEqual(result["versions"]["after"]["observed"]["order"],
                                  "MATCH" if presented == swapped else "DIFFERENT")
                 self.assertEqual(result["versions"]["after"]["reference"]["order"],
@@ -138,7 +140,7 @@ class StackCrosscheckTests(unittest.TestCase):
         relabel = (MAP[0], ("31", "Cu-foil-3"), ("32", "Cu-foil-4"), MAP[-1])
         newstack = (same[0], (31, "SIGNAL", 1, 0.16), (32, "SIGNAL", 2, 0.16), same[-1])
         result = self.check(old, self.fixture("post", stack=newstack, copper=copper, mapping=relabel))
-        self.assertEqual(result["versions"]["after"]["status"], "MATCH")
+        self.assertEqual(result["versions"]["after"]["status"], "UNKNOWN")
         self.assertEqual((result["status"], result["shared_delta"]["distinguishable_copper_order"]),
                          ("UNKNOWN", "UNKNOWN"))
         role_only = (same[0], (16, "PLANE", 1, 0.16), *same[2:])
@@ -166,7 +168,7 @@ class StackCrosscheckTests(unittest.TestCase):
                 for side, copper in (("observed", actual), ("reference", peer)):
                     lane = version[side]
                     self.assertEqual((lane["layers"][1]["rank"], lane["layers"][1]["thickness"]),
-                                     ("DIFFERENT" if copper == swapped else "MATCH", "MATCH"))
+                                     ("DIFFERENT" if copper == swapped else "MATCH", "UNKNOWN"))
                     self.assertEqual((lane["inventory"], lane["order"]), ("UNKNOWN", "UNKNOWN"))
                     self.assertEqual(lane["absolute_rank_status"], "DIFFERENT" if copper == swapped else "UNKNOWN")
         unconfirmed = self.fixture("post", stack=static, copper=swapped, mapping=(MAP[0], MAP[-1]))
@@ -225,7 +227,7 @@ class StackCrosscheckTests(unittest.TestCase):
         self.assertEqual(self.check(old, omitted)["versions"]["after"]["omitted_snapshot_copper_indices"], [1])
         self.assertEqual(self.check(old, typed)["versions"]["after"]["omitted_snapshot_copper_indices"], [])
 
-    def test_missing_local_thickness_and_exact_outside_vs_containing_range(self):
+    def test_missing_or_unscaled_thickness_cannot_decide_a_range(self):
         old = self.fixture("pre")
         missing = (STATIC[0], (16, "SIGNAL", 1, None), *STATIC[2:])
         held = self.check(old, self.fixture("post", stack=missing, path=RESHAPED))
@@ -234,13 +236,12 @@ class StackCrosscheckTests(unittest.TestCase):
         for side in ("before", "after"):
             proof = held["outline"]["evidence"][side]
             self.assertEqual((proof["status"], proof["subkeys"]), ("BOUND", ["/path"]))
-        for interval, state in (((15999, 16000), "UNKNOWN"), ((16000, 16001), "UNKNOWN"),
-                                ((16001, 16002), "DIFFERENT"), ((15999, 15999), "DIFFERENT")):
+        for interval in ((15999, 16000), (16000, 16001), (16001, 16002), (15999, 15999)):
             with self.subTest(interval=interval):
                 ranged = (COPPER[0], ("Cu-foil-3", interval), *COPPER[2:])
                 projected = self.check(old, self.fixture("post", copper=ranged))
-                self.assertEqual(projected["status"], state)
-                self.assertEqual(projected["versions"]["after"]["reference"]["layers"][1]["thickness"], state)
+                self.assertEqual(projected["status"], "UNKNOWN")
+                self.assertEqual(projected["versions"]["after"]["reference"]["layers"][1]["thickness"], "UNKNOWN")
 
     def test_invalid_stack_does_not_discard_verified_outline_or_disclose_withdrawn_line(self):
         old = self.fixture("pre")
@@ -290,25 +291,42 @@ class StackCrosscheckTests(unittest.TestCase):
                         (replace(new, reference_physical=None), pin)):
             with self.subTest(attempt=attempt[1]):
                 self.assertEqual(self.check(old, attempt)["status"], "UNKNOWN")
-        # A known local thickness conflict is not masked by independently
-        # unproven peer data, dielectric disagreement, or another missing row.
+        # A one-nm difference against a format assumption is not a physical contradiction.
         missing = (STATIC[0], (16, "SIGNAL", 1, None), *STATIC[2:])
         bad = (COPPER[0], COPPER[1], ("Cu-foil-4", 28001), COPPER[-1])
         new, pin = self.fixture("post", stack=missing, copper=bad, actual_laminate=300_000)
         result = self.check(old, (replace(new, reference_physical=None), pin))
-        self.assertEqual(result["status"], "DIFFERENT")
-        self.assertEqual(result["versions"]["after"]["observed"]["layers"][2]["thickness"], "DIFFERENT")
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["versions"]["after"]["observed"]["layers"][2]["thickness"], "UNKNOWN")
 
-    def test_exact_single_thickness_change_with_authorized_source_round_trip(self):
+    def test_saved_literal_does_not_pick_a_scale_from_agreement_with_events(self):
+        stack = (STATIC[0], (16, "SIGNAL", 1, 0.25), *STATIC[2:])
+        for composite in (False, True):
+            for nm in (25000, 6350):
+                with self.subTest(composite=composite, nm=nm):
+                    copper = (COPPER[0], ("Cu-foil-3", nm), *COPPER[2:])
+                    result = self.check(*(self.fixture(r, stack=stack, composite=composite, copper=copper)
+                                          for r in ("pre", "post")))
+                    self.assertEqual(result["status"], "UNKNOWN")
+                    self.assertEqual(result["stack_source"]["thickness_basis"], "saved_number_only")
+                    for version in result["versions"].values():
+                        self.assertEqual(version["audit_status"], "MATCH")
+                        for lane in ("observed", "reference"):
+                            layer = version[lane]["layers"][1]
+                            self.assertEqual((layer["rank"], layer["thickness"]), ("MATCH", "UNKNOWN"))
+
+    def test_single_literal_change_with_authorized_source_round_trip(self):
         old = self.fixture("pre")
         thicker = (STATIC[0], (16, "SIGNAL", 1, 0.16001), *STATIC[2:])
         current = (COPPER[0], ("Cu-foil-3", 16001), *COPPER[2:])
         new = self.fixture("post", stack=thicker, copper=current)
         result = self.check(old, new)
-        self.assertEqual(result["status"], "MATCH")
-        change, = result["shared_delta"]["thickness_changes"]
-        self.assertEqual(change, dict(physical_index=1, before=16000, after=16001, retention="PRESERVED"))
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["shared_delta"]["thickness_changes"], [])
         source_change, = result["stack_source"]["changes"]
+        self.assertEqual(source_change["fields"], ["native_thickness_value"])
+        self.assertEqual([source_change[s]["native_thickness_value"] for s in ("before", "after")],
+                         ["0.16", "0.16001"])
         proof, = source_change["evidence"]["after"]
         original = new[0].geometry.related[0].text().splitlines()[proof["line"] - 1]
         self.assertEqual(json.loads(original.partition("||")[2][:-1])["thickness"], 0.16001)
@@ -316,15 +334,16 @@ class StackCrosscheckTests(unittest.TestCase):
         stale = self.fixture("post", stack=thicker)  # both event lanes claim the old exact thickness
         result = self.check(old, stale)
         self.assertEqual(result["versions"]["after"]["audit_status"], "MATCH")
-        self.assertEqual(result["status"], "DIFFERENT")
-        self.assertEqual(result["shared_delta"]["thickness_changes"][0]["retention"], "DIFFERENT")
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["shared_delta"]["thickness_changes"], [])
+        self.assertEqual(result["stack_source"]["changes"], [source_change])
 
     def test_non_common_dielectric_difference_remains_out_of_coverage(self):
         old = self.fixture("pre")
         new = self.fixture("post", peer_laminate=310_000)
         result = self.check(old, new)
         self.assertEqual(result["versions"]["after"]["audit_status"], "DIFFERENT")
-        self.assertEqual(result["status"], "MATCH")
+        self.assertEqual(result["status"], "UNKNOWN")
         self.assertIn("dielectric_layers", result["not_covered"])
 
 

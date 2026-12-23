@@ -86,7 +86,10 @@ class BoardDeltaTests(unittest.TestCase):
         self.assertEqual((result["stack"]["numeric_status"], result["stack"]["physical_order_status"]),
                          ("MATCH", "MATCH"))
         self.assertFalse(result["stack"]["changes"])
-        self.assertEqual([r["thickness_nm"] for r in result["stack"]["before"]], [35000, 16000, 28000, 35000])
+        self.assertEqual(result["stack"]["absolute_thickness_status"], "UNKNOWN")
+        self.assertEqual([r["thickness_nm"] for r in result["stack"]["before"]], [None] * 4)
+        self.assertEqual([r["native_thickness_value"] for r in result["stack"]["before"]],
+                         ["0.35", "0.16", "0.28", "0.35"])
         self.assertEqual(result["outline"]["before"]["outline_nm"], result["outline"]["after"]["outline_nm"])
         for side, original in (("before", before[1]), ("after", after[1])):
             source = result["outline"][side]["source"]
@@ -100,6 +103,19 @@ class BoardDeltaTests(unittest.TestCase):
                     data = original.text().splitlines()[int(at.rsplit(":", 1)[1])-1]
                     self.assertEqual(json.loads(json.loads(data.split("||")[0])["id"]), [kind, int(row["native_layer"])])
             self.assertIn(original.sha256, result["captures"][side]["related_sha256"])
+
+    def test_equal_decimal_spelling_and_injected_unit(self):
+        first = capture(stack=(*STACK[:1], (16, "SIGNAL", 1, 1), *STACK[2:]))
+        last = capture(stack=(*STACK[:1], (16, "SIGNAL", 1, 1.0), *STACK[2:]), version="post")
+        stack = self.compare(first, last)["stack"]
+        self.assertEqual([stack[k][1]["native_thickness_value"] for k in ("before", "after")], ["1", "1.0"])
+        self.assertEqual((stack["numeric_status"], stack["changes"]), ("MATCH", []))
+        forged = tuple(replace(t, source=adapters.Quantity(t.source.value, "0.1mm"))
+                       if t.layer == "16" else t for t in last[0].thicknesses)
+        rejected = self.compare(first, (replace(last[0], thicknesses=forged), last[1]))
+        self.assertEqual(rejected["stack"]["status"], "UNKNOWN")
+        self.assertEqual(rejected["stack"]["after"], [])
+        self.assertEqual(rejected["outline"]["status"], "MATCH")
 
     def test_renumbering_can_reuse_old_ids_in_distinguishable_physical_slots(self):
         renumbered = ((2, "TOP", 0, 0.35), (17, "SIGNAL", 1, 0.16),
@@ -127,8 +143,9 @@ class BoardDeltaTests(unittest.TestCase):
         self.assertEqual((thick["stack"]["numeric_status"], thick["stack"]["physical_order_status"]),
                          ("CHANGED", "UNKNOWN"))
         change, = thick["stack"]["changes"]
-        self.assertEqual((change["fields"], change["before"]["thickness_nm"], change["after"]["thickness_nm"]),
-                         (["thickness_nm"], 16000, 17000))
+        self.assertEqual(change["fields"], ["native_thickness_value"])
+        self.assertEqual([change[s]["native_thickness_value"] for s in ("before", "after")], ["0.16", "0.17"])
+        self.assertIsNone(change["after"]["thickness_nm"])
         resized = self.compare(before, capture(path=["R",0,80,101,80,0,0], version="post"))
         self.assertEqual((resized["stack"]["status"], resized["outline"]["status"]), ("MATCH", "CHANGED"))
         changed = self.compare(before, capture(path=["R",0,80,101,80,0,0], stack=thickness, version="post"))
@@ -161,7 +178,8 @@ class BoardDeltaTests(unittest.TestCase):
                 self.assertFalse(out["stack"]["changes"])
                 issue, = out["stack"]["issues"]
                 group, = issue["groups"]
-                self.assertEqual((group["role"], group["thickness_nm"]), ("SIGNAL", 16000))
+                self.assertEqual((group["role"], group["native_thickness_value"]), ("SIGNAL", "0.16"))
+                self.assertIsNone(group["thickness_nm"])
                 self.assertEqual([r["native_layer"] for r in group["before"]], ["16", "17"])
                 self.assertEqual([r["native_layer"] for r in group["after"]], raw_order)
                 self.assertFalse(issue["sources"])  # no asserted reuse or old->new mapping
@@ -179,8 +197,8 @@ class BoardDeltaTests(unittest.TestCase):
         self.assertEqual((out["status"], out["stack"]["numeric_status"], out["stack"]["physical_order_status"]),
                          ("CHANGED", "CHANGED", "UNKNOWN"))
         delta, = out["stack"]["changes"]
-        self.assertEqual((delta["physical_index"], delta["fields"], delta["after"]["thickness_nm"]),
-                         (3, ["thickness_nm"], 36000))
+        self.assertEqual((delta["physical_index"], delta["fields"], delta["after"]["native_thickness_value"]),
+                         (3, ["native_thickness_value"], "0.36"))
 
     def test_missing_thickness_shape_can_still_be_known_but_no_whole_match(self):
         before = capture()
@@ -284,7 +302,7 @@ class BoardDeltaSourceTests(unittest.TestCase):
         self.assertTrue(all(c.kwargs["include_bytes"] is False for c in located.call_args_list))
         self.assertEqual((result["status"], result["evidence_status"]), ("CHANGED", "BOUND"))
         layer, = result["stack"]["changes"]
-        self.assertEqual(layer["fields"], ["thickness_nm"])
+        self.assertEqual(layer["fields"], ["native_thickness_value"])
         for side, case in (("before", before), ("after", after)):
             _, original, review = case
             self.true_line(result["outline"]["evidence"][side], original, "original-edge", ["/path"], review)
@@ -460,10 +478,10 @@ class BoardDeltaSourceTests(unittest.TestCase):
                 self.assertEqual((unchanged_outline["status"], unchanged_outline["outline"]["status"],
                                   unchanged_outline["evidence_status"]), ("UNKNOWN", "MATCH", "NOT_APPLICABLE"))
 
-    def test_physical_stack_gap_thickness_uses_exact_native_tenths_of_mm(self):
+    def test_physical_stack_gap_uses_format_precision_only(self):
         before = self.fixture(path=["R", 0, 80, 107, 80, 0, 0])
         changed_path = ["R", 0, 80, 116, 80, 0, 0]
-        for raw, expected_nm in ((-0.00001, -1), (-0.20001, -20001), (0.00001, 1), (0.60001, 60001)):
+        for raw, format_ticks in ((-0.00001, -1), (-0.20001, -20001), (0.00001, 1), (0.60001, 60001)):
             with self.subTest(raw=raw):
                 if raw < 0:
                     options = {"stack": (STACK[0], (16, "SIGNAL", 1, raw), *STACK[2:])}
@@ -471,14 +489,14 @@ class BoardDeltaSourceTests(unittest.TestCase):
                     orphan = native.row("LAYER_PHYS", ["LAYER_PHYS", 881],
                                         dict(zIndex=955, thickness=raw), 17)
                     options = {"body_extra": orphan, "composite": True}
-                after = self.fixture(path=changed_path, version=f"raw-{expected_nm}", **options)
+                after = self.fixture(path=changed_path, version=f"raw-{format_ticks}", **options)
                 observation, original, review = after
                 gap, = observation.gaps
                 self.assertEqual((observation.status, gap.reason), ("UNKNOWN", "invalid_layer"))
                 self.assertTrue(observation.outline.rectangular)
                 line = original.text().splitlines()[int(gap.locator.rsplit(":", 1)[1]) - 1]
                 operand = json.loads(line.split("||")[1][:-1], parse_float=Decimal)["thickness"]
-                self.assertEqual(operand * 100_000, expected_nm)  # one native unit is 100,000 nm
+                self.assertEqual(operand * 100_000, format_ticks)  # precision, not physical scale
                 out = self.compare(before, after)
                 self.assertEqual((out["status"], out["outline"]["status"], out["stack"]["status"],
                                   out["stack"]["numeric_status"], out["evidence_status"]),

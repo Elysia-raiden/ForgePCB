@@ -29,7 +29,8 @@ v2 可选 schematic_wire_generations 则为同页同键重建的 WIRE 提供独�
 将待验原件的自报摘要事后填入 Binding、或自动重包选中的记录，不建立信任；
 本模块只校验一致性，不生产或签发可信归属。
 格式：https://prodocs.lceda.cn/cn/api/guide/cli.html
-层厚：https://prodocs.lceda.cn/en/format/primitives/pcb/layer_phys/
+LAYER_PHYS 只提供保存原数和格式声明。无独立的同版单位证据，不能将其作为绝对层厚。
+层厚格式：https://prodocs.lceda.cn/en/format/primitives/pcb/layer_phys/
 画布：https://prodocs.lceda.cn/cn/format/primitives/pcb/canvas/
 原理图画布：https://prodocs.lceda.cn/en/format/primitives/sch_page/canvas/
 DEVICE 元数据：https://prodocs.lceda.cn/en/format/primitives/device/meta/
@@ -897,11 +898,9 @@ def _stack(pcb, evidence):
                         raise ValueError
                     order[layer] = z
                     if "thickness" in body:
-                        thickness = Thickness(str(layer), _quantity(body["thickness"], "0.1mm"),
-                                              row.source.locator)
-                        if thickness.nm <= 0:
-                            raise ValueError
-                        thicknesses.append(thickness)
+                        raw = _quantity(body["thickness"], "0.1mm")
+                        literal = adapters.ThicknessLiteral(raw.value, raw.unit)
+                        thicknesses.append(Thickness(str(layer), literal, row.source.locator))
             except _INVALID:
                 evidence.block(row, "invalid_layer")
     copper = {layer for layer, role in roles.items() if role in ("TOP", "BOTTOM", "SIGNAL", "PLANE")}

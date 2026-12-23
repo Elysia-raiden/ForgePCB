@@ -37,7 +37,7 @@ class VersionPin:
     layer_map: tuple[tuple[str, str], ...]
 
 
-_UNCOVERED = ("pcb_layer_roles_beyond_copper", "dielectric_layers", "materials_and_dielectric_properties",
+_UNCOVERED = ("absolute_layer_thickness", "pcb_layer_roles_beyond_copper", "dielectric_layers", "materials_and_dielectric_properties",
               "solder_mask", "outline_in_native_snapshot", "persistent_layer_identity",
               "electrical_continuity", "impedance", "editor_or_manufacturing")
 
@@ -211,6 +211,8 @@ def _shared_delta(rows, versions):
     first, last = rows["before"], rows["after"]
     if not first or not last:
         return answer
+    # Never substitute a saved literal for a physical measurement. Raw changes
+    # and their source evidence remain available separately in stack_source.
     a, b = (tuple(row["thickness_nm"] for row in side) for side in (first, last))
     if len(first) != len(last):
         answer["inventory_change"] = dict(before=len(first), after=len(last),
@@ -245,7 +247,9 @@ def compare(before: Capture, after: Capture, *, before_pin: VersionPin, after_pi
     """Cross-check independent same-version source and snapshot pairs, read-only.
 
     MATCH refers to the common, interpretable copper projection across both
-    checked pairs, not to an unchanged layout or stable layer identity. A
+    checked pairs, not to an unchanged layout or stable layer identity.
+    A raw layer number alone cannot confirm or contradict a physical range;
+    inventory and rank contradictions remain independently reportable. A
     source outline delta is reported separately; the snapshot lacks outlines.
     The mapping can be partial; missing facts/ranges/ambiguous correspondence
     cannot become exact agreement. An admitted same-version absolute copper
@@ -276,7 +280,8 @@ def compare(before: Capture, after: Capture, *, before_pin: VersionPin, after_pi
     answer["outline"] = {"snapshot_status": "NOT_OBSERVED", **native["outline"]}
     answer["stack_source_status"] = native["stack"]["status"]
     answer["stack_source"] = {
-        field: native["stack"][field] for field in ("numeric_status", "physical_order_status", "changes")
+        field: native["stack"][field] for field in (
+            "numeric_status", "physical_order_status", "changes", "thickness_basis", "absolute_thickness_status")
     }
     rows = {side: native["stack"][side] for side in inputs}
     versions = {side: _version(capture, pin, rows[side]) for side, (capture, pin) in inputs.items()}

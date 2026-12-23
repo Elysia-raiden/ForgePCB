@@ -316,8 +316,10 @@ class JLCAdapterTests(unittest.TestCase):
         self.assertEqual(pose.source.position[0], adapters.Quantity("12.5", "mil"))
         self.assertEqual(result.frame.native_point((pose.pose.x_nm, pose.pose.y_nm), "mil", "mil"),
                          (12.5, -10))
-        self.assertEqual(result.thicknesses[0].source, adapters.Quantity("0.35", "0.1mm"))
-        self.assertEqual(result.thicknesses[0].nm, 35000)
+        self.assertEqual(result.thicknesses[0].source, adapters.ThicknessLiteral("0.35", "0.1mm"))
+        self.assertIsNone(result.thicknesses[0].nm)
+        explicit = adapters.Thickness("1", adapters.Quantity("0.035", "mm"), "independent")
+        self.assertEqual(explicit.nm, 35000)
         self.assertEqual(result.rounding_error_nm, 0)
         moved = observe(files(layers=(27, 14, 3)))
         self.assertEqual(moved.status, "READ")

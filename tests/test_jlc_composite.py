@@ -99,7 +99,8 @@ class CompositeTests(unittest.TestCase):
                     self.assertEqual(got.frame, FRAME)
                     self.assertEqual(got.outline.outer_nm, legacy.outline.outer_nm)
                     self.assertEqual(got.layers, (("1",0),("2",1)))
-                    self.assertEqual(tuple(t.nm for t in got.thicknesses), (35000,35000))
+                    self.assertEqual(tuple(t.nm for t in got.thicknesses), (None, None))
+                    self.assertEqual(tuple(t.source.value for t in got.thicknesses), ("0.35", "0.35"))
                     placed, = got.placements
                     self.assertEqual(placed.source.instance, ())
                     self.assertEqual(placed.source.native_id, UID)
