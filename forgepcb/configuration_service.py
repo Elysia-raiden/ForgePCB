@@ -473,6 +473,14 @@ class ConfigurationService:
             raise ValueError("按对象查询须给出可信工作区尾针")
         return query(self._recover(expected_pin), target=target, since_revision=since_revision)
 
+    def resistor_origin(self, target: str, *, expected_pin: str, binding) -> dict:
+        """Locate a value with a caller-trusted current ResistorBinding, not a receipt."""
+        from .resistor_origin import locate
+
+        if type(expected_pin) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected_pin):
+            raise ValueError("核查电阻原件须给出可信工作区尾针")
+        return locate(self._recover(expected_pin), target, binding)
+
     def changes(self, *, expected_pin: str, scope: tuple[str, ...], since: ChangeCursor | None = None,
                 page: ChangePage | None = None, limit: int = 5) -> ChangePull:
         """Read only committed scoped changes; pagination never acknowledges them."""
