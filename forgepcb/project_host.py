@@ -488,15 +488,44 @@ class ProjectHost:
 class LogicalHost:
     """A separate pinned Workspace, not an inferred binding to any board."""
 
-    def __init__(self, db, origin, pin):
+    def __init__(self, db, origin, pin, *, feedback_authorize=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
             raise ValueError("逻辑会话需要独立保存的可信尾针")
         self.service = ConfigurationService.open(db, origin, expected_pin=pin)
         self.pin = pin
+        self._feedback_authorize = feedback_authorize
         self.key = None
         self.closed = False
+
+    def _feedback(self, target):
+        """Ask the trusted owner for this observation only; never read a grant off the wire."""
+        from .feedback_facts import read_feedback
+        from .logical_object_facts import present
+
+        key, service, pin = self.key, self.service, self.pin
+        owner = self._feedback_authorize
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._feedback_authorize is owner)
+
+        def authorize(workspace, cut, requested):
+            if not current() or requested != target:
+                return None
+            grant = owner(self, key, workspace, cut, requested)
+            return grant if current() else None
+
+        page = read_feedback(service, target, expected_pin=pin,
+                             authorize=authorize if callable(owner) else None)
+        if not current():
+            return dict(status="STALE")
+        if page.status == "HOLD" or page.next_page is not None:
+            self.key = None
+            return dict(status="HOLD")
+        return dict(status=page.status, observation_id=key, result=present(page),
+                    engineering_approval=False)
 
     def request(self, msg):
         if self.closed or msg == {"op": "close"}:
@@ -515,6 +544,9 @@ class LogicalHost:
                         logical={k: data[k] for k in fields}, engineering_approval=False)
         if not self.key or msg.get("observation_id") != self.key:
             return dict(status="STALE")
+        if (msg.get("op") == "feedback" and set(msg) == {"op", "observation_id", "target"}
+                and nf._label(msg["target"])):
+            return self._feedback(msg["target"])
         if (msg.get("op") != "query" or set(msg) != {"op", "observation_id", "target"}
                 or not nf._label(msg["target"])):
             raise ValueError("仅支持显式的只读对象查询")
