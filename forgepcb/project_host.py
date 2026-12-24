@@ -509,6 +509,8 @@ class LogicalHost:
             data = self.service.show(expected_pin=self.pin)
             self.key = secrets.token_hex(16)
             fields = ("project_id", "revision", "generation", "configuration_status", "workspace_blockers")
+            if "first_check_binding" in data:
+                fields += ("first_check_binding",)
             return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
                         logical={k: data[k] for k in fields}, engineering_approval=False)
         if not self.key or msg.get("observation_id") != self.key:

@@ -26,6 +26,7 @@ class ConfigurationSnapshot(TypedDict):
     event_checkpoint: str
     configuration: dict | None
     configuration_status: str
+    first_check_binding: NotRequired[dict]
     sources: list | None
     verification: dict | None
     verification_plan: dict
@@ -139,7 +140,7 @@ def _show(state) -> ConfigurationSnapshot:
         configuration_status = "CONFIRMED_CURRENT"
     else:
         configuration_status = "HISTORICAL_CONFIRMATION"
-    return {
+    result: ConfigurationSnapshot = {
         "status": "OK",
         "project_id": task.project_id,
         "generation": task.generation,
@@ -156,6 +157,13 @@ def _show(state) -> ConfigurationSnapshot:
         "workspace_blockers": state["blockers"],
         "next_action": state["next_action"],
     }
+    # Only a recovered explicit root establishes this scope, never the presence
+    # of a plan. This describes confirmation history, not an execution verdict.
+    if state.get("first_checks") is not None:
+        phase = {"NOT_CONFIGURED": "BOUND", "CONFIRMED_CURRENT": "APPLIED",
+                 "HISTORICAL_CONFIRMATION": "HISTORICAL"}[configuration_status]
+        result["first_check_binding"] = dict(from_generation=1, to_generation=2, state=phase)
+    return result
 
 
 def _resource_options(preview: dict) -> dict:
