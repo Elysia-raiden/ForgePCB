@@ -234,8 +234,17 @@ def compare(a, b, limit=5):
         totals[kind] += 1
         if len(sample[kind]) < limit:
             sample[kind].append(detail)
-    return {"before": stats(a), "after": stats(b), "counts": dict(totals),
-            "sample": dict(sample), "omitted": sum(max(0, n-limit) for n in totals.values())}
+    report = {"before": stats(a), "after": stats(b), "counts": dict(totals),
+              "sample": dict(sample), "omitted": sum(max(0, n-limit) for n in totals.values())}
+    # Match the visible prefix in changes(), using identity from its own side.
+    sample_object_ids = {}
+    if sample.get("removed"):
+        sample_object_ids["removed"] = sorted(a.keys() - b.keys())[:len(sample["removed"])]
+    if sample.get("added"):
+        sample_object_ids["added"] = sorted(b.keys() - a.keys())[:len(sample["added"])]
+    if sample_object_ids:
+        report["sample_object_ids"] = sample_object_ids
+    return report
 
 
 def check(sch, pcb, limit=5):
