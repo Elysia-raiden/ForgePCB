@@ -287,13 +287,16 @@ def _bound(native, readback, proposal):
     return ""
 
 
-def _read_channel(book, channel):
+def _read_channel(book, channel, assembly_evidence=None):
     nodes = {n.node_id for n in book.copper.nodes}
     if not {channel.start, channel.end} <= nodes:
         return dict(topology="UNKNOWN", reference="UNKNOWN", paths=(), gaps=(),
                     paths_complete=False, outside_channel_edges=())
     result = analyze(book.copper, channel.start, channel.end, mode=channel.mode,
                      assembly=book.assembly, references=book.references)
+    if assembly_evidence is not None and not assembly_evidence:
+        assembly_evidence.append(dict(assembly_mismatches=result["assembly_mismatches"],
+                                      assembly_unknown=result["assembly_unknown"]))
     return dict(topology=result["conditional_channel"]["status"],
                 reference=result["reference"]["status"], paths=result["conditional_channel"]["paths"],
                 gaps=tuple(r for r in result["reference"]["edges"] if r["status"] != "COVERED"),
@@ -318,6 +321,7 @@ def _review(policy, before, base_book, trial):
     if not policy.coverage_complete or not policy.channels or {g.kind for g in policy.guards} != set(_GUARDS):
         issues.append(_issue("cohort_or_guard_manifest_incomplete", state="UNKNOWN"))
     rows, guards = [], []
+    before_assembly, after_assembly = [], []
     if trial.status != "READ_BACK":
         issues.append(_issue(trial.status.lower(), subject=trial.trial_ref, state="UNKNOWN"))
     elif ((after.project_id, after.coordinate_ref, after.stackup_ref)
@@ -339,7 +343,8 @@ def _review(policy, before, base_book, trial):
             if base_book.assembly != new_book.assembly:
                 issues.append(_issue("assembly_or_mode_drift"))
             for ch in _index(policy.channels, Channel, lambda c: c.key).values():
-                pre, post = _read_channel(base_book, ch), _read_channel(new_book, ch)
+                pre = _read_channel(base_book, ch, before_assembly)
+                post = _read_channel(new_book, ch, after_assembly)
                 rows.append(dict(channel=ch.key, endpoints=(ch.start, ch.end), before=pre, after=post))
                 for kind, passing, failing in (("topology", "CONNECTED", "DISCONNECTED"),
                                                 ("reference", "COVERED", "GAP")):
@@ -375,11 +380,17 @@ def _review(policy, before, base_book, trial):
             worst[side] = dict(subject=low["key"][1], mode=low["key"][2], margin_uv=low[side])
         else:
             worst[side] = None
-    return dict(candidate_id=plan.candidate_id, state=state, trial_ref=trial.trial_ref,
+    report = dict(candidate_id=plan.candidate_id, state=state, trial_ref=trial.trial_ref,
                 revision=after.revision if after else None, channels=tuple(rows), guards=tuple(guards),
                 limiting_power=worst,
                 soft_metrics=dict(length_nm=plan.length_nm, via_count=plan.via_count),
                 issues=tuple(issues))
+    # The upstream facts concern the entire side, not a particular channel.
+    # An absent capture means no analysis completed, unlike an empty tuple.
+    if any(side and any(side[0].values()) for side in (before_assembly, after_assembly)):
+        report["assembly_evidence"] = dict(before=before_assembly[0] if before_assembly else None,
+                                           after=after_assembly[0] if after_assembly else None)
+    return report
 
 
 def compare(policy: Policy, parent: Native, parent_evidence: Readback, candidates: tuple[Trial, ...]):
