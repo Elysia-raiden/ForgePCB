@@ -82,7 +82,7 @@ def _selection(preferences, triggered):
 
 
 def project(view, catalog, *, expected_catalog_hash, generation, preferences=(), triggered=(),
-            budget=DispatchBudget(), exceptions=(), receipts=None):
+            budget=DispatchBudget(), exceptions=(), receipts=None, _minimum_first=frozenset()):
     """receipts=None 投影 PRECHECK；显式 CheckResult 元组使用 STAGE_FULL。
 
     expected_catalog_hash 由可信规则来源独立给出（含实际例外），不是客户端
@@ -101,6 +101,9 @@ def project(view, catalog, *, expected_catalog_hash, generation, preferences=(),
         raise ValueError("当前规则和例外与独立固定的目录不符")
 
     rows = {activation_key(compiled, row, generation=generation): row for row in compiled["activations"]}
+    if (type(_minimum_first) is not frozenset or not _minimum_first <= rows.keys()
+            or any(not rows[key]["hard"] for key in _minimum_first)):
+        raise ValueError("最低检查必须精确绑定本代必检项")
     stage_gaps = {(gap["check_id"], gap["scope"]): gap["reason"] for gap in compiled.get("gaps", ())}
     # stage_full 不为可选项出缺口。沿用同版、同键、同输入的唯一性边界；
     # 结论的时效和覆盖仍交给 stage_full 使用的公共回执判据。
@@ -168,7 +171,8 @@ def project(view, catalog, *, expected_catalog_hash, generation, preferences=(),
     estimated = 0
     # 只在预算投影中分组，不改写交给真实队列的优先级或工程门禁。
     for _, preference, target, row, item in sorted(
-            ready, key=lambda entry: (entry[0], -entry[1].priority, entry[2].check_id, entry[2].scope)):
+            ready, key=lambda entry: (entry[0], entry[2] not in _minimum_first,
+                                      -entry[1].priority, entry[2].check_id, entry[2].scope)):
         estimate = preference.estimate_micros
         if estimate is None:
             reason = "missing_estimate"

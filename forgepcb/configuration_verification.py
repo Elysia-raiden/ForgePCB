@@ -147,7 +147,7 @@ def _controls(original, checks):
     return options, budget, original["catalog_sha256"]
 
 
-def _project(view, catalog, compiled, generation, checks, controls):
+def _project(view, catalog, compiled, generation, checks, controls, *, _minimum_first=frozenset()):
     """Read-only projection shared by separately bound drafts and confirmed inputs."""
     options, budget, catalog_hash = controls
     preferences = tuple(check_plan.ExecutionPreference(
@@ -157,7 +157,7 @@ def _project(view, catalog, compiled, generation, checks, controls):
     # Neither source attests runtime evidence or manual triggers.
     plan = check_plan.project(view, catalog, expected_catalog_hash=catalog_hash,
                               generation=generation, preferences=preferences, budget=budget,
-                              receipts=())
+                              receipts=(), _minimum_first=_minimum_first)
 
     def rows(section):
         return [dict(item, target=asdict(item["target"])) for item in plan[section]]

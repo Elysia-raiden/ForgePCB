@@ -16,6 +16,7 @@ def add_parser(commands):
                           ("init-checked", "创建绑定首次检查要求的逻辑工程"),
                           ("seed", "从已登记工程原件读取只读的配置初稿"),
                           ("preview", "只读试配，不提交"),
+                          ("quick-plan", "首次配置确认后，在登记预算内预览基础检查优先顺序，不执行"),
                           ("confirm", "明确绑定预览与父版后提交"),
                           ("show", "冷读当前配置和最后一次确认"),
                           ("query", "按稳定目标查询同版事实与已提交差异"),
@@ -48,7 +49,10 @@ def add_parser(commands):
         if action in ("preview", "confirm"):
             parser.add_argument("--draft", type=Path, required=True,
                                 help="候选配置 JSON 对象；从 seed 完整回复中只保存 draft 字段，或直接使用 seed --draft-only 的输出")
-        if action in ("seed", "preview", "confirm", "show", "query", "facts", "results", "anomaly", "continuation", "changes",
+        if action == "quick-plan":
+            parser.add_argument("--max-calls", type=int, required=True, help="本次试算的候选数量上限")
+            parser.add_argument("--max-cost-micros", type=int, required=True, help="本次试算的估计成本上限")
+        if action in ("seed", "preview", "quick-plan", "confirm", "show", "query", "facts", "results", "anomaly", "continuation", "changes",
                       "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action not in ("show", "preview"), help="可信工作区尾针")
         if action == "show":
@@ -181,6 +185,10 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     if action == "seed":
         return _seed(args)
     service = ConfigurationService.open(args.db, args.origin)
+    if action == "quick-plan":
+        from .configuration_quick_plan import preview
+        return preview(service, expected_pin=pin, max_calls=args.max_calls,
+                       max_cost_micros=args.max_cost_micros)
     if action == "show":
         return service.show(expected_pin=pin, include_logical=getattr(args, "include_logical", False))
     if action == "query":
