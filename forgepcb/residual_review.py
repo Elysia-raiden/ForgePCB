@@ -169,6 +169,14 @@ class Readback:
                     or {l.a, l.b} != {r.a, r.b}
                     or l.span_nm[1] - l.span_nm[0] != r.span_nm[1] - r.span_nm[0]):
                 raise ValueError("重合证据不能跨网络、接点或支持域")
+        # Existing continuity checks prove one start followed by distinct positive offsets.
+        # Check only endpoints of that ordered trace, not connectivity across objects.
+        for rows in by_object.values():
+            if rows[0].kind == "trace":
+                ends = {p.b for p in rows}
+                if len(ends) != len(rows) or next(
+                        p.a for p in rows if p.span_nm[0] == 0) in ends:
+                    raise ValueError("同一原生直线不能在不同长度位置重复接点")
         for name, table in (("junctions", junctions), ("pieces", pieces), ("terminals", terms),
                             ("intents", intents), ("overlaps", overlaps)):
             object.__setattr__(self, name, tuple(table.values()))
