@@ -334,6 +334,14 @@ def _gap(a, b, spatial=False):
     return max(x, y)
 
 
+def _back_relative_failure_gap(a, b, local_a, local_b, minimum):
+    """Return only proven violations when a shared bottom-face z offset is unknown."""
+    if local_a is None or local_b is None:
+        return None
+    gap = max(_gap(a, b), _zgap(local_a, local_b))
+    return gap if gap < 0 or minimum is not None and gap < minimum else None
+
+
 def _zinset(outer, inner):
     return None if outer is None or inner is None else min(inner[0] - outer[0], outer[1] - inner[1])
 
@@ -409,7 +417,7 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
             row("scope", "stale_or_unmatched_grant", "UNKNOWN", grant.source, (key,))
         else:
             active_grants[key] = grant
-    world, assembly = {}, {}
+    world, assembly, local_heights = {}, {}, {}
     board = scene.board
     slab = None if board.thickness_nm is None else (-board.thickness_nm, 0)
     margin("spatial", "pcb_z_window", board.source, (), _zinset(board.z_window_nm, slab), 0,
@@ -441,6 +449,7 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
         body = _world(shape.envelope, pose, board)
         world[key] = body
         assembly[key] = shape.source
+        local_heights[key] = shape.envelope.z_nm
         boxes[key] = dict(envelope=asdict(body), source=asdict(shape.source), face=pose.face)
         margin("planar", "board_edge", board.source, (key,), _inset(board.outline, body.xy),
                board.edge_gap_nm, body_source=asdict(shape.source))
@@ -462,7 +471,11 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
         if new[a].face == new[b].face:
             margin("planar", "body_clearance", board.source, (a, b), _gap(world[a], world[b]),
                    board.part_gap_nm, body_sources=sources)
-        margin("spatial", "body_clearance", board.source, (a, b), _gap(world[a], world[b], True),
+        observed = _gap(world[a], world[b], True)
+        if observed is None and board.thickness_nm is None and new[a].face == new[b].face == "back":
+            observed = _back_relative_failure_gap(world[a], world[b], local_heights[a],
+                                                  local_heights[b], board.part_gap_nm)
+        margin("spatial", "body_clearance", board.source, (a, b), observed,
                board.part_gap_nm, body_sources=sources)
 
     service_defs = {(a.need_id, a.face): a for a in scene.services}
@@ -505,8 +518,12 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
                     margin("access", "service_body_clearance", access.source, (key, other_id),
                            None, access.gap_nm, **extra)
                 else:
+                    observed = _gap(sweep, world[other_id], True)
+                    if observed is None and board.thickness_nm is None and pose.face == new[other_id].face == "back":
+                        observed = _back_relative_failure_gap(sweep, world[other_id], access.volumes[index].z_nm,
+                                                              local_heights[other_id], access.gap_nm)
                     margin("access", "service_body_clearance", assembly[other_id], (key, other_id),
-                           _gap(sweep, world[other_id], True), access.gap_nm, **extra)
+                           observed, access.gap_nm, **extra)
             for obstacle in scene.obstacles:
                 if obstacle.blocks_access and pose.face in obstacle.faces:
                     limits = (obstacle.gap_nm, access.gap_nm)
