@@ -252,7 +252,13 @@ class ProjectHost:
         if not live() or not cut.current() or not attached():
             return dict(status="STALE"), None
         try:
-            result = summarize(scope, read())
+            raw = read()
+            # The optional instance review crosses a second boundary: do not
+            # inspect saved declarations after losing the original grant.
+            if getattr(scope, "page_reply_sha256", None) is not None:
+                if not live() or not cut.current() or not attached():
+                    return dict(status="STALE"), None
+            result = summarize(scope, raw)
         except Exception:
             result = None
         if not live():
@@ -429,9 +435,17 @@ class ProjectHost:
             uid = msg["uid"]
             if not nf._label(uid) or not nf._label(msg["document"]):
                 raise ValueError("需要准确板标识和客户端器件 ID")
-            answer, recheck = self._client_report(
-                msg["document"], lambda: self._client_nets,
-                lambda scope, raw: client_netlists.summarize(scope, raw, uid))
+            cut = self.cut
+
+            def summarize(scope, raw):
+                if scope.page_reply_sha256 is None:
+                    return client_netlists.summarize(scope, raw, uid)
+                documents = ((key, _bytes(cut.files.entry.parent, key, stamp))
+                             for key, stamp in cut.stamps.items()
+                             if Path(key).suffix.lower() in (".esch2", ".epcb2"))
+                return client_netlists.summarize(scope, raw, uid, documents)
+
+            answer, recheck = self._client_report(msg["document"], lambda: self._client_nets, summarize)
         elif msg.get("op") == "placement-change" and set(msg) == {"op", "observation_id", "document", "local_id"}:
             answer, recheck = self._change(msg["document"], msg["local_id"])
         elif msg.get("op") == "saved-stackup" and set(msg) == {"op", "observation_id", "document"}:
