@@ -19,6 +19,7 @@ def add_parser(commands):
                           ("quick-plan", "首次配置确认后，在登记预算内预览基础检查优先顺序，不执行"),
                           ("confirm", "明确绑定预览与父版后提交"),
                           ("show", "冷读当前配置和最后一次确认"),
+                          ("history", "核对首次检查登记与确认历史，不执行或授权"),
                           ("query", "按稳定目标查询同版事实与已提交差异"),
                           ("facts", "按同一切点查询有范围的最小证据链"),
                           ("results", "在可信宿主许可下只读 SI3 结果"),
@@ -56,9 +57,11 @@ def add_parser(commands):
         if action == "quick-plan":
             parser.add_argument("--max-calls", type=int, required=True, help="本次试算的候选数量上限")
             parser.add_argument("--max-cost-micros", type=int, required=True, help="本次试算的估计成本上限")
-        if action in ("seed", "preview", "quick-plan", "confirm", "show", "query", "facts", "results", "anomaly", "continuation", "changes",
+        if action in ("seed", "preview", "quick-plan", "confirm", "show", "history", "query", "facts", "results", "anomaly", "continuation", "changes",
                       "replace-task", "commit-logical"):
             parser.add_argument("--pin", required=action not in ("show", "preview"), help="可信工作区尾针")
+        if action == "history":
+            parser.add_argument("--lock-port", help="仅追溯指定端口的用户显式锁来源")
         if action == "show":
             parser.add_argument("--include-logical", action="store_true",
                                 help="返回供独立审查的完整逻辑输入，必须同时指定 --pin")
@@ -192,6 +195,9 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         from .logical_object_facts_cli import run_facts
         return run_facts(args, feedback_authorize=feedback_authorize)
     pin = getattr(args, "pin", None)
+    if action == "history":
+        from .configuration_history import read
+        return read(ConfigurationService._locate(args.db, args.origin), expected_pin=pin, lock_port=args.lock_port)
     if action == "changes":
         from .configuration_changes import _reply
 
