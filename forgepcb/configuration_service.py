@@ -489,6 +489,14 @@ class ConfigurationService:
             raise ValueError("核查反馈拓扑须给出可信工作区尾针")
         return identify(self._recover(expected_pin), binding)
 
+    def feedback_nominal(self, *, expected_pin: str, binding, review) -> dict:
+        """Read a reviewed ideal setpoint; no engineering receipt or solver run."""
+        from .feedback_nominal import assess
+
+        if type(expected_pin) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected_pin):
+            raise ValueError("核查反馈标称值须给出可信工作区尾针")
+        return assess(self._recover(expected_pin), binding, review)
+
     def changes(self, *, expected_pin: str, scope: tuple[str, ...], since: ChangeCursor | None = None,
                 page: ChangePage | None = None, limit: int = 5) -> ChangePull:
         """Read only committed scoped changes; pagination never acknowledges them."""

@@ -88,6 +88,11 @@ def _trace(binding, sch, locations):
 
 
 def identify(state, binding):
+    return _identify(state, binding, {})
+
+
+def _identify(state, binding, pairs):
+    """Keep parsed originals within this recovery for an optional nominal check."""
     unknown = dict(status="UNKNOWN", reason="feedback_topology_unverified")
     if type(binding) is not FeedbackBinding:
         return unknown
@@ -95,7 +100,7 @@ def identify(state, binding):
     if (type(rows) is not tuple or len(rows) != 2
             or any(type(row) is not ResistorBinding for row in rows)):
         return unknown
-    pairs, locations, circuits = {}, {}, set()
+    locations, circuits = {}, set()
     for row in rows:
         found = resistor_origin._locate(state, row.target, row, pairs)
         if found["status"] != "LOCATED":
