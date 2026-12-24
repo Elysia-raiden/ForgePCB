@@ -1,4 +1,4 @@
-"""首次逻辑配置的只读过渡预检。只推演第 1 代到第 2 代，不产生确认或写权。
+"""首次逻辑配置的过渡预检和第 1 代到第 2 代的可选确认约束。
 
 调用方独立持有父版、操作、最低要求与目标计划的准确引用。旧草稿预检核
 当前代；本入口核下一代计划，不改原件代次，也不把推演结果作为执行凭证。
@@ -9,8 +9,33 @@ import sqlite3
 from . import configuration_minimum as minimum, configuration_verification as plans
 from . import configuration_workflow as workflow, rule_inputs
 from .configuration_service import ConfigurationService
+from .project import canonical
 from .source_checks import Source
 from .transaction_inputs import input_digest
+
+
+@dataclass(frozen=True)
+class FirstChecks:
+    """Trusted creation-time pins, never inferred from the draft or a legacy task."""
+    logical_sha256: str
+    minimum: Source
+    plan: Source
+
+    def validate(self, task, logical):
+        _require(type(task.generation) is int and task.generation == 1 and not task.blockers
+                 and ("logical", "configuration") in task.rules
+                 and not any(d == "logical" and k == "configuration" for d, k, _ in task.locks)
+                 and input_digest(logical) == self.logical_sha256, "initial_scope_mismatch")
+        sources = workflow._source_index(task)
+        floor = _original(sources, self.minimum, minimum.REFERENCE, "minimum")
+        plan = _original(sources, self.plan, plans.PLAN_REFERENCE, "plan")
+        policy, _ = minimum._original(sources, workflow.POLICY_REFERENCE)
+        _require(workflow._keys(floor, minimum._FIELDS) and floor["format"] == minimum.FORMAT
+                 and floor["revision"] == logical.revision and floor["logical_sha256"] == self.logical_sha256
+                 and minimum._bound(floor, task, workflow._basis(policy)), "minimum_binding_mismatch")
+        _require(workflow._keys(plan, plans._FIELDS) and plan["format"] == plans.PLAN_FORMAT
+                 and minimum._bound(plan, replace(task, generation=2), workflow._basis(policy)),
+                 "target_binding_mismatch")
 
 
 @dataclass(frozen=True)
@@ -76,8 +101,7 @@ def _check_floor(task, logical, config, sources, expected, conflicts):
     return required, scopes
 
 
-def _project(state, doc, config, required, scopes, conflicts):
-    task, logical = state.task, state.inputs["logical"]
+def _target_inputs(task, logical, doc, config, required, scopes, conflicts):
     _require(minimum._bound(doc, task, config["policy"]), "target_binding_mismatch")
     # Recompile the parent's independent requirements on the simulated facts, not its old activations.
     floor = rule_inputs.precheck(logical, required)
@@ -100,11 +124,43 @@ def _project(state, doc, config, required, scopes, conflicts):
     except minimum._INVALID:
         controls = None
     _require(controls is not None, "planning_controls_invalid")
+    applicable = {row["check_id"] for row in compiled["activations"]
+                  if row["hard"] and row["applicability"] == "APPLICABLE"}
+    _require(all(not check["required"] or key in applicable for key, check in checks.items()),
+             "target_obligations_unverified")
+    return view, catalog, compiled, controls
+
+
+def _project(state, doc, config, required, scopes, conflicts):
+    task, logical = state.task, state.inputs["logical"]
+    view, catalog, compiled, controls = _target_inputs(task, logical, doc, config, required, scopes, conflicts)
+    checks = config["checks"]
     projected = plans._project(view, catalog, compiled, task.generation, checks, controls)
     _require(not projected["uncovered_required_checks"] and projected["gate"] == "BLOCKED",
              "target_obligations_unverified")
     return dict(generation=task.generation, revision=logical.revision, logical_sha256=input_digest(logical),
                 snapshot_sha256=view.facts.fingerprint, projection=projected)
+
+
+def first_check_blocker(task, before, config, expected, *, after=None):
+    """Same eligibility check for preview and replay. No scheduling, even on cold open."""
+    conflicts = []
+    try:
+        _require(task.generation == 1 and before.configuration is None, "not_first_configuration")
+        expected.validate(task, before)
+        sources = workflow._source_index(task)
+        required, scopes = _check_floor(task, before, config, sources, expected, conflicts)
+        _require(not conflicts, "minimum_conflict")
+        doc = _original(sources, expected.plan, plans.PLAN_REFERENCE, "plan")
+        # No future revision or reusable activation key is invented during preview.
+        if after is None:
+            after = replace(before, configuration=canonical(config))
+        _target_inputs(replace(task, generation=2), after, doc, config, required, scopes, conflicts)
+    except _Gap as exc:
+        return dict(code=str(exc), conflicts=conflicts)
+    except minimum._INVALID:
+        return dict(code="first_checks_unverified", conflicts=conflicts)
+    return None
 
 
 def _simulate(state, expected, payload, conflicts):

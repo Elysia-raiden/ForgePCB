@@ -286,6 +286,13 @@ def _preview(state, draft) -> ConfigurationCandidate:
         blockers.append("configuration_fact_locked")
     if preview["status"] == "READY" and canonical(preview["configuration"]) == logical.configuration:
         blockers.append("configuration_unchanged")
+    if preview["status"] == "READY" and state.get("first_checks") is not None:
+        from .configuration_transition import first_check_blocker
+        issue = first_check_blocker(task, logical, preview["configuration"], state["first_checks"])
+        if issue is not None:
+            blockers.append(issue["code"])
+            preview = preview | dict(status="CONFLICT" if issue["conflicts"] else "UNKNOWN",
+                                     conflicts=[issue])
     return preview | {
         "pin": state["pin"],
         "workspace_blockers": state["blockers"],
@@ -334,8 +341,8 @@ class ConfigurationService:
         return service
 
     @classmethod
-    def initialize(cls, db: Path, origin: Path, bundle: dict) -> ConfigurationSnapshot:
-        """Legacy exclusive creation; there is no cross-file atomic publication."""
+    def initialize(cls, db: Path, origin: Path, bundle: dict, *, first_checks=None) -> ConfigurationSnapshot:
+        """Explicit creation-time opt-in only. There is no cross-file atomic publication."""
         from .event_inputs import LogicalDesign
         from .transaction_inputs import TaskPackage, decode
         from .transactions import Workspace
@@ -350,6 +357,11 @@ class ConfigurationService:
             raise ValueError("初始任务代次必须为 1")
         if logical.configuration is not None:
             raise ValueError("初始配置只能通过确认事务产生")
+        if first_checks is not None:
+            from .configuration_transition import FirstChecks
+            if type(first_checks) is not FirstChecks:
+                raise ValueError("首次配置需要独立的检查约束")
+            first_checks.validate(task, logical)
         if db.resolve() == origin.resolve():
             raise ValueError("工作区数据库和锚点必须是独立文件")
         if not origin.parent.is_dir() or origin.exists() or origin.is_symlink():
@@ -357,7 +369,7 @@ class ConfigurationService:
         with db.open("xb"):
             pass
         with closing(_existing(db, "rw")) as connection:
-            workspace = Workspace.create(connection, task, logical=logical)
+            workspace = Workspace.create(connection, task, logical=logical, first_checks=first_checks)
             state = workspace.recover()
         with origin.open("x", encoding="ascii", newline="\n") as stream:
             stream.write(workspace.origin + "\n")

@@ -414,10 +414,15 @@ class Workspace(_Disk):
         return False
 
     @classmethod
-    def create(cls, connection, task: TaskPackage, *, logical=None, native=None):
+    def create(cls, connection, task: TaskPackage, *, logical=None, native=None, first_checks=None):
         request = dict(format="forgepcb.workspace/2", task=encode(task),
                        logical=None if logical is None else encode(logical),
                        native=None if native is None else encode(native))
+        if first_checks is not None:
+            from .configuration_transition import FirstChecks
+            if type(first_checks) is not FirstChecks or native is not None or logical is None:
+                raise ValueError("首次配置合同仅适用纯逻辑工程")
+            request.update(format="forgepcb.workspace/3", first_checks=encode(first_checks))
         store = cls(connection, secrets.token_hex(32))
         # 先落盘登记所属工程、完整输入及检查点，才允许创建任何隔离文件。
         with store._transaction():
@@ -626,6 +631,8 @@ class Workspace(_Disk):
                           next_action=("retry_exact_create" if not state.ready else
                                        "reconcile_isolated_copy" if state.active else
                                        "resolve_blockers" if blockers else "fresh_approval_and_preflight"))
+        if state.first_checks is not None:
+            result["first_checks"] = state.first_checks
         self._claim_witness = _ClaimWitness(state.pin, state.task.generation,
                                              (state.pin, result["event_log"], result["checkpoint"]),
                                              result["blockers"], tuple(state.files.items()))

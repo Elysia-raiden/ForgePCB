@@ -22,7 +22,7 @@ def _configuration_operation(payload):
 
 class Replay:
     def __init__(self, origin, root):
-        if root["format"] != "forgepcb.workspace/2" or root["origin"] != origin:
+        if root["format"] not in ("forgepcb.workspace/2", "forgepcb.workspace/3") or root["origin"] != origin:
             raise ValueError("工程身份或格式错误")
         self.origin = origin
         self.inputs = {}
@@ -47,6 +47,13 @@ class Replay:
         self.versions = []
         self.pin = None
         task = decode(TaskPackage, root["task"])
+        self.first_checks = None
+        if root["format"] == "forgepcb.workspace/3":
+            from .configuration_transition import FirstChecks
+            if set(self.inputs) != {"logical"} or "first_checks" not in root:
+                raise ValueError("新格式需要明确的首次逻辑配置合同")
+            self.first_checks = decode(FirstChecks, root["first_checks"])
+            self.first_checks.validate(task, self.inputs["logical"])
         if task.generation != 1:
             raise ValueError("缺少任务前版历史")
         self._version(task, None)
@@ -140,6 +147,12 @@ class Replay:
                                               for d, key, _ in self.task.locks):
             raise ValueError("配置确认超白名单或涉及锁定对象")
 
+        if self.first_checks is not None:
+            from .configuration_transition import first_check_blocker
+            blocker = first_check_blocker(self.task, before, result["configuration"], self.first_checks,
+                                          after=after)
+            if blocker is not None:
+                raise ValueError("首次配置检查未满足：" + blocker["code"])
         committed = self._commit(after, op, cause_id, allowed)
         previous_configuration = parse(before.configuration) if before.configuration is not None else None
         committed = parse(canonical(committed | dict(configuration=result["configuration"],
@@ -200,6 +213,8 @@ class Replay:
             return dict(state="READY")
         if not self.ready:
             raise ValueError("初始化尚未完成，须重试原始创建请求")
+        if self.first_checks is not None and self.configuration_confirmation is None and action != "configuration":
+            raise ValueError("首次配置尚未确认，不能先换任务或改版")
         if action == "task":
             if payload["pin"] != self.pin:
                 raise ValueError("任务包父版已经过期")
