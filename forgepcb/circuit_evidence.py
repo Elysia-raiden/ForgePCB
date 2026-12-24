@@ -164,6 +164,22 @@ class Case:
         return f"{self.circuit}/{self.id}"
 
 
+def sample_rule_scope(row, case):
+    """Static scope of the fixed RC voltage checker, not readiness or admission."""
+    if row["check_id"] != CHECK_ID:
+        return "NOT_RC"
+    if (type(case) is not Case or row["object_id"] != "case/" + case.scope
+            or row["mode"] != case.mode):
+        return "CASE_UNVERIFIED"
+    limits = row["interval"]
+    if (row["fragment_id"] != "case" or row["validator_version"] != VERSION
+            or row["metric"] != "sample_voltage" or row["unit"] != "mV"
+            or type(limits["lower"]) is not int or limits["upper"] is not None
+            or not 0 <= limits["lower"] <= case.high_mv):
+        return "UNSUPPORTED_RULE"
+    return "RULE_MATCH_ONLY"
+
+
 def logical_facts(circuits, models, cases):
     """用于构建提交后的逻辑快照。缺失模型保留显式依赖，不阻塞其他作业域。"""
     table = _indexed(circuits, lambda c: c.id)

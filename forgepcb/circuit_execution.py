@@ -112,11 +112,8 @@ def _supported_rule(workspace, handoff):
     if len(rows) != 1:
         raise ValueError("circuit_rule_not_current")
     row = rows[0]
-    limits = row["interval"]
-    if (row["object_id"] != handoff.case_root or row["fragment_id"] != "case"
-            or row["validator_version"] != evidence.VERSION or row["metric"] != "sample_voltage"
-            or row["unit"] != "mV" or type(limits["lower"]) is not int or limits["upper"] is not None
-            or not 0 <= limits["lower"] <= handoff.prepared.case.high_mv):
+    if (row["object_id"] != handoff.case_root
+            or evidence.sample_rule_scope(row, handoff.prepared.case) != "RULE_MATCH_ONLY"):
         raise ValueError("circuit_rule_not_covered_by_case")
     return {key: row[key] for key in ("rule_id", "version", "source", "scope", "metric", "unit", "interval",
                                       "object_id", "validator_version", "input_hash", "hard")}

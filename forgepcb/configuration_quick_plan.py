@@ -2,7 +2,7 @@
 import re
 import sqlite3
 
-from . import check_plan, configuration_minimum as minimum
+from . import check_plan, circuit_evidence, configuration_minimum as minimum
 from . import configuration_transition as transition, configuration_verification as plans
 from .configuration_service import ConfigurationService
 from .configuration_workflow import _source_index
@@ -48,12 +48,14 @@ def _summary(state, limit):
 
     # The small projection carries neither queue requests nor a claim or receipt.
     rows = {}
+    cases = {"case/" + case.scope: case for case in state["inputs"]["logical"].cases}
     for row in compiled["activations"]:
         key = check_plan.activation_key(compiled, row, generation=2)
         identity = row["check_id"], row["scope"]
         if identity in rows:
             raise ValueError("检查范围不唯一")
-        rows[identity] = dict(check_id=key.check_id, scope=key.scope, rule_id=row["rule_id"],
+        rc_scope = circuit_evidence.sample_rule_scope(row, cases.get(row["object_id"]))
+        rows[identity] = dict(check_id=key.check_id, scope=key.scope, rule_id=row["rule_id"], rc_rule_scope=rc_scope,
                               object_id=row["object_id"], fragment_id=row["fragment_id"],
                               minimum=key in keys, required=row["hard"], applicability=row["applicability"])
 
