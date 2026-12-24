@@ -338,6 +338,17 @@ def _zinset(outer, inner):
     return None if outer is None or inner is None else min(inner[0] - outer[0], outer[1] - inner[1])
 
 
+def _back_window_impossible(board, pose, local_z, window, minimum):
+    """Only prove that no positive integer board thickness permits this row."""
+    if (board.thickness_nm is not None or pose.face != "back"
+            or local_z is None or window is None):
+        return False
+    a, b = local_z
+    lower, upper = window
+    gap = 0 if minimum is None else minimum
+    return max(1, gap - upper - a) > -lower - gap - b
+
+
 def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Move, ...] = ()):
     """只测给定位置。FAIL 拒绝，未知不能放行；父版只作为保留对象，不自动认定合格。"""
     if type(scene) is not Scene or type(parent) is not Layout or type(proposal) is not Layout:
@@ -362,11 +373,14 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
         measurements.append(dict(group=group, code=code, status=state, source=asdict(source),
                                  objects=subjects, **details))
 
-    def margin(group, code, source, subjects, observed, minimum, *, known_lower_bound=None, **details):
+    def margin(group, code, source, subjects, observed, minimum, *, known_lower_bound=None,
+               impossible_without_thickness=False, **details):
         # A lower bound can prove failure without identifying the exact minimum.
         bound = minimum if minimum is not None else known_lower_bound
         state = ("FAIL" if observed is not None and (observed < 0 or bound is not None and observed < bound)
                  else "UNKNOWN" if observed is None or minimum is None else "PASS")
+        if state == "UNKNOWN" and observed is None and impossible_without_thickness:
+            state = "FAIL"
         row(group, code, state, source, subjects, measured_nm=observed, minimum_nm=minimum,
             margin_nm=observed - minimum if observed is not None and minimum is not None else None,
             **details)
@@ -398,7 +412,9 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
     world, assembly = {}, {}
     board = scene.board
     slab = None if board.thickness_nm is None else (-board.thickness_nm, 0)
-    margin("spatial", "pcb_z_window", board.source, (), _zinset(board.z_window_nm, slab), 0)
+    margin("spatial", "pcb_z_window", board.source, (), _zinset(board.z_window_nm, slab), 0,
+           impossible_without_thickness=(slab is None and board.z_window_nm is not None
+                                         and (board.z_window_nm[1] < 0 or board.z_window_nm[0] > -1)))
     for part in scene.parts:
         key = part.object_id
         before, pose = old[key], new[key]
@@ -431,6 +447,8 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
         if part.allowed_xy is not None:
             margin("planar", "placement_window", part.source, (key,), _inset(part.allowed_xy, body.xy), 0)
         margin("spatial", "height_window", board.source, (key,), _zinset(board.z_window_nm, body.z_nm), 0,
+               impossible_without_thickness=_back_window_impossible(
+                   board, pose, shape.envelope.z_nm, board.z_window_nm, 0),
                body_source=asdict(shape.source))
         for obstacle in scene.obstacles:
             if pose.face in obstacle.faces:
@@ -477,7 +495,11 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
             sides = _inset(allowed_box.xy, sweep.xy) if allowed_box is not None else None
             vertical = _zinset(allowed_box.z_nm if allowed_box is not None else None, sweep.z_nm)
             margin("access", "service_xy_window", access.source, (key,), sides, access.gap_nm, **extra)
-            margin("access", "service_z_window", access.source, (key,), vertical, access.gap_nm, **extra)
+            margin("access", "service_z_window", access.source, (key,), vertical, access.gap_nm,
+                   impossible_without_thickness=_back_window_impossible(
+                       board, pose, access.volumes[index].z_nm,
+                       allowed_box.z_nm if allowed_box is not None else None, access.gap_nm),
+                   **extra)
             for other_id in sorted(new.keys() - {key}):
                 if other_id not in world:
                     margin("access", "service_body_clearance", access.source, (key, other_id),
