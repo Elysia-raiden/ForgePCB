@@ -221,6 +221,15 @@ class ConfiguredClaim:
         return self._entered_guard
 
 
+@dataclass(frozen=True)
+class _StagedBasis:
+    """Comparison only, never a plan, work ticket, or admission."""
+    pin: str
+    generation: int
+    basis: str
+    keys: frozenset
+
+
 class ContinuousVerification:
     def __init__(self, workspace, rules, policies, ledger, observe_scene, *,
                  observe_runtime=None, exceptions=(), expected=None, _configuration=False,
@@ -245,6 +254,7 @@ class ContinuousVerification:
         self._configuration = _configuration
         self._configuration_keys = set()
         self._configuration_basis = None
+        self._staged_basis = None
         self._claim_boundaries = {}
         self._uncertain_claims = set()
         self._rules, self._exceptions = rules, exceptions
@@ -476,6 +486,30 @@ class ContinuousVerification:
             return unavailable, (), {}, None, set()
         return report, catalog, policies, plan, selected
 
+    def _reference_basis(self, state, versions, report, selected):
+        """A poll between replace_task and its logical commit must not force a rerun.
+
+        The intermediate plan is still unavailable. Only the immediately
+        following fully validated plan can identify its registration as the
+        observed task. The queue independently checks runtime and ancestry.
+        """
+        staged, self._staged_basis = self._staged_basis, None
+        prior = self._configuration_basis
+        adjacent = len(versions) == 1 and versions[0]["parent_pin"] == self._pin
+        if report["status"] == "PLANNED":
+            if (staged and adjacent and staged.pin == self._pin and staged.keys == selected
+                    and versions[0]["event"] is not None and versions[0]["event"].after.snapshot_kind == "logical"
+                    and report["binding"].get("plan_registered_generation") == staged.generation):
+                return staged.basis
+            return prior
+        if report["reason"] == "planning_scope_mismatch" and not self._uncertain_claims:
+            if adjacent and versions[0]["event"] is None and prior and self._configuration_keys:
+                self._staged_basis = _StagedBasis(state["pin"], state["task"].generation, prior,
+                                                  frozenset(self._configuration_keys))
+            elif not versions and staged and staged.pin == state["pin"]:
+                self._staged_basis = staged
+        return None
+
     def _sync_configuration(self, state, scene, versions):
         # Reconstruct the true history without asking the runtime or scheduling historical requests.
         for version in versions:
@@ -505,6 +539,10 @@ class ContinuousVerification:
             self._dirty = False
 
         report, self._rules, self._policies, plan, selected = self._dispatch_plan(state)
+        if can_reuse:
+            prior_basis = self._reference_basis(state, versions, report, selected)
+        else:
+            self._staged_basis = prior_basis = None
         logical = self._queues.get("logical")
         if logical is not None:
             for key in self._configuration_keys - selected:
@@ -518,7 +556,7 @@ class ContinuousVerification:
             basis = digest([state["configuration_confirmation"]["event"]["event_id"], plan["catalog_hash"],
                             {key: asdict(policy) for key, policy in self._policies.items()}])
             self._schedule("logical", state["inputs"]["logical"], plan,
-                           reuse=can_reuse and basis == self._configuration_basis)
+                           reuse=basis == prior_basis)
         self._configuration_basis = basis
         return report
 

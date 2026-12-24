@@ -11,7 +11,7 @@ from forgepcb.circuit_evidence import CHECK_ID
 from forgepcb.circuit_runtime import LocalCircuitRuntime, LocalModelArtifact, RuntimeCapability
 from forgepcb.configuration_verification import PLAN_REFERENCE, read_plan
 from forgepcb.context_ledger import Budget, Ledger
-from forgepcb.project import digest
+from forgepcb.project import canonical, digest
 from forgepcb.receipts import CheckResult, Usage
 from forgepcb.transaction_inputs import Approval, input_digest, review_text
 from forgepcb.transactions import Workspace
@@ -191,6 +191,126 @@ class ConfigurationSchedulingTests(unittest.TestCase):
         self.assertNotEqual(bound.job_id, job_id)
         self.assertEqual(bound.request.binding.snapshot.revision, "title-only")
         self.assertIsNone(service.claim())
+        self.assertEqual(self.ledger.audit()["calls"], 1)
+
+    def stage_next_plan(self, *, resistance=None, new_priority=False, wrong_revision=False):
+        """Register a next-revision plan and its review, before committing that revision."""
+        state = self.ws.recover()
+        before = state["inputs"]["logical"]
+        source = state["task"]
+        revision = "new-revision"
+        original = self.planning_original(state, generation=source.generation + 2,
+                                          revision="unrelated" if wrong_revision else revision)
+        if new_priority:
+            original["execution"][CHECK_ID]["priority"] += 1
+        plan = fixtures.original(PLAN_REFERENCE, "staged", canonical(original))
+        allowed = ("title",) if resistance is None else self.whitelist
+        task = replace(source, generation=source.generation + 1,
+                       sources=tuple(r for r in source.sources if r[0].reference != PLAN_REFERENCE) + (plan,),
+                       rules=tuple(("logical", key) for key in allowed))
+        circuit, = before.circuits
+        if resistance is not None:
+            circuit = replace(circuit, parts=tuple(replace(p, value=resistance) if p.id == "load" else p
+                                                   for p in circuit.parts))
+        after = replace(before, revision=revision, title="Caption" if resistance is None else before.title,
+                        circuits=(circuit,), stackup=replace(
+                            before.stackup, scope=replace(before.stackup.scope, revision=revision)))
+        text = review_text(task, before, after, operation_id=revision, requirement_id="configuration",
+                           rationale="narrow change", whitelist=allowed)
+        proof = fixtures.original("review:staged", "1", text)
+        self.ws.replace_task(replace(task, sources=task.sources + (proof,)), expected=state["pin"])
+        return after, Approval(self.ws.recover()["pin"], input_digest(after), revision,
+                               "configuration", "narrow change", proof[0], allowed)
+
+    def observed_transition(self, *, observe_scene=lambda: "synthetic-scene", **changes):
+        self.confirm()
+        self.bind_plan()
+        service = ContinuousVerification.from_configuration(self.ws, self.ledger, observe_scene,
+                                                            observe_runtime=self.runtime)
+        first, payload = service.claim()
+        self.assertEqual(service.finish(first, self.response(payload)), "ACCEPTED")
+        after, approval = self.stage_next_plan(**changes)
+        audit = self.ledger.audit()
+        self.probes.clear()
+        for _ in range(2):
+            sync = service.sync(expected=approval.pin)
+            self.assertEqual(sync["verification_plan"]["reason"], "planning_scope_mismatch")
+            self.assertEqual(sync["jobs"], ())
+            self.assertIsNone(service.claim())
+        self.assertEqual(self.probes, [])
+        self.assertEqual(self.ledger.audit(), audit)
+        return service, first, after, approval
+
+    def test_sync_between_registration_and_title_commit_keeps_only_reference_basis(self):
+        service, first, after, approval = self.observed_transition()
+        cold = self.controller()
+        self.ws.commit_logical(after, approval)
+        current, = service.sync()["jobs"]
+        self.assertEqual((current.state, current.reused_from), ("REFERENCED", first))
+        self.assertNotEqual(current.job_id, first)
+        self.assertEqual(current.request.binding.snapshot.revision, after.revision)
+        self.assertIsNone(service.claim())
+        self.assertEqual(self.ledger.audit()["calls"], 1)
+        fresh, = cold.sync()["jobs"]
+        self.assertEqual((fresh.state, fresh.reused_from), ("QUEUED", ""))
+
+    def test_staged_plan_does_not_cover_changed_resistance(self):
+        service, _, after, approval = self.observed_transition(resistance=83)
+        self.ws.commit_logical(after, approval)
+        job, = service.sync()["jobs"]
+        self.assertEqual((job.state, job.reused_from), ("QUEUED", ""))
+
+    def test_staged_plan_does_not_bridge_execution_policy_change(self):
+        service, _, after, approval = self.observed_transition(new_priority=True)
+        self.ws.commit_logical(after, approval)
+        job, = service.sync()["jobs"]
+        self.assertEqual((job.state, job.reused_from), ("QUEUED", ""))
+
+    def test_staged_plan_still_requires_runtime(self):
+        service, _, after, approval = self.observed_transition()
+        self.runtime.withdraw("r")
+        self.ws.commit_logical(after, approval)
+        job, = service.sync()["jobs"]
+        self.assertEqual((job.state, job.reused_from), ("WAITING", ""))
+        self.assertIsNone(service.claim())
+
+    def test_staged_plan_cannot_bridge_a_second_registration(self):
+        service, _, after, approval = self.observed_transition()
+        self.ws.commit_logical(after, approval)
+        self.bind_plan()
+        job, = service.sync()["jobs"]
+        self.assertEqual((job.state, job.reused_from), ("QUEUED", ""))
+
+    def test_staged_plan_wrong_revision_remains_blocked(self):
+        service, _, after, approval = self.observed_transition(wrong_revision=True)
+        self.ws.commit_logical(after, approval)
+        self.assertEqual(service.sync()["jobs"], ())
+        self.assertIsNone(service.claim())
+        self.assertEqual(self.ledger.audit()["calls"], 1)
+
+    def test_scene_change_invalidates_staged_reference(self):
+        scene = "before"
+        service, _, after, approval = self.observed_transition(observe_scene=lambda: scene)
+        scene = "changed"
+        self.assertEqual(service.sync()["jobs"], ())
+        scene = "before"
+        self.ws.commit_logical(after, approval)
+        job, = service.sync()["jobs"]
+        self.assertEqual((job.state, job.reused_from), ("QUEUED", ""))
+
+    def test_staged_plan_never_restores_a_running_ticket(self):
+        self.confirm()
+        self.bind_plan()
+        service = self.controller()
+        first, payload = service.claim()
+        after, approval = self.stage_next_plan()
+        self.assertEqual(service.sync()["jobs"], ())
+        self.assertEqual(service.get(first).state, "CANCELLED")
+        self.ws.commit_logical(after, approval)
+        job, = service.sync()["jobs"]
+        self.assertEqual((job.state, job.reused_from), ("QUEUED", ""))
+        self.assertEqual(service.finish(first, self.response(payload)), "stale_binding")
+        self.assertEqual(service.finish(first, self.response(payload)), "not_dispatched_or_duplicate")
         self.assertEqual(self.ledger.audit()["calls"], 1)
 
     def test_known_tail_change_during_last_runtime_read_does_not_reserve(self):
