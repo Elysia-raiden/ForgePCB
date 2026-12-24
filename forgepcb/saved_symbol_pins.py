@@ -74,7 +74,11 @@ def _reference(section, component):
 
 
 def _pin_map(section):
-    records = _rows(section)
+    return project_pin_rows(_rows(section), section[2], section[3])
+
+
+def project_pin_rows(records, file, header_line):
+    """Project a single PART from a validated iterator of uniquely identified rows."""
     version = next(records)[2].get("version")
     _need(nf._reference_key(version), "missing_symbol_version")
     parts, pins, labels, metadata = [], {}, {}, []
@@ -106,7 +110,7 @@ def _pin_map(section):
         if type(value) is int and 0 <= value <= 255:
             code = value
     return ((version, part, [(k, labels[k][1]) for k in ids]),
-            dict(file=section[2], header_line=section[3], part_line=part_line,
+            dict(file=file, header_line=header_line, part_line=part_line,
                  meta_line=meta_line, meta_doc_type=code,
                  lines=[(pins[k][1], labels[k][2]) for k in ids]))
 

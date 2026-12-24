@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 
 from . import _device_preserve
+from ._part_preserve import SinglePart, require_snapshot, verify_part, verify_symbol
 from .mechanical import finite
 from .nets import unique_object
 from .project import native_files
@@ -20,6 +21,7 @@ class Binding:
     ref: str
     uid: str
     channel: str
+    single_part: SinglePart | None = None
 
 
 @dataclass(frozen=True)
@@ -73,7 +75,8 @@ def freeze_plan(plan):
     """Keep the caller's page and lock declarations independent of later callbacks."""
     if not isinstance(plan, Plan):
         raise ValueError("缺少显式生成清单")
-    pages = tuple(Page(page.sheet, tuple(Binding(b.ref, b.uid, b.channel) for b in page.bindings), page.path)
+    pages = tuple(Page(page.sheet, tuple(Binding(b.ref, b.uid, b.channel, deepcopy(b.single_part))
+                                         for b in page.bindings), page.path)
                   for page in plan.pages)
     return Plan(pages, deepcopy(plan.locked_mm), plan.render_page, plan.render_silk)
 
@@ -138,6 +141,9 @@ def properties(doc):
 
 
 def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None, _device_landings=None):
+    strict_parts = any(b.single_part is not None for page in plan.pages for b in page.bindings)
+    if strict_parts:
+        require_snapshot(docs, domain)
     doc = next(d for d in docs if d[0][1]["docType"] == domain)
     symbols = {d[0][1]["uuid"]: d for d in docs if d[0][1]["docType"] == "DEVICE"}
     instances = {h["id"]: b for h, b in doc if h["type"] == "COMPONENT"}
@@ -181,6 +187,8 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None, _device_lan
         native = instances[parent].get("attrs")
         if domain == "PCB":
             _device_preserve.verify(shared[ref], device, meta, ref)
+        if binding.single_part is not None:
+            verify_part(binding, domain, instances[parent], attrs, meta, docs)
         expected = _device_preserve.admit_instance(
             native, original, uuid, value, domain, ref,
             library=_device_preserve.library_digest(device, meta, domain, ref))
@@ -265,6 +273,8 @@ def bind(docs, domain, parts, shared, plan, bindings, *, sheet=None, _device_lan
             elif h["type"] == "META":
                 b.setdefault("folder", "")
 
+    if strict_parts:
+        require_snapshot(docs, domain)
     _verify_devices(docs, domain, device_landings)
     if _device_landings is not None:
         _device_landings.update(device_landings)
@@ -312,6 +322,8 @@ def _verify_devices(docs, domain, expected):
         _device_preserve.verify_instance(native, attrs.get("Device", {}).get("value"), want, domain, ref,
                                          renamed=renamed)
         _device_preserve.verify_library(candidates[0], want, renamed, domain, ref)
+        if binding.single_part is not None:
+            verify_part(binding, domain, instances[parent], attrs, candidates[0][1][1], docs)
     if remaining:
         raise ValueError(f"DEVICE 保全 UNKNOWN（{domain}）：交付缺少绑定器件")
     if renamed:
@@ -357,8 +369,11 @@ def _documents(stage, pages, indexed):
     if len(boards) != 1 or len(sheets) != len(pages):
         raise ValueError("需要一份 PCB，且原理图页数须与清单一致")
     sources = {}
+    strict_parts = any(b.single_part is not None for b in indexed.values())
     for path in sheets:
         docs = sections(path, "SCH_PAGE", _exact_devices=True)
+        if strict_parts:
+            require_snapshot(docs, path.name)
         doc = next(d for d in docs if d[0][1]["docType"] == "SCH_PAGE")
         refs = [a["Designator"].get("value") for a in properties(doc).values() if "Designator" in a]
         if not all(isinstance(ref, str) and ref.strip() for ref in refs):
@@ -376,7 +391,10 @@ def _documents(stage, pages, indexed):
         _, docs = sources.pop(name)
         yield Path(name), "SCH_PAGE", docs, bindings, page.sheet
     pcb, = boards
-    yield pcb.relative_to(stage), "PCB", sections(pcb, "PCB", _exact_devices=True), indexed, None
+    docs = sections(pcb, "PCB", _exact_devices=True)
+    if strict_parts:
+        require_snapshot(docs, pcb.name)
+    yield pcb.relative_to(stage), "PCB", docs, indexed, None
 
 
 def _sch_page(docs):
@@ -454,6 +472,7 @@ def _verify_device_hosts(documents, landings):
 
     documents = tuple(sorted(documents, key=lambda row: row[0]))
     pcb_path, = (path for path, domain, _ in documents if domain == "PCB")
+    by_symbol = {b.single_part.symbol: b for _, b in managed.values() if b.single_part is not None}
 
     def rejected(uuid, host, cause):
         page, _ = managed[uuid]
@@ -461,6 +480,13 @@ def _verify_device_hosts(documents, landings):
                          f"实际冲突宿主 {host}（{cause}）")
 
     for path, domain, docs in documents:
+        # Other pages can carry extra copies of a declared symbol. They cannot
+        # contradict the two required copies or redefine that UUID.
+        checked_here = {b.single_part.symbol for page, b in managed.values()
+                        if b.single_part is not None and (domain == "PCB" or page == path)}
+        for symbol, binding in by_symbol.items():
+            if symbol not in checked_here and any(d[0][1].get("uuid") == symbol for d in docs):
+                verify_symbol(binding, path, docs)
         for doc in docs:
             head = doc[0][1]
             uuid = head.get("uuid")
@@ -508,10 +534,16 @@ def verify_pages(root, landings):
     if paths.keys() != {page.path for page in landings}:
         raise ValueError("原理图交付页路径覆盖与生成落点不符")
     declared = _page_members(landings)
+    strict_parts = any(b.single_part is not None for page in landings for b in page.bindings)
     pcb, documents = {}, []
     for landing in landings:
         try:
+            if (any(b.single_part is not None for b in landing.bindings)
+                    and tuple(b for b, _, _ in landing.devices) != landing.bindings):
+                raise ValueError("单 PART UNKNOWN：保存核对缺少对应的器件落点")
             docs = sections(paths[landing.path], "SCH_PAGE", saved=True, _exact_devices=bool(landing.devices))
+            if strict_parts:
+                require_snapshot(docs, landing.path)
             documents.append((landing.path, "SCH_PAGE", docs))
             _verify_page(_sch_page(docs), landing, declared)
             if landing.devices:
@@ -525,6 +557,8 @@ def verify_pages(root, landings):
             raise ValueError("DEVICE 保全 UNKNOWN（PCB）：交付缺少唯一 PCB 文档")
         board, = boards
         docs = sections(board, "PCB", saved=True, _exact_devices=True)
+        if strict_parts:
+            require_snapshot(docs, board.name)
         _verify_devices(docs, "PCB", pcb)
         documents.append((board.relative_to(root).as_posix(), "PCB", docs))
         _verify_device_hosts(documents, landings)
