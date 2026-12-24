@@ -331,7 +331,10 @@ def _reference(model, bare, channel, input_rows, complete):
             status, reason = "GAP", "reference_plane_disconnected"
         else:
             status, reason = "UNKNOWN", "plane_path_unknown"
-        rows.append(dict(edge=key, status=status, reason=reason, source_ref=ref.source_ref))
+        row = dict(edge=key, status=status, reason=reason, source_ref=ref.source_ref)
+        if reason in ("reference_plane_disconnected", "plane_path_unknown"):
+            row.update(plane_start=a, plane_end=b)
+        rows.append(row)
     if any(r["status"] == "GAP" for r in rows):
         status = "GAP"
     elif rows and channel["paths_complete"] and all(r["status"] == "COVERED" for r in rows):
