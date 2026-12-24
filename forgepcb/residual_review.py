@@ -314,6 +314,24 @@ def diagnose(scope: Scope, parent: Readback, current: Readback):
     changed = tuple(sorted(k for k in old_t.keys() & new_t.keys() if
                            (old_t[k].junction_id, old_t[k].role, old_t[k].active)
                            != (new_t[k].junction_id, new_t[k].role, new_t[k].active)))
+    old_junctions = {j.junction_id: j for j in parent.junctions}
+    terminal_deltas = []
+    for key in sorted(old_t.keys() & new_t.keys()):
+        old_term, new_term = old_t[key], new_t[key]
+        old_junction, new_junction = (old_junctions[old_term.junction_id],
+                                      junctions[new_term.junction_id])
+        if ((old_term.junction_id, old_junction.layer, old_term.role, old_term.active)
+                != (new_term.junction_id, new_junction.layer, new_term.role, new_term.active)):
+            terminal_deltas.append(dict(
+                terminal_id=key,
+                before=dict(junction_id=old_term.junction_id, layer=old_junction.layer,
+                            role=old_term.role, active=old_term.active,
+                            terminal_source_ref=old_term.source_ref,
+                            junction_source_ref=old_junction.source_ref),
+                after=dict(junction_id=new_term.junction_id, layer=new_junction.layer,
+                           role=new_term.role, active=new_term.active,
+                           terminal_source_ref=new_term.source_ref,
+                           junction_source_ref=new_junction.source_ref)))
     rows, overlap_refs = [], defaultdict(list)
     for proof in current.overlaps:
         a, b = proof.pieces
@@ -366,7 +384,7 @@ def diagnose(scope: Scope, parent: Readback, current: Readback):
                              role=intention.role if intention else None,
                              locks=intention.locks if intention else (),
                              return_scope=intention.return_scope if intention else ()))
-    return dict(parent_hash=parent.fingerprint, current_hash=current.fingerprint, mode=current.mode,
+    report = dict(parent_hash=parent.fingerprint, current_hash=current.fingerprint, mode=current.mode,
                 parent_variant=parent.variant, current_variant=current.variant, readback_ref=current.source_ref,
                 coverage_complete=old.complete and new.complete and not old.uncertain and not new.uncertain,
                 removed_terminal_ids=removed, changed_terminal_ids=changed,
@@ -375,3 +393,6 @@ def diagnose(scope: Scope, parent: Readback, current: Readback):
                 observations=tuple(rows), recheck=("endpoints", "non_target_copper", "clearance",
                                                      "return_paths", "assembly", "constraints"),
                 write_authorized=False, release_authorized=False)
+    if terminal_deltas:
+        report["terminal_deltas"] = tuple(terminal_deltas)
+    return report
