@@ -4,18 +4,20 @@ A trusted caller supplies the independent basis and exact UTF-8 source texts.
 Only the preference delta comes from the user. This does not authenticate a
 publisher or create a future snapshot, task registration or approval.
 """
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+import os
 import sqlite3
 
 from . import configuration_minimum as minimum, configuration_quick_plan as quick
 from . import configuration_transition as transition, configuration_verification as plans
 from . import configuration_workflow as workflow, logical_object_facts as facts
 from .configuration_query import _confirmed_lock
-from .configuration_service import ConfigurationService
+from .configuration_service import ConfigurationService, _anchor
 from .events import impact
 from .project import canonical, digest
 from .source_checks import Source
 from .transaction_inputs import input_digest
+from .transactions import Workspace
 
 
 @dataclass(frozen=True)
@@ -175,3 +177,63 @@ def preview_renewal(service, changes, *, basis, minimum_text, plan_text):
         return report | dict(reason=str(exc))
     except (OSError, sqlite3.Error, *minimum._INVALID):
         return report
+
+
+@dataclass(frozen=True, repr=False)
+class RenewalAccess:
+    """A holder's explicit observation-local decision, never populated from a request."""
+    workspace: Workspace
+    cut: facts.FactCut
+    changes: tuple[tuple[str, str], ...]
+    decision_revision: str
+    basis: RenewalBasis
+    minimum_text: str
+    plan_text: str
+
+
+def _decision(authorize, workspace, cut, changes):
+    try:
+        grant = authorize(workspace, cut, changes)
+        if (type(grant) is RenewalAccess and grant.workspace is workspace and grant.cut is cut
+                and type(grant.changes) is tuple and grant.changes == changes
+                and workflow._text(grant.decision_revision) and type(grant.basis) is RenewalBasis
+                and grant.basis.parent_pin == cut.pin and type(grant.minimum_text) is str
+                and type(grant.plan_text) is str):
+            return grant, digest([grant.decision_revision, asdict(grant.basis), grant.minimum_text,
+                                  grant.plan_text])
+    except Exception:
+        pass
+    return None, None
+
+
+def _read_for_host(service, changes, expected_pin, authorize):
+    """Unknown or invalidated decisions disclose no comparison, including on refusal."""
+    if (type(changes) is not dict or not changes or not facts._sha(expected_pin)
+            or not all(workflow._text(k) and type(v) is str and v in workflow.EXECUTIONS
+                       for k, v in changes.items())):
+        return None
+    requested = tuple(sorted(changes.items()))
+    try:
+        opened = service.database_path.stat()
+        with service._workspace() as workspace:
+            state = workspace.recover(expected=expected_pin)
+            if state["blockers"] or state.get("first_checks") is None or state["task"].generation != 2:
+                return None
+            cut = facts._cut(state)
+            grant, decision = _decision(authorize, workspace, cut, requested)
+            if grant is None:
+                return None
+            result = _compare(state, grant.basis, dict(requested), grant.minimum_text, grant.plan_text)
+            db = workspace._db
+            version, = db.execute("PRAGMA main.data_version").fetchone()
+            if not facts._current(service, opened, workspace, state):
+                return None
+            _, final = _decision(authorize, workspace, cut, requested)
+            if (decision == final and workspace._db is db and not db.in_transaction
+                    and os.path.samestat(opened, service.database_path.stat())
+                    and _anchor(service.origin_path) == service.workspace_origin
+                    and db.execute("PRAGMA main.data_version").fetchone() == (version,)):
+                return result
+    except (OSError, sqlite3.Error, *minimum._INVALID):
+        pass
+    return None

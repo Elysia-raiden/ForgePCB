@@ -488,7 +488,7 @@ class ProjectHost:
 class LogicalHost:
     """A separate pinned Workspace, not an inferred binding to any board."""
 
-    def __init__(self, db, origin, pin, *, feedback_authorize=None):
+    def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
@@ -496,8 +496,35 @@ class LogicalHost:
         self.service = ConfigurationService.open(db, origin, expected_pin=pin)
         self.pin = pin
         self._feedback_authorize = feedback_authorize
+        self._renewal_authorize = renewal_authorize
         self.key = None
         self.closed = False
+
+    def _renewal(self, changes):
+        from .configuration_renewal import _read_for_host
+        key, service, pin = self.key, self.service, self.pin
+        owner = self._renewal_authorize
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._renewal_authorize is owner)
+
+        def authorize(workspace, cut, requested):
+            if not current():
+                return None
+            grant = owner(self, key, workspace, cut, requested)
+            return grant if current() else None
+
+        result = _read_for_host(service, changes, pin, authorize) if callable(owner) else None
+        if not current():
+            return dict(status="STALE")
+        if result is None:
+            self.key = None
+            return dict(status="HOLD")
+        return dict(status="PREVIEWED", observation_id=key, comparison=result, gate="BLOCKED",
+                    authorizes_dispatch=False, can_confirm=False, authorizes_write=False,
+                    runtime_accounting="NOT_READ", engineering_approval=False,
+                    authorizes_engineering_release=False)
 
     def _feedback(self, target):
         """Ask the trusted owner for this observation only; never read a grant off the wire."""
@@ -544,6 +571,8 @@ class LogicalHost:
                         logical={k: data[k] for k in fields}, engineering_approval=False)
         if not self.key or msg.get("observation_id") != self.key:
             return dict(status="STALE")
+        if msg.get("op") == "renewal" and set(msg) == {"op", "observation_id", "changes"}:
+            return self._renewal(msg["changes"])
         if (msg.get("op") == "feedback" and set(msg) == {"op", "observation_id", "target"}
                 and nf._label(msg["target"])):
             return self._feedback(msg["target"])
