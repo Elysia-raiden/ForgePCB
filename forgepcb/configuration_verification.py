@@ -109,17 +109,9 @@ def dispatch_inputs(state):
                and rule.validator_version != circuit_evidence.VERSION for rule in catalog):
             return unknown("planning_validator_version_mismatch")
 
-        options = original["execution"]
-        if not _keys(original["budget"], ("max_calls", "max_cost_micros")) or not _keys(options, checks):
+        controls = _controls(original, checks)
+        if controls is None:
             return unknown("planning_controls_invalid")
-        budget = check_plan.DispatchBudget(**original["budget"])
-        # Validate every declared control, including those with no activation in this mode.
-        for row in options.values():
-            if (not _keys(row, _EXECUTION_FIELDS) or not _text(row["owner"])
-                    or any(type(row[k]) is not int or row[k] < 0 for k in ("priority", "budget_micros"))
-                    or (row["estimate_micros"] is not None and
-                        (type(row["estimate_micros"]) is not int or row["estimate_micros"] < 0))):
-                return unknown("planning_controls_invalid")
 
         view = rule_inputs.project(logical, rules=catalog)
         if (view.facts.project_id != task.project_id or view.facts.revision != logical.revision
@@ -128,17 +120,44 @@ def dispatch_inputs(state):
         compiled = rules.precheck(view, catalog)
         if compiled["catalog_hash"] != original["catalog_sha256"]:
             return unknown("planning_catalog_mismatch")
-        preferences = tuple(check_plan.ExecutionPreference(
-            check_plan.activation_key(compiled, row, generation=task.generation),
-            checks[row["check_id"]]["execution"], **options[row["check_id"]])
-            for row in compiled["activations"])
-        # SI1 cannot attest runtime evidence or manual triggers. An empty supplied
-        # receipt set keeps the absent evidence visible in the real stage gate.
-        plan = check_plan.project(view, catalog, expected_catalog_hash=original["catalog_sha256"],
-                                  generation=task.generation, preferences=preferences, budget=budget,
-                                  receipts=())
+        projection = _project(view, catalog, compiled, task.generation, checks, controls)
     except (AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError):
         return unknown("planning_inputs_unverified")
+
+    report = result | projection | dict(
+        status="PLANNED", source=_basis(source),
+        binding=dict(project_id=task.project_id, revision=logical.revision, domain=_DOMAIN,
+                     mode=task.mode, generation=task.generation, snapshot_sha256=view.facts.fingerprint,
+                     catalog_sha256=compiled["catalog_hash"], **inherited))
+    return report, catalog, original["execution"]
+
+
+def _controls(original, checks):
+    """Validate even disabled and out-of-mode controls before projecting any request."""
+    options = original["execution"]
+    if not _keys(original["budget"], ("max_calls", "max_cost_micros")) or not _keys(options, checks):
+        return None
+    budget = check_plan.DispatchBudget(**original["budget"])
+    for row in options.values():
+        if (not _keys(row, _EXECUTION_FIELDS) or not _text(row["owner"])
+                or any(type(row[k]) is not int or row[k] < 0 for k in ("priority", "budget_micros"))
+                or (row["estimate_micros"] is not None and
+                    (type(row["estimate_micros"]) is not int or row["estimate_micros"] < 0))):
+            return None
+    return options, budget, original["catalog_sha256"]
+
+
+def _project(view, catalog, compiled, generation, checks, controls):
+    """Read-only projection shared by separately bound drafts and confirmed inputs."""
+    options, budget, catalog_hash = controls
+    preferences = tuple(check_plan.ExecutionPreference(
+        check_plan.activation_key(compiled, row, generation=generation),
+        checks[row["check_id"]]["execution"], **options[row["check_id"]])
+        for row in compiled["activations"])
+    # Neither source attests runtime evidence or manual triggers.
+    plan = check_plan.project(view, catalog, expected_catalog_hash=catalog_hash,
+                              generation=generation, preferences=preferences, budget=budget,
+                              receipts=())
 
     def rows(section):
         return [dict(item, target=asdict(item["target"])) for item in plan[section]]
@@ -152,11 +171,7 @@ def dispatch_inputs(state):
                       reason="no_current_applicable_obligation", source=row["source"])
                  for check_id, row in sorted(checks.items()) if row["required"] and check_id not in applicable]
 
-    report = result | dict(
-        status="PLANNED", source=_basis(source),
-        binding=dict(project_id=task.project_id, revision=logical.revision, domain=_DOMAIN,
-                     mode=task.mode, generation=task.generation, snapshot_sha256=view.facts.fingerprint,
-                     catalog_sha256=compiled["catalog_hash"], **inherited),
+    return dict(
         gate="BLOCKED" if uncovered else plan["upstream_gate"], compiler_status=plan["upstream_status"],
         uncovered_required_checks=uncovered,
         obligations=rows("obligations"), coverage_gaps=rows("coverage_gaps"),
@@ -164,4 +179,3 @@ def dispatch_inputs(state):
         auto_candidates=[_candidate(item) for item in plan["auto_candidates"]],
         manual_candidates=[_candidate(item) for item in plan["manual_candidates"]],
         candidate_budget=plan["budget"])
-    return report, catalog, options

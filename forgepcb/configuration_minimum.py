@@ -1,8 +1,8 @@
-"""EI03: 同版逻辑工程的最低检查覆盖预检。只核规则，不确认配置或派发。
+"""EI03: 同版逻辑工程的最低检查覆盖与草稿计划。无确认、派发或签收。
 
 调用方提供当前可信任务及独立固定的最低要求原件引用。原件列明该版必须
 适用的规则及对象片段，不读取草稿自报的适用集，也不从全部硬规则反推。
-只支持直接的逻辑域计划；执行参数、历史重绑与签收仍由正式规划入口核对。
+仅支持直接的逻辑域计划；与已确认配置共用执行控制校验，不继承确认历史。
 """
 from . import circuit_evidence, configuration_verification as plans, rule_inputs, rules
 from .configuration_workflow import (
@@ -42,7 +42,8 @@ def _compile(logical, doc):
     if any(rule.domain != "logical" or (rule.validator == circuit_evidence.CHECK_ID
            and rule.validator_version != circuit_evidence.VERSION) for rule in catalog):
         raise ValueError("不支持的规则域或验证器版本")
-    return catalog, rule_inputs.precheck(logical, catalog)
+    view = rule_inputs.project(logical, rules=catalog)
+    return catalog, view, rules.precheck(view, catalog)
 
 
 def _minimum(doc, logical):
@@ -50,7 +51,7 @@ def _minimum(doc, logical):
     if (type(items) is not list or not items
             or any(not _keys(item, _SCOPE) or not all(map(_text, item.values())) for item in items)):
         raise ValueError("需要明确的最低检查对象和片段")
-    required, plan = _compile(logical, doc)
+    required, _, plan = _compile(logical, doc)
     expected = {_key(item) for item in items}
     if (len(expected) != len(items) or any(not rule.hard for rule in required)
             or {key[0] for key in expected} != {rule.rule_id for rule in required}):
@@ -60,6 +61,32 @@ def _minimum(doc, logical):
 
 def precheck(task, logical, draft, *, expected_minimum: Source):
     """COVERED 只表示最低规则存在且未被停用，不表示检查已经运行或通过。"""
+    return _assess(task, logical, draft, expected_minimum)[0]
+
+
+def preview_plan(task, logical, draft, *, expected_minimum: Source):
+    """只读草稿：无计划与已规划但零候选分开。不得作为已确认计划消费。"""
+    minimum, inputs = _assess(task, logical, draft, expected_minimum)
+    report = dict(status="UNKNOWN", minimum=minimum, gate="BLOCKED", projection=None,
+                  runtime_accounting="NOT_READ", authorizes_dispatch=False,
+                  authorizes_engineering_release=False)
+    if inputs is None:
+        return report | dict(status=minimum["status"], reason="minimum_not_covered")
+    original, checks, view, catalog, compiled = inputs
+    try:
+        controls = plans._controls(original, checks)
+    except _INVALID:
+        controls = None
+    if controls is None:
+        return report | dict(reason="planning_controls_invalid")
+    try:
+        projection = plans._project(view, catalog, compiled, task.generation, checks, controls)
+    except _INVALID:
+        return report | dict(reason="planning_inputs_unverified")
+    return report | dict(status="PREVIEWED", projection=projection, reason=None)
+
+
+def _assess(task, logical, draft, expected_minimum):
     result = dict(status="UNKNOWN", gate="BLOCKED", binding=None, obligations=[],
                   conflicts=[], gaps=[], authorizes_dispatch=False, authorizes_engineering_release=False)
     gaps, conflicts = result["gaps"], result["conflicts"]
@@ -67,9 +94,9 @@ def precheck(task, logical, draft, *, expected_minimum: Source):
     def gap(reason, **where):
         gaps.append(dict(reason=reason, **where))
 
-    def finish():
+    def finish(inputs=None):
         result["status"] = "CONFLICT" if conflicts else "UNKNOWN" if gaps else "COVERED"
-        return result
+        return result, inputs if result["status"] == "COVERED" else None
 
     def problems(compiled, role):
         for issue in compiled["issues"]:
@@ -136,7 +163,7 @@ def precheck(task, logical, draft, *, expected_minimum: Source):
                 or not _bound(plan, task, policy)):
             gap("plan_binding_mismatch")
             return finish()
-        catalog, offered = _compile(logical, plan)
+        catalog, view, offered = _compile(logical, plan)
     except _INVALID:
         gap("planning_inputs_unverified")
         return finish()
@@ -157,4 +184,4 @@ def precheck(task, logical, draft, *, expected_minimum: Source):
     for key in sorted(expected):
         if key not in actual or actual[key] != baseline.get(key):
             gap("minimum_activation_missing_or_changed", **dict(zip(_SCOPE, key)))
-    return finish()
+    return finish((plan, checks, view, catalog, offered))
