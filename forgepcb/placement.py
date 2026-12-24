@@ -57,6 +57,7 @@ def read(path: Path, netlist=None):
     if len(header) != len(set(header)) or not required.issubset(header):
         raise ValueError("贴装表缺少必需列或存在重复列")
     positions = {}
+    explicit_ids = []
     for row in rows:
         ref, layer = row["Designator"], row["Layer"]
         try:
@@ -66,6 +67,8 @@ def read(path: Path, netlist=None):
                 raise ValueError("未知贴装面")
             angle = scaled_integer(row["Rotation"], "deg") % 360000
             positions[ref] = Pose(ref, length(row["Mid X"]), length(row["Mid Y"]), layer, angle)
+            if "Unique ID" in header:
+                explicit_ids.append((rows.line_num, ref, row["Unique ID"]))
         except ValueError as exc:
             raise ValueError(f"坐标表第 {rows.line_num} 行 {ref}：{exc}") from exc
     if not positions:
@@ -76,6 +79,11 @@ def read(path: Path, netlist=None):
             raise ValueError("网表两侧不一致，不能用于身份映射")
         if {p.ref for p in pcb.values()} != positions.keys():
             raise ValueError("坐标表与网表的位号集合不一致")
+        if explicit_ids:
+            uid_by_ref = {p.ref: uid for uid, p in pcb.items()}
+            for line_num, ref, uid in explicit_ids:
+                if uid != uid_by_ref[ref]:
+                    raise ValueError(f"坐标表第 {line_num} 行 {ref}：明示 Unique ID 与 PCB 网表身份不一致")
         positions = {uid: positions[p.ref] for uid, p in pcb.items()}
     return positions
 
