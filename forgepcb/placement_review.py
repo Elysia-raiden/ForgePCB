@@ -509,9 +509,13 @@ def evaluate(scene: Scene, parent: Layout, proposal: Layout, *, grants: tuple[Mo
             vertical = _zinset(allowed_box.z_nm if allowed_box is not None else None, sweep.z_nm)
             margin("access", "service_xy_window", access.source, (key,), sides, access.gap_nm, **extra)
             margin("access", "service_z_window", access.source, (key,), vertical, access.gap_nm,
-                   impossible_without_thickness=_back_window_impossible(
-                       board, pose, access.volumes[index].z_nm,
-                       allowed_box.z_nm if allowed_box is not None else None, access.gap_nm),
+                   impossible_without_thickness=(
+                       _back_window_impossible(
+                           board, pose, access.volumes[index].z_nm,
+                           allowed_box.z_nm if allowed_box is not None else None, access.gap_nm)
+                       or (access.volumes[index].z_nm is None and allowed_box is not None
+                           and allowed_box.z_nm is not None and access.gap_nm is not None
+                           and allowed_box.z_nm[1] - allowed_box.z_nm[0] <= 2 * access.gap_nm)),
                    **extra)
             for other_id in sorted(new.keys() - {key}):
                 if other_id not in world:
