@@ -358,6 +358,13 @@ def _review(policy, before, base_book, trial):
                     issues.append(_issue("guard_violation_or_regression", subject=g.key))
                 elif a is None or b is None:
                     issues.append(_issue("guard_evidence_missing", subject=g.key, state="UNKNOWN"))
+    if not issues and trial.status == "READ_BACK":
+        missing_layers = {edit.object_id for edit in plan.edits
+                          for shape, book in ((edit.before, base_book), (edit.after, new_book))
+                          if shape is not None and shape.kind in ("trace", "pour")
+                          and shape.layers[0] not in book.copper.layers}
+        for uid in sorted(missing_layers):
+            issues.append(_issue("edited_layer_unverified", subject=uid, state="UNKNOWN"))
     state = ("REJECTED" if any(row["state"] == "FAIL" for row in issues)
              else "UNKNOWN" if issues else "READY_FOR_REVIEW")
     power = [row for row in guards if row["key"][0] == "power_margin_uv"]
