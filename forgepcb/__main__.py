@@ -155,7 +155,8 @@ def _workbench(args, *, si3_authorize=None, anomaly_authorize=None, continuation
     return {"status": "OK"}
 
 
-def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
+def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None,
+            feedback_authorize=None):
     if args.command == "control":
         from . import control
         return control.build(args,export)
@@ -175,6 +176,8 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize),
                                      ("continuation_authorize", continuation_authorize))
                   if v is not None}
+        if feedback_authorize is not None and args.config_action == "facts":
+            grants["feedback_authorize"] = feedback_authorize
         return configuration_cli.command(args, **grants)
     if args.command == "circuit":
         from . import circuit_cli
@@ -245,7 +248,8 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     raise ValueError("未知命令")
 
 
-def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
+def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None,
+         feedback_authorize=None):
     from . import circuit_cli, configuration_cli
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -430,6 +434,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
         grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize),
                                      ("continuation_authorize", continuation_authorize))
                   if v is not None}
+        if feedback_authorize is not None and args.command == "config" and args.config_action == "facts":
+            grants["feedback_authorize"] = feedback_authorize
         data = execute(args, **grants)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error,
             sqlite3.Error, subprocess.TimeoutExpired) as exc:

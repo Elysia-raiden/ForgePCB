@@ -148,7 +148,8 @@ def run_seed_draft_only(args):
     return 0
 
 
-def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
+def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None,
+            feedback_authorize=None):
     from .event_inputs import LogicalDesign
     from .transaction_inputs import Approval, TaskPackage, decode
 
@@ -166,7 +167,7 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         return command(args, authorize=continuation_authorize)
     if action == "facts":
         from .logical_object_facts_cli import run_facts
-        return run_facts(args)
+        return run_facts(args, feedback_authorize=feedback_authorize)
     pin = getattr(args, "pin", None)
     if action == "changes":
         from .configuration_changes import _reply
