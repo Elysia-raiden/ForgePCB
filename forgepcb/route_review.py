@@ -287,7 +287,7 @@ def _bound(native, readback, proposal):
     return ""
 
 
-def _read_channel(book, channel, assembly_evidence=None):
+def _read_channel(book, channel, assembly_evidence=None, covered_reference_sources=None):
     nodes = {n.node_id for n in book.copper.nodes}
     if not {channel.start, channel.end} <= nodes:
         return dict(topology="UNKNOWN", reference="UNKNOWN", paths=(), gaps=(),
@@ -297,6 +297,10 @@ def _read_channel(book, channel, assembly_evidence=None):
     if assembly_evidence is not None and not assembly_evidence:
         assembly_evidence.append(dict(assembly_mismatches=result["assembly_mismatches"],
                                       assembly_unknown=result["assembly_unknown"]))
+    if covered_reference_sources is not None:
+        covered_reference_sources.extend((r["edge"], r["source_ref"])
+                                         for r in result["reference"]["edges"]
+                                         if r["status"] == "COVERED")
     return dict(topology=result["conditional_channel"]["status"],
                 reference=result["reference"]["status"], paths=result["conditional_channel"]["paths"],
                 gaps=tuple(r for r in result["reference"]["edges"] if r["status"] != "COVERED"),
@@ -322,6 +326,7 @@ def _review(policy, before, base_book, trial):
         issues.append(_issue("cohort_or_guard_manifest_incomplete", state="UNKNOWN"))
     rows, guards = [], []
     before_assembly, after_assembly = [], []
+    reference_hits = []
     if trial.status != "READ_BACK":
         issues.append(_issue(trial.status.lower(), subject=trial.trial_ref, state="UNKNOWN"))
     elif ((after.project_id, after.coordinate_ref, after.stackup_ref)
@@ -343,8 +348,12 @@ def _review(policy, before, base_book, trial):
             if base_book.assembly != new_book.assembly:
                 issues.append(_issue("assembly_or_mode_drift"))
             for ch in _index(policy.channels, Channel, lambda c: c.key).values():
-                pre = _read_channel(base_book, ch, before_assembly)
-                post = _read_channel(new_book, ch, after_assembly)
+                pre_refs, post_refs = [], []
+                pre = _read_channel(base_book, ch, before_assembly, pre_refs)
+                post = _read_channel(new_book, ch, after_assembly, post_refs)
+                for side, refs in (("before", pre_refs), ("after", post_refs)):
+                    reference_hits.extend((ch.key, side, edge) for edge, source in refs
+                                          if source == plan.planner_ref)
                 rows.append(dict(channel=ch.key, endpoints=(ch.start, ch.end), before=pre, after=post))
                 for kind, passing, failing in (("topology", "CONNECTED", "DISCONNECTED"),
                                                 ("reference", "COVERED", "GAP")):
@@ -370,6 +379,9 @@ def _review(policy, before, base_book, trial):
                           and shape.layers[0] not in book.copper.layers}
         for uid in sorted(missing_layers):
             issues.append(_issue("edited_layer_unverified", subject=uid, state="UNKNOWN"))
+    if not issues and trial.status == "READ_BACK":
+        issues.extend(_issue("independent_reference_missing", subject=hit, state="UNKNOWN")
+                      for hit in reference_hits)
     state = ("REJECTED" if any(row["state"] == "FAIL" for row in issues)
              else "UNKNOWN" if issues else "READY_FOR_REVIEW")
     power = [row for row in guards if row["key"][0] == "power_margin_uv"]
