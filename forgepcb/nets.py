@@ -195,12 +195,11 @@ def groups(parts):
     return {frozenset(ends): name for name, ends in nets.items()}
 
 
-def changes(a, b):
-    """按稳定 ID 对应器件；只有完整端点集相同才认定纯改名。"""
+def _changes_with_uid(a, b):
     for uid in sorted(a.keys() - b.keys()):
-        yield "removed", a[uid].ref
+        yield "removed", a[uid].ref, None
     for uid in sorted(b.keys() - a.keys()):
-        yield "added", b[uid].ref
+        yield "added", b[uid].ref, None
     old, new = groups(a), groups(b)
     old_names = {name: key for key, name in old.items()}
     new_names = {name: key for key, name in new.items()}
@@ -209,31 +208,40 @@ def changes(a, b):
                and (new[key] not in old_names or old_names[new[key]] == key)
                and (name not in new_names or new_names[name] == key)}
     for before, after in sorted(renames.items()):
-        yield "net_rename", [before, after]
+        yield "net_rename", [before, after], None
     for uid in sorted(a.keys() & b.keys(), key=lambda i: b[i].ref):
         x, y = a[uid], b[uid]
         if x.ref != y.ref:
-            yield "ref_rename", [x.ref, y.ref]
+            yield "ref_rename", [x.ref, y.ref], None
         for field in x.attrs:
             left, right = x.attrs[field], y.attrs[field]
             # Python equates bools with 0/1; distinct JSON declaration types require review.
             if (left != right
                     or (type(left) is bool and type(right) in (int, float))
                     or (type(right) is bool and type(left) in (int, float))):
-                yield "property", [y.ref, field, left, right]
+                yield "property", [y.ref, field, left, right], None
         for pin in sorted(x.pins.keys() | y.pins.keys()):
             left, right = x.pins.get(pin), y.pins.get(pin)
             if left != right and not (left in renames and renames[left] == right):
-                yield "pin", [y.ref, pin, left, right]
+                yield "pin", [y.ref, pin, left, right], uid
+
+
+def changes(a, b):
+    """按稳定 ID 对应器件；只有完整端点集相同才认定纯改名。"""
+    for kind, detail, _ in _changes_with_uid(a, b):
+        yield kind, detail
 
 
 def compare(a, b, limit=5):
     totals = Counter()
     sample = defaultdict(list)
-    for kind, detail in changes(a, b):
+    pin_ids = []
+    for kind, detail, uid in _changes_with_uid(a, b):
         totals[kind] += 1
         if len(sample[kind]) < limit:
             sample[kind].append(detail)
+            if kind == "pin":
+                pin_ids.append(uid)
     report = {"before": stats(a), "after": stats(b), "counts": dict(totals),
               "sample": dict(sample), "omitted": sum(max(0, n-limit) for n in totals.values())}
     # Match the visible prefix in changes(), using identity from its own side.
@@ -242,6 +250,8 @@ def compare(a, b, limit=5):
         sample_object_ids["removed"] = sorted(a.keys() - b.keys())[:len(sample["removed"])]
     if sample.get("added"):
         sample_object_ids["added"] = sorted(b.keys() - a.keys())[:len(sample["added"])]
+    if pin_ids:
+        sample_object_ids["pin"] = pin_ids
     if sample_object_ids:
         report["sample_object_ids"] = sample_object_ids
     return report
