@@ -12,7 +12,8 @@ from .configuration_service import ConfigurationService, _anchor, _existing, _sh
 def add_parser(commands):
     config = commands.add_parser("config", help="初始化、试配、确认或查询持久逻辑工程配置")
     actions = config.add_subparsers(dest="config_action", required=True)
-    for action, label in (("init", "从独立任务包创建磁盘工程"),
+    for action, label in (("init", "兼容创建旧版工程，不绑定首次检查要求"),
+                          ("init-checked", "创建绑定首次检查要求的逻辑工程"),
                           ("seed", "从已登记工程原件读取只读的配置初稿"),
                           ("preview", "只读试配，不提交"),
                           ("confirm", "明确绑定预览与父版后提交"),
@@ -37,8 +38,13 @@ def add_parser(commands):
                                 help="只在核到初稿时输出草稿 JSON；不自动写文件，失败诊断仅到标准错误")
         parser.add_argument("--db", type=Path, required=True, help="专用本地 SQLite 文件")
         parser.add_argument("--origin", type=Path, required=True, help="单独保存的工程锚点文件")
-        if action == "init":
+        if action in ("init", "init-checked"):
             parser.add_argument("--bundle", type=Path, required=True, help="{task, logical} JSON")
+        if action == "init-checked":
+            parser.add_argument("--first-checks", type=Path, required=True,
+                                help="工程提供方的独立登记 JSON：format、bundle_sha256、checks")
+            parser.add_argument("--expect", required=True,
+                                help="独立保存的登记规范 JSON 的 SHA-256，仅核对一致性，不认证来源")
         if action in ("preview", "confirm"):
             parser.add_argument("--draft", type=Path, required=True,
                                 help="候选配置 JSON 对象；从 seed 完整回复中只保存 draft 字段，或直接使用 seed --draft-only 的输出")
@@ -97,7 +103,23 @@ def _read_json(path):
 
 
 def _init(args):
-    return ConfigurationService.initialize(args.db, args.origin, _read_json(args.bundle))
+    bundle = _read_json(args.bundle)
+    if args.config_action == "init":
+        return ConfigurationService.initialize(args.db, args.origin, bundle)
+
+    from .configuration_transition import FirstChecks
+    from .project import digest
+    from .transaction_inputs import decode
+
+    registration = _read_json(args.first_checks)
+    if (set(registration) != {"format", "bundle_sha256", "checks"}
+            or registration["format"] != "forgepcb.first-configuration/1"
+            or digest(registration) != args.expect):
+        raise ValueError("首次检查登记格式或独立摘要不符")
+    if registration["bundle_sha256"] != digest(bundle):
+        raise ValueError("首次检查登记与初始任务包不符")
+    checks = decode(FirstChecks, registration["checks"])
+    return ConfigurationService.initialize(args.db, args.origin, bundle, first_checks=checks)
 
 
 def _seed(args):
@@ -127,7 +149,7 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     from .transaction_inputs import Approval, TaskPackage, decode
 
     action = args.config_action
-    if action == "init":
+    if action in ("init", "init-checked"):
         return _init(args)
     if action == "results":
         from .workbench_si3 import command
