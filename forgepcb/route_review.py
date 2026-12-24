@@ -287,7 +287,8 @@ def _bound(native, readback, proposal):
     return ""
 
 
-def _read_channel(book, channel, assembly_evidence=None, covered_reference_sources=None):
+def _read_channel(book, channel, assembly_evidence=None, covered_reference_sources=None,
+                  consumed_device_sources=None):
     nodes = {n.node_id for n in book.copper.nodes}
     if not {channel.start, channel.end} <= nodes:
         return dict(topology="UNKNOWN", reference="UNKNOWN", paths=(), gaps=(),
@@ -301,6 +302,12 @@ def _read_channel(book, channel, assembly_evidence=None, covered_reference_sourc
         covered_reference_sources.extend((r["edge"], r["source_ref"])
                                          for r in result["reference"]["edges"]
                                          if r["status"] == "COVERED")
+    if consumed_device_sources is not None:
+        used = {edge for _, path in result["conditional_channel"]["paths"]
+                for edge in path if edge[0] == "device"}
+        consumed_device_sources.extend((row["edge"], row["source_refs"])
+                                       for row in result["edge_sources"]
+                                       if row["confirmed"] is True and row["edge"] in used)
     return dict(topology=result["conditional_channel"]["status"],
                 reference=result["reference"]["status"], paths=result["conditional_channel"]["paths"],
                 gaps=tuple(r for r in result["reference"]["edges"] if r["status"] != "COVERED"),
@@ -326,7 +333,7 @@ def _review(policy, before, base_book, trial):
         issues.append(_issue("cohort_or_guard_manifest_incomplete", state="UNKNOWN"))
     rows, guards = [], []
     before_assembly, after_assembly = [], []
-    reference_hits = []
+    reference_hits, device_hits = [], []
     if trial.status != "READ_BACK":
         issues.append(_issue(trial.status.lower(), subject=trial.trial_ref, state="UNKNOWN"))
     elif ((after.project_id, after.coordinate_ref, after.stackup_ref)
@@ -348,12 +355,16 @@ def _review(policy, before, base_book, trial):
             if base_book.assembly != new_book.assembly:
                 issues.append(_issue("assembly_or_mode_drift"))
             for ch in _index(policy.channels, Channel, lambda c: c.key).values():
-                pre_refs, post_refs = [], []
-                pre = _read_channel(base_book, ch, before_assembly, pre_refs)
-                post = _read_channel(new_book, ch, after_assembly, post_refs)
+                pre_refs, post_refs, pre_devices, post_devices = [], [], [], []
+                pre = _read_channel(base_book, ch, before_assembly, pre_refs, pre_devices)
+                post = _read_channel(new_book, ch, after_assembly, post_refs, post_devices)
                 for side, refs in (("before", pre_refs), ("after", post_refs)):
                     reference_hits.extend((ch.key, side, edge) for edge, source in refs
                                           if source == plan.planner_ref)
+                for side, devices in (("before", pre_devices), ("after", post_devices)):
+                    hits = {edge for edge, sources in devices
+                            if plan.planner_ref in sources}
+                    device_hits.extend((ch.key, side, edge) for edge in sorted(hits))
                 rows.append(dict(channel=ch.key, endpoints=(ch.start, ch.end), before=pre, after=post))
                 for kind, passing, failing in (("topology", "CONNECTED", "DISCONNECTED"),
                                                 ("reference", "COVERED", "GAP")):
@@ -382,6 +393,9 @@ def _review(policy, before, base_book, trial):
     if not issues and trial.status == "READ_BACK":
         issues.extend(_issue("independent_reference_missing", subject=hit, state="UNKNOWN")
                       for hit in reference_hits)
+    if not issues and trial.status == "READ_BACK":
+        issues.extend(_issue("independent_device_evidence_missing", subject=hit, state="UNKNOWN")
+                      for hit in device_hits)
     state = ("REJECTED" if any(row["state"] == "FAIL" for row in issues)
              else "UNKNOWN" if issues else "READY_FOR_REVIEW")
     power = [row for row in guards if row["key"][0] == "power_margin_uv"]
