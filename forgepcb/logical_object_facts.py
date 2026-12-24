@@ -133,11 +133,22 @@ def _cut(state):
     return FactCut(task.project_id, state["pin"], logical.revision, task.generation, task.mode, state["checkpoint"])
 
 
-def _current(service, opened, workspace, state):
+def _current(service, opened, workspace, state, *, final_check=None):
+    # Rebinding a task changes the ledger, not necessarily the logical
+    # revision, event checkpoint, database identity or external anchor.
+    db = workspace._db
+    version, = db.execute("PRAGMA main.data_version").fetchone()
+
+    def stable():
+        return (_anchor(service.origin_path) == service.workspace_origin
+                and workspace._db is db and not db.in_transaction
+                and os.path.samestat(opened, service.database_path.stat())
+                and db.execute("PRAGMA main.data_version").fetchone() == (version,))
+
     live = workspace.recover(expected=state["pin"])
-    return (_cut(live) == _cut(state) and live["blockers"] == state["blockers"]
-            and os.path.samestat(opened, service.database_path.stat())
-            and _anchor(service.origin_path) == service.workspace_origin)
+    if _cut(live) != _cut(state) or live["blockers"] != state["blockers"] or not stable():
+        return False
+    return final_check is None or (final_check() and stable())
 
 
 def _basis(row):
@@ -589,11 +600,10 @@ def read_fragment(service, target, *, expected_pin, source_id, first_line, last_
             start = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
             if result.location.offset == start and start + result.location.length == len(raw):
                 return unavailable  # Do not return an entire original, including after its BOM.
-            if not _current(service, opened, workspace, state):
-                return unavailable
-            # Check this lane's independent grant as the last external read.
-            # It is a point-in-time host decision, not a cross-source lease.
-            if _authorization(authorize, workspace, cut, target, source_id, binding) == permission:
+            def still_granted():
+                return _authorization(authorize, workspace, cut, target, source_id, binding) == permission
+
+            if _current(service, opened, workspace, state, final_check=still_granted):
                 return Fragment("AVAILABLE", location=result.location, content=result.content)
     except _READ_ERRORS:
         pass
