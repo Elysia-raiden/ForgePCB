@@ -40,9 +40,14 @@ def _matches(raw, ohms):
     return bool(match) and Fraction(match[1]) * (1000 if match[2] == "kΩ" else 1) == ohms
 
 
-def _locations(text, binding, uid, part):
-    """The component keys locate rows. Device identity comes from Unique ID."""
+def _read_pair(text):
     doc = json.loads(text, object_pairs_hook=nets.unique_object)
+    return doc, {side: nets.parse(doc[side]) for side in ("sch", "pcb")}
+
+
+def _locations(pair, binding, uid, part):
+    """The component keys locate rows. Device identity comes from Unique ID."""
+    doc, devices = pair
     scope = dict(project=binding.project, cut=binding.source.revision, mode=binding.mode,
                  variant=binding.variant, page=binding.page, tab=binding.tab, board=binding.board)
     if doc["scope"] != scope:
@@ -53,7 +58,7 @@ def _locations(text, binding, uid, part):
         table = doc[side]
         if table["projectId"] != binding.project or table["components"][key]["props"]["Unique ID"] != uid:
             return None
-        rows[side] = nets.parse(table)[uid]  # Also rejects duplicate identities.
+        rows[side] = devices[side][uid]
     dev = rows["sch"]
     if canonical(asdict(dev)) != canonical(asdict(rows["pcb"])):
         return None
@@ -66,6 +71,11 @@ def _locations(text, binding, uid, part):
 
 def locate(state, target, binding):
     """Consume the usual query in the same recovery; leave its gaps intact."""
+    return _locate(state, target, binding, {})
+
+
+def _locate(state, target, binding, pairs):
+    # A per-read scratch space, never shared across Workspace recoveries.
     unknown = {"status": "UNKNOWN", "reason": "resistor_origin_unverified"}
     if type(binding) is not ResistorBinding or type(binding.source) is not Source:
         return unknown
@@ -96,8 +106,9 @@ def locate(state, target, binding):
             or not model["minimum"] <= part["value"] <= model["maximum"]):
         return unknown
     try:
-        text = dict(state["task"].sources)[parent.source]
-        pointers = _locations(text, binding, uid, part)
+        if parent.source not in pairs:
+            pairs[parent.source] = _read_pair(dict(state["task"].sources)[parent.source])
+        pointers = _locations(pairs[parent.source], binding, uid, part)
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         return unknown
     if not pointers:
