@@ -41,7 +41,8 @@ def parse(raw):
         refs.add(ref)
         pins = {}
         for key, pin in obj["pinInfoMap"].items():
-            if not key or pin["number"] != key or not isinstance(pin["net"], str):
+            if (not key or pin["number"] != key or not isinstance(pin["net"], str)
+                    or (isinstance(key, str) and not key.strip())):
                 raise ValueError(f"{ref}.{key} 的引脚标识或网络格式不符")
             pins[key] = pin["net"]
         attrs = {name: props.get(name) for name in
