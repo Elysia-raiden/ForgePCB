@@ -290,12 +290,15 @@ def _bound(native, readback, proposal):
 def _read_channel(book, channel):
     nodes = {n.node_id for n in book.copper.nodes}
     if not {channel.start, channel.end} <= nodes:
-        return dict(topology="UNKNOWN", reference="UNKNOWN", paths=(), gaps=())
+        return dict(topology="UNKNOWN", reference="UNKNOWN", paths=(), gaps=(),
+                    paths_complete=False, outside_channel_edges=())
     result = analyze(book.copper, channel.start, channel.end, mode=channel.mode,
                      assembly=book.assembly, references=book.references)
     return dict(topology=result["conditional_channel"]["status"],
                 reference=result["reference"]["status"], paths=result["conditional_channel"]["paths"],
-                gaps=tuple(r for r in result["reference"]["edges"] if r["status"] != "COVERED"))
+                gaps=tuple(r for r in result["reference"]["edges"] if r["status"] != "COVERED"),
+                paths_complete=result["conditional_channel"]["paths_complete"],
+                outside_channel_edges=result["conditional_channel"]["outside_channel_edges"])
 
 
 def _measurement(book, key, proposal):
