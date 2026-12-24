@@ -47,8 +47,12 @@ def add_parser(commands):
             parser.add_argument("--expect", required=True,
                                 help="独立保存的登记规范 JSON 的 SHA-256，仅核对一致性，不认证来源")
         if action in ("preview", "confirm"):
-            parser.add_argument("--draft", type=Path, required=True,
+            source = parser.add_mutually_exclusive_group(required=True) if action == "preview" else parser
+            source.add_argument("--draft", type=Path, required=action == "confirm",
                                 help="候选配置 JSON 对象；从 seed 完整回复中只保存 draft 字段，或直接使用 seed --draft-only 的输出")
+            if action == "preview":
+                source.add_argument("--stdin-draft", action="store_true",
+                                    help="配合 --pin 从标准输入读取一个 UTF-8 草稿至 EOF，最多 1 MiB，仅试配")
         if action == "quick-plan":
             parser.add_argument("--max-calls", type=int, required=True, help="本次试算的候选数量上限")
             parser.add_argument("--max-cost-micros", type=int, required=True, help="本次试算的估计成本上限")
@@ -98,12 +102,31 @@ def _finite(token):
     return number
 
 
-def _read_json(path):
-    result = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object,
+def _json_object(text):
+    result = json.loads(text, object_pairs_hook=unique_object,
                         parse_float=_finite, parse_constant=_finite)
     if type(result) is not dict:
         raise ValueError("JSON 根必须为对象")
     return result
+
+
+def _read_json(path):
+    return _json_object(path.read_text(encoding="utf-8"))
+
+
+def _preview_draft(args, pin):
+    if not getattr(args, "stdin_draft", False):
+        return _read_json(args.draft)
+    if not pin or args.draft is not None:
+        raise ValueError("标准输入试配须指定 --pin，且不能与 --draft 同用")
+    limit = 1024 * 1024
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("标准输入草稿超过 1 MiB")
+    try:
+        return _json_object(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ValueError("标准输入须为单个有效 UTF-8 JSON 草稿对象") from None
 
 
 def _init(args):
@@ -195,7 +218,7 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     if action == "query":
         return service.query(args.target, expected_pin=pin, since_revision=args.since_revision)
     if action == "preview":
-        return service.preview(_read_json(args.draft), expected_pin=pin)
+        return service.preview(_preview_draft(args, pin), expected_pin=pin)
     if action == "confirm":
         return service.confirm(_read_json(args.draft), expected_pin=pin, preview_digest=args.preview_digest,
                                operation_id=args.operation_id, actor=args.actor)
