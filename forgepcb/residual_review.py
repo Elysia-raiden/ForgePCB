@@ -302,6 +302,7 @@ def diagnose(scope: Scope, parent: Readback, current: Readback):
     old_t = {t.terminal_id: t for t in parent.terminals}
     new_t = {t.terminal_id: t for t in current.terminals}
     removed = tuple(sorted(old_t.keys() - new_t.keys()))
+    added = tuple(sorted(new_t.keys() - old_t.keys()))
     changed = tuple(sorted(k for k in old_t.keys() & new_t.keys() if
                            (old_t[k].junction_id, old_t[k].role, old_t[k].active)
                            != (new_t[k].junction_id, new_t[k].role, new_t[k].active)))
@@ -361,6 +362,7 @@ def diagnose(scope: Scope, parent: Readback, current: Readback):
                 parent_variant=parent.variant, current_variant=current.variant, readback_ref=current.source_ref,
                 coverage_complete=old.complete and new.complete and not old.uncertain and not new.uncertain,
                 removed_terminal_ids=removed, changed_terminal_ids=changed,
+                added_terminal_ids=added,
                 removed_object_ids=tuple(sorted(old_objects.keys() - new_objects.keys())),
                 observations=tuple(rows), recheck=("endpoints", "non_target_copper", "clearance",
                                                      "return_paths", "assembly", "constraints"),
