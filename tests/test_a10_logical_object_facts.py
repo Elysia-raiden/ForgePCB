@@ -421,6 +421,88 @@ print(json.dumps(present(page), ensure_ascii=False))
         self.assertEqual((opened.returncode, opened.stderr), (0, ""))
         self.assertEqual(json.loads(opened.stdout), json.loads(json.dumps(present(page))))
 
+class CandidateInputTests(TestCase):
+    def setUp(self):
+        from test_first_configuration import FirstConfigurationTests
+
+        self.fx = FirstConfigurationTests()
+        self.addCleanup(self.fx.doCleanups)
+        self.fx.setUp()
+        self.fx.prepare()
+        draft = self.fx.f.draft
+        preview = self.fx.service.preview(draft, expected_pin=self.fx.pin)
+        self.fx.service.confirm(draft, **self.fx.arguments(preview))
+        self.service = ConfigurationService.open(self.fx.db, self.fx.origin)
+        self.current = self.service.show()
+
+    def inputs(self, check):
+        cursor = None
+        before = self.fx.files()
+        inputs, counts, seen = {}, {}, set()
+        while True:
+            page = read_facts(self.service, "check/" + check, expected_pin=self.current["pin"],
+                              limit=13, page=cursor)
+            self.assertEqual(page.status, "PARTIAL", page.gaps)
+            self.assertIn("current_runtime_receipt_not_read", page.gaps)
+            _text_matches(self, page)
+            for row in page.items:
+                self.assertNotIn(row.id, seen)
+                seen.add(row.id)
+                data = dict(row.fields)
+                if data.get("assessment") != "auto_candidates":
+                    continue
+                if row.kind == "coverage":
+                    counts[data["scope"]] = data.get("input_root_count")
+                    if counts[data["scope"]] == 1:
+                        inputs.setdefault(data["scope"], []).append(data["input_root"])
+                    else:
+                        self.assertNotIn("input_root", data)
+                elif row.kind == "relation" and data["relation"] == "candidate_input":
+                    self.assertEqual(row.subject, "check/" + check)
+                    inputs.setdefault(data["scope"], []).append(data["related"])
+            cursor = page.next_page
+            if cursor is None:
+                break
+        self.assertEqual(before, self.fx.files())
+        self.assertEqual(len(seen), page.total)
+        self.assertEqual(counts, {key: len(rows) for key, rows in inputs.items()})
+        return {key: sorted(rows) for key, rows in inputs.items()}
+
+    def test_two_scopes_of_one_check_name_distinguish_their_own_case(self):
+        from forgepcb.circuit_evidence import CHECK_ID
+
+        expected = {
+            "rules:" + digest([rule, "logical", "run", root, "case"]): [root]
+            for rule, root in (("A", "case/test/alpha"), ("B", "case/test/beta"))
+        }
+        self.assertEqual(self.inputs(CHECK_ID), expected)
+
+    def test_optional_candidate_keeps_all_inputs_without_a_hard_obligation(self):
+        key = "rules:" + digest(["O", "logical", "run", "channel/link", "channel"])
+        self.assertEqual(self.inputs("opt"), {key: ["channel/link", "stackup"]})
+
+    def test_missing_case_lookup_does_not_borrow_the_other_scope(self):
+        from forgepcb import configuration_query
+        from forgepcb.circuit_evidence import CHECK_ID
+
+        query = configuration_query.query
+
+        def omit_one(state, *, target):
+            if target == "case/test/beta":
+                return dict(status="UNKNOWN", gaps=["missing_case"])
+            return query(state, target=target)
+
+        with patch.object(configuration_query, "query", omit_one):
+            page = read_facts(self.service, "check/" + CHECK_ID, expected_pin=self.current["pin"], limit=50)
+        self.assertIn("check_related_object_unavailable", page.gaps)
+        self.assertIsNone(page.next_page)
+        self.assertEqual([row["input_root_count"] for row in _facts(page, "coverage")
+                          if row["assessment"] == "auto_candidates"], [1, 1])
+        edge, = [row for row in _facts(page, "coverage") if "input_root" in row]
+        self.assertEqual(edge["input_root"], "case/test/alpha")
+        self.assertEqual(edge["scope"], "rules:" + digest(["A", "logical", "run", "case/test/alpha", "case"]))
+
+
 class ReboundCurrentPlanTests(TestCase):
     def test_current_rebound_plan_not_suppressed_by_stale_configuration_and_no_old_lock_upgrade(self):
         from test_configuration_rebinding import ConfigurationRebindingTests

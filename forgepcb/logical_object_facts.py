@@ -381,20 +381,36 @@ def _check_scope(state, cut, target, items, gaps):
             projected.append(_item("coverage", target, "uncovered_required_check",
                                    assessment="uncovered_required_check", reason=row["reason"],
                                    authority="current_registered_plan"))
+    candidate_inputs = []
     for section in ("auto_candidates", "manual_candidates"):
         for row in plan[section]:
             if row["check_id"] == check_id:
-                projected.append(_item("coverage", target, (section, row["scope"]), assessment=section,
-                                       scope=row["scope"], input_hash=row["input_hash"],
-                                       authority="current_registered_plan"))
                 related.update(row["roots"])
-    if not projected:
+                candidate_inputs.append((section, row))
+    if not projected and not candidate_inputs:
         gaps.add("check_not_in_current_plan_projection")
         return False
     items.extend(projected)
+    located = set()
     for obj in sorted(related):
         if not _target(obj) or not _object(state, obj, items, gaps):
             gaps.add("check_related_object_unavailable")
+        else:
+            located.add(obj)
+    # A check may have multiple scopes and a scope may have multiple roots.
+    # Keep the plan's edges, not just the union of their reachable objects.
+    for section, row in candidate_inputs:
+        scope, roots = row["scope"], row["roots"]
+        # One known root fits the existing scalar row without another page.
+        link = {"input_root": roots[0]} if len(roots) == 1 and roots[0] in located else {}
+        items.append(_item("coverage", target, (section, scope), assessment=section, scope=scope,
+                           input_hash=row["input_hash"], input_root_count=len(roots),
+                           authority="current_registered_plan", **link))
+        if len(roots) > 1:
+            for root in roots:
+                if root in located:
+                    items.append(_item("relation", target, ("candidate_input", section, scope, root),
+                                       relation="candidate_input", assessment=section, scope=scope, related=root))
     items.append(_source(target, plan["source"], "current_plan_registration"))
     return True
 
