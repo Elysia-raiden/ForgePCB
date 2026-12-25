@@ -14,8 +14,8 @@ from forgepcb.context_ledger import Budget, Ledger
 from forgepcb.project import canonical, digest
 from forgepcb.receipts import CheckResult, Usage
 from forgepcb.transaction_inputs import Approval, input_digest, review_text
-from forgepcb.transactions import Workspace
-from forgepcb.verification_service import ContinuousVerification
+from forgepcb.transactions import Workspace, WorkspacePinMismatch
+from forgepcb.verification_service import ConfiguredClaim, ContinuousVerification
 
 import test_configuration_rebinding as fixtures
 
@@ -253,6 +253,49 @@ class ConfigurationSchedulingTests(unittest.TestCase):
         self.assertEqual(self.ledger.audit()["calls"], 1)
         fresh, = cold.sync()["jobs"]
         self.assertEqual((fresh.state, fresh.reused_from), ("QUEUED", ""))
+
+    def test_refused_old_claim_does_not_requeue_current_reference(self):
+        service, first, after, approval = self.observed_transition()
+        self.ws.commit_logical(after, approval)
+        current = service.sync()
+        job, = current["jobs"]
+        self.assertEqual((job.state, job.reused_from), ("REFERENCED", first))
+        budget = self.ledger.audit()
+        with self.assertRaises(WorkspacePinMismatch):
+            service.claim(constraint=ConfiguredClaim(approval.pin, job.request.binding.scope))
+        self.assertEqual(service.sync(expected=current["pin"])["jobs"], (job,))
+        self.assertIsNone(service.claim())
+        self.assertEqual(self.ledger.audit(), budget)
+
+    def test_bad_pin_cannot_reopen_completed_work_or_clear_prior_observation_failure(self):
+        self.confirm()
+        _, bound = self.bind_plan()
+        service = self.controller()
+        job_id, payload = service.claim()
+        self.assertEqual(service.finish(job_id, self.response(payload)), "ACCEPTED")
+        job, = service.jobs
+        budget = self.ledger.audit()
+        with self.assertRaises(WorkspacePinMismatch):
+            service.sync(expected="0" * 64)
+        self.assertEqual(service.sync(expected=bound["pin"])["jobs"], (job,))
+        with patch.object(service, "_observe", side_effect=WorkspacePinMismatch("observer unavailable")):
+            with self.assertRaises(WorkspacePinMismatch):
+                service.sync(expected=bound["pin"])
+        with self.assertRaises(WorkspacePinMismatch):
+            service.sync(expected="0" * 64)
+        recheck, = service.sync(expected=bound["pin"])["jobs"]
+        self.assertEqual(recheck.state, "QUEUED")
+        self.assertNotEqual(recheck.job_id, job_id)
+        self.assertEqual(self.ledger.audit(), budget)
+
+    def test_pin_refusal_after_workspace_advanced_still_breaks_staged_reference(self):
+        service, _, after, approval = self.observed_transition()
+        self.ws.commit_logical(after, approval)
+        with self.assertRaises(WorkspacePinMismatch):
+            service.sync(expected="0" * 64)
+        fresh, = service.sync()["jobs"]
+        self.assertEqual((fresh.state, fresh.reused_from), ("QUEUED", ""))
+        self.assertEqual(self.ledger.audit()["calls"], 1)
 
     def test_staged_plan_does_not_cover_changed_resistance(self):
         service, _, after, approval = self.observed_transition(resistance=83)

@@ -322,7 +322,20 @@ class ContinuousVerification:
         return (not self._configuration or domain == "logical"
                 and (row["check_id"], row["scope"]) in self._configuration_keys)
 
+    def _unchanged_after_pin_refusal(self, expected):
+        """Only the controller's own verified cut can distinguish a bad caller pin from drift."""
+        if (not self._configuration or self._pin is None or type(expected) is not str
+                or expected == self._pin):
+            return False
+        try:
+            prior = self._workspace.recover(expected=self._pin)
+            _history(prior, self._prefix)
+            return prior["pin"] == self._pin and not prior["blockers"]
+        except Exception:
+            return False
+
     def _read(self, expected=None):
+        state = None
         try:
             state = self._workspace.recover(expected=expected)
             if self._arrival_probe is not None:
@@ -340,8 +353,12 @@ class ContinuousVerification:
             if (self._scene is not None and scene != self._scene) or "parent_drift" in state["blockers"]:
                 self._dirty = True
             return state, scene
-        except Exception:
-            self._dirty = True
+        except Exception as error:
+            # Reject the request either way. A caller-only mismatch must not
+            # invalidate unrelated completed work on the next valid sync.
+            if not (state is None and isinstance(error, WorkspacePinMismatch)
+                    and not self._dirty and self._unchanged_after_pin_refusal(expected)):
+                self._dirty = True
             raise
 
     def _policy(self, row):
