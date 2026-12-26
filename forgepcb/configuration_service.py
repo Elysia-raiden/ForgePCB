@@ -497,6 +497,12 @@ class ConfigurationService:
             raise ValueError("核查反馈标称值须给出可信工作区尾针")
         return assess(self._recover(expected_pin), binding, review)
 
+    def feedback_roles(self, target: str, *, expected_pin: str, authorize=None) -> dict:
+        """Compare an authorized synthetic role use, without issuing a grant."""
+        from .feedback_roles import read
+
+        return read(self, target, expected_pin=expected_pin, authorize=authorize)
+
     def changes(self, *, expected_pin: str, scope: tuple[str, ...], since: ChangeCursor | None = None,
                 page: ChangePage | None = None, limit: int = 5) -> ChangePull:
         """Read only committed scoped changes; pagination never acknowledges them."""
