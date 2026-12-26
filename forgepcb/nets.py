@@ -212,7 +212,7 @@ def _changes_with_uid(a, b):
     for uid in sorted(a.keys() & b.keys(), key=lambda i: b[i].ref):
         x, y = a[uid], b[uid]
         if x.ref != y.ref:
-            yield "ref_rename", [x.ref, y.ref], None
+            yield "ref_rename", [x.ref, y.ref], uid
         for field in x.attrs:
             left, right = x.attrs[field], y.attrs[field]
             # Python equates bools with 0/1; distinct JSON declaration types require review.
@@ -236,12 +236,15 @@ def compare(a, b, limit=5):
     totals = Counter()
     sample = defaultdict(list)
     pin_ids = []
+    ref_rename_ids = []
     for kind, detail, uid in _changes_with_uid(a, b):
         totals[kind] += 1
         if len(sample[kind]) < limit:
             sample[kind].append(detail)
             if kind == "pin":
                 pin_ids.append(uid)
+            elif kind == "ref_rename":
+                ref_rename_ids.append(uid)
     report = {"before": stats(a), "after": stats(b), "counts": dict(totals),
               "sample": dict(sample), "omitted": sum(max(0, n-limit) for n in totals.values())}
     # Match the visible prefix in changes(), using identity from its own side.
@@ -252,6 +255,8 @@ def compare(a, b, limit=5):
         sample_object_ids["added"] = sorted(b.keys() - a.keys())[:len(sample["added"])]
     if pin_ids:
         sample_object_ids["pin"] = pin_ids
+    if ref_rename_ids:
+        sample_object_ids["ref_rename"] = ref_rename_ids
     if sample_object_ids:
         report["sample_object_ids"] = sample_object_ids
     return report
