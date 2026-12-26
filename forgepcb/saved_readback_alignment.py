@@ -201,6 +201,10 @@ def bind(previous, host, *, current, operation=None):
     but must not have installed a separate S2 callback. The page reader and
     this S2 hook only see the admitted snapshot of this joint holder.
     """
+    return _bind(previous, host, current=current, operation=operation)
+
+
+def _bind(previous, host, *, current, operation=None, review=None):
     if (type(previous) is not project_host.ProjectHost or type(host) is not project_host.ProjectHost
             or previous is host or not callable(current)
             or (operation is not None and (type(operation) is not s2._Operation
@@ -288,6 +292,7 @@ def bind(previous, host, *, current, operation=None):
                     page_reason = None
             board = tuple(_pose_rows(src, frame, cut) for src,frame,cut in zip(now.poses,frames,cuts,strict=True))
             result = None
+            declared_roles = roles.copy()
             if roles:
                 active = now
                 a = frames[1][1][operation._plan.target[0]].target
@@ -325,6 +330,12 @@ def bind(previous, host, *, current, operation=None):
                                     reason=result.get("reason") if result is not None and not plan_reason else plan_reason),
                           effective_value="UNVERIFIED", engineering_approval=False,
                           authorizes_write=False, authorizes_dispatch=False)
+            if review is not None:
+                # The internal adjacent-cut review finishes before the shared
+                # terminal fence. It cannot run on a detached old report.
+                if result is not None:
+                    answer["plan"] = dict(status=result["status"], reason=result.get("reason"))
+                answer = review(answer, declared_roles, cuts)
             if take()[4] != seal or retired:
                 return stale()
             return answer
