@@ -616,7 +616,7 @@ class LogicalHost:
 
     def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None,
                  fragment_authorize=None, port_review_authorize=None, port_location_observe=None,
-                 port_candidate_authorize=None):
+                 port_candidate_authorize=None, confirmation_readback_authorize=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
@@ -629,6 +629,7 @@ class LogicalHost:
         self._port_review_authorize = port_review_authorize
         self._port_location_observe = port_location_observe
         self._port_candidate_authorize = port_candidate_authorize
+        self._confirmation_readback_authorize = confirmation_readback_authorize
         self._fragment_selection = None
         self._fragment_page = None
         self.key = None
@@ -687,6 +688,44 @@ class LogicalHost:
             return dict(status="HOLD")
         return dict(status=page.status, observation_id=key, result=present(page),
                     engineering_approval=False)
+
+    def _confirmation_readback(self, msg):
+        from . import configuration_confirmation_readback as readback
+        from .logical_object_facts import FactCut
+
+        if set(msg) != {"op", "observation_id"} or not nf._label(msg["observation_id"]):
+            raise ValueError("确认读回只接受当前观察")
+        key, service, pin, owner = self.key, self.service, self.pin, self._confirmation_readback_authorize
+        if not key or msg["observation_id"] != key:
+            return {"status": "STALE"}
+        if not callable(owner):
+            return {"status": "HOLD"}
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._confirmation_readback_authorize is owner)
+
+        sampled = None
+
+        def authorize(workspace):
+            nonlocal sampled
+            if not current():
+                return None
+            # The retained attempt and current read cut come only from this holder.
+            grant = owner(self, key, workspace)
+            if (not current() or type(grant) is not readback.ReadbackAccess
+                    or grant.workspace is not workspace or type(grant.current_cut) is not FactCut
+                    or grant.current_cut.pin != pin):
+                return None
+            sampled = grant
+            return grant
+
+        result = readback.read(service, authorize=authorize)
+        if not current():
+            return {"status": "STALE"}
+        if result["state"] != "CONFIRMED" or sampled is None or sampled.retired.is_set():
+            return {"status": "UNVERIFIED"}
+        return dict(status="CONFIRMED", observation_id=key, result=result)
 
     def _port_candidate(self, msg):
         from . import port_candidate_resume as resume
@@ -966,6 +1005,8 @@ class LogicalHost:
                 fields += ("first_check_binding",)
             return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
                         logical={k: data[k] for k in fields}, engineering_approval=False)
+        if msg.get("op") == "confirmation-readback":
+            return self._confirmation_readback(msg)
         if msg.get("op") in ("port-candidate-initial", "port-candidate-resume"):
             return self._port_candidate(msg)
         if msg.get("op") == "port-location":
