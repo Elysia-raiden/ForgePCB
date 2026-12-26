@@ -9,7 +9,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from . import client_netlists as pairs, native_files as nf, project_host, saved_symbol_pins as saved
+from . import client_netlists as pairs, client_part, native_files as nf, project_host, saved_symbol_pins as saved
 from .identity_history import Head, History, _head
 from .project import digest
 
@@ -87,14 +87,14 @@ def _roster(history, target):
     return result
 
 
-def _exports(target, raw, roster):
+def _exports(target, raw, roster, peer_ids=None):
     scope = target.scope
     capture = json.loads(raw[2])["value"]  # already parsed strictly by pairs.summarize
     for stamp in (capture["before"], capture["after"]):
         _need(type(stamp["type"]) is int and stamp["type"] == 1)
     rows = {r["uid"]: r for r in capture["rows"]}
     _need(rows.keys() == roster.keys())
-    exports = []
+    exports, peers = [], []
     for text in raw[:2]:
         table, parts, props = pairs._read(text, scope.project_id)
         _need(parts.keys() == roster.keys())
@@ -107,8 +107,60 @@ def _exports(target, raw, roster):
         key, = (k for k, row in table["components"].items() if row["props"]["Unique ID"] == target.uid)
         _need(nf._label(key))
         exports.append((key, props[target.uid]))
+        if peer_ids is not None:
+            # Material already validated against the complete, current roster.
+            # This projection stays in the internal replacement comparison.
+            peers.append({peer_ids[uid]: pairs._value(fields)
+                          for uid, fields in props.items() if uid != target.uid})
     _need(exports[0][1]["Symbol"] == target.symbol)
-    return exports
+    return exports, tuple(peers), rows
+
+
+def _peer_page(page, target, roster, rows):
+    """Corroborate every peer reply UID/id with the exact local saved page.
+
+    The retained PCB table can be compared for these same stable UIDs. This
+    does not certify saved PCB peer placement or an effective board value.
+    """
+    peers = {uid: row["id"] for uid, row in rows.items() if uid != target.uid}
+    if not peers:
+        return
+    _need(all(map(nf._reference_key, peers.values()))
+          and len(set(peers.values())) == len(peers) and target.page_local not in peers.values())
+    by_local = {local: uid for uid, local in peers.items()}
+    links = {"Unique ID": peers, "Designator": {roster[uid][0]: local for uid, local in peers.items()}}
+    owned, marks = set(), set()
+    for _, head, body in saved._rows(page):
+        if not body:
+            continue
+        if head["type"] == "COMPONENT":
+            local, attrs = head["id"], body.get("attrs", {})
+            _need(type(attrs) is dict)
+            # Do not choose between inline identity and exact external links.
+            for field, mapping in links.items():
+                value = attrs.get(field)
+                _need(type(value) is not str or value not in mapping)
+            if local in by_local:
+                _need(client_part._local_value_page(body) and body.get("parentId") in (None, "")
+                      and not set(links).intersection(attrs) and attrs.get("Reuse Block") in (None, "")
+                      and client_part._ungrouped(attrs.get("Group ID")))
+                owned.add(local)
+        elif head["type"] == "ATTR":
+            parent, field, value = body.get("parentId"), body.get("key"), body.get("value")
+            if field in links:
+                mapping = links[field]
+                if type(value) is str and value in mapping:
+                    _need(parent == mapping[value] and client_part._local_value_page(body))
+                if parent in by_local:
+                    _need(type(value) is str and mapping.get(value) == parent
+                          and (parent, field) not in marks and client_part._local_value_page(body))
+                    marks.add((parent, field))
+            elif parent in by_local and field in ("Reuse Block", "Group ID"):
+                _need("value" in body and client_part._local_value_page(body)
+                      and (parent, field) not in marks
+                      and (client_part._ungrouped(value) if field == "Group ID" else value in (None, "")))
+                marks.add((parent, field))
+    _need(owned == set(by_local) and all((parent, field) in marks for parent in by_local for field in links))
 
 
 def _side(target, side, local, sources, lines, primary, device, export, file_hash, expected_external):
@@ -152,14 +204,17 @@ def _side(target, side, local, sources, lines, primary, device, export, file_has
                 field("export", None, *export))
 
 
-def _capture(cut, target, raw, roster, *, page_external=None):
+def _capture_verified(cut, target, raw, roster, *, page_external=None, peer_ids=None):
     scope = target.scope
     documents = {k: project_host._bytes(cut.files.entry.parent, k, stamp)
                  for k, stamp in cut.stamps.items() if Path(k).suffix.lower() in (".esch2", ".epcb2")}
     report = pairs.summarize(scope, raw, target.uid, documents.items())["part_review"]
     _need(report["local_id"] == target.page_local)
-    page_export, board_export = _exports(target, raw, roster)
+    (page_export, board_export), peers, rows = _exports(target, raw, roster, peer_ids)
     sections = list(saved._sections(documents.items(), {scope.page: "SCH_PAGE", scope.document: "PCB"}))
+    if peer_ids is not None:
+        primary, = (section for section in sections if section[:2] == ("SCH_PAGE", scope.page))
+        _peer_page(primary, target, roster, rows)
 
     def one(side, doc, local, export):
         primary, = (s for s in sections if s[1] == doc)
@@ -168,8 +223,22 @@ def _capture(cut, target, raw, roster, *, page_external=None):
                      primary, device, export, sha256(documents[primary[2]]).hexdigest(),
                      page_external if side == "page" else None)
 
-    return Evidence(target, one("page", scope.page, target.page_local, page_export),
-                    one("board", scope.document, target.board_local, board_export))
+    return (Evidence(target, one("page", scope.page, target.page_local, page_export),
+                     one("board", scope.document, target.board_local, board_export)), peers)
+
+
+def _capture(cut, target, raw, roster, *, page_external=None):
+    return _capture_verified(cut, target, raw, roster, page_external=page_external)[0]
+
+
+def _capture_replacement(cut, target, raw, roster, history):
+    # Use the independent identity head, never a designator or row GUID in the
+    # client's export, to compare all peer values across adjacent captures.
+    bindings = history.bindings(target.head)
+    peer_ids = {row["native_id"]: row["persistent_id"] for row in bindings}
+    _need(len(peer_ids) == len(bindings) == len(set(peer_ids.values()))
+          and peer_ids.keys() == roster.keys() and peer_ids.get(target.uid) == target.persistent_id)
+    return _capture_verified(cut, target, raw, roster, peer_ids=peer_ids)
 
 
 def bind(host, history, target, *, current, read):

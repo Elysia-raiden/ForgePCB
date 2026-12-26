@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 from . import checkpoint_change as checkpoints, client_netlists, client_part, client_values
-from . import native_files, nets, project_host
+from . import native_files, nets, project_host, saved_symbol_pins as saved
 
 
 @dataclass(frozen=True)
@@ -168,27 +168,32 @@ def _inline_review(cuts, sides, plan):
     return {"differences": differences}
 
 
+def _attribute_cut(cut, evidence):
+    root = cut.files.entry.parent
+    page, = cut.files.pages
+    key = page.relative_to(root).as_posix()
+    raw = project_host._bytes(root, key, cut.stamps[key])
+    if sha256(raw).hexdigest() != evidence.page.sha256:
+        raise ValueError("原理图量值依据不符")
+    number = evidence.page.external.line
+    found = None
+    rest = sha256()
+    for n, row in enumerate(raw.splitlines(keepends=True), 1):
+        if n == number:
+            found = row
+        else:
+            rest.update(row)
+    return number, found, (key, rest.digest()), {name: h for name, h in cut.hashes.items() if name != key}
+
+
 def _attribute_review(cuts, sides, plan):
     differences, frames, others = [], [], []
     for cut, evidence, side in zip(cuts, sides, ("before", "after")):
-        root = cut.files.entry.parent
-        page, = cut.files.pages
-        key = page.relative_to(root).as_posix()
-        raw = project_host._bytes(root, key, cut.stamps[key])
-        if sha256(raw).hexdigest() != evidence.page.sha256:
-            raise ValueError("原理图量值依据不符")
-        number = evidence.page.external.line
-        found = None
-        rest = sha256()
-        for n, row in enumerate(raw.splitlines(keepends=True), 1):
-            if n == number:
-                found = row
-            else:
-                rest.update(row)
+        number, found, frame, other = _attribute_cut(cut, evidence)
         if found != getattr(plan, side) or number is not None and number != plan.line:
             differences.append(side + "_record")
-        frames.append((key, rest.digest()))
-        others.append({name: h for name, h in cut.hashes.items() if name != key})
+        frames.append(frame)
+        others.append(other)
     if frames[0] != frames[1]:
         differences.append("page_records")
     if others[0] != others[1]:
@@ -315,18 +320,25 @@ class _PageExternalBinding:
     protected_changes: tuple[str, ...]
 
 
-def _valid_sample(sample):
+def _valid_sample(sample, replacement):
     if type(sample) is not PageExternalSample or type(sample.authorization) is not PageExternalGrant:
         return False
     permitted = sample.authorization
     pair = permitted.pair
-    if not _valid(pair) or pair.inline is not None or pair.attribute is not None:
+    if not _valid(pair) or pair.inline is not None or (pair.attribute is not None) != replacement:
         return False
     for source, files, raw in ((permitted.before, pair.checkpoints.before, sample.before),
                                (permitted.after, pair.checkpoints.after, sample.after)):
         if (type(source) is not PageExternalSource or source.file not in {f.key for f in files.visible}
                 or type(raw) is not tuple or len(raw) != 3
                 or not all(type(b) is bytes and 0 < len(b) <= native_files._FILE_LIMIT for b in raw)):
+            return False
+    if replacement:
+        plan = pair.attribute
+        if plan.before is None or plan.after is None or permitted.before.file != permitted.after.file:
+            return False
+        ident = json.loads(plan.before.split(b"||", 1)[0])["id"]  # PageAttribute already validates both headers.
+        if permitted.before.record_id != ident or permitted.after.record_id != ident:
             return False
     return True
 
@@ -340,6 +352,19 @@ def bind_page_external(host, previous, before, after, *, sample):
     its original bytes on both sides of the checkpoint fence. There is no lease,
     effective value, event, write authorization or request-JSON operation.
     """
+    return _bind_joint(host, previous, before, after, sample, False, _external_comparison, None)
+
+
+def _external_comparison(cuts, grant, rosters, originals, pinned, files):
+    a, b = (client_values._capture(cut, target, raw, roster,
+                                   page_external=(source.file, source.record_id)).page.external
+            for cut, target, raw, roster, source in zip(cuts, (grant.before, grant.after), originals,
+                                                         rosters, (pinned.before, pinned.after)))
+    return _PageExternalBinding(a.state, b.state, a.declaration != b.declaration,
+                                a.origin != b.origin, a.line != b.line, tuple(files["protected_changes"]))
+
+
+def _bind_joint(host, previous, before, after, sample, replacement, inspect, stale):
     if type(host) is not project_host.ProjectHost or not callable(sample):
         raise ValueError("需要当前工程与联合原件持有者")
     pinned = originals = None
@@ -351,7 +376,7 @@ def bind_page_external(host, previous, before, after, *, sample):
             live = sample()
         except Exception:
             return None
-        if not _valid_sample(live):
+        if not _valid_sample(live, replacement):
             return None
         if pinned is None:
             pinned = live.authorization
@@ -370,7 +395,7 @@ def bind_page_external(host, previous, before, after, *, sample):
     def stop():
         nonlocal retired
         retired = True
-        return None
+        return stale
 
     def read():
         nonlocal reading, originals
@@ -382,18 +407,115 @@ def bind_page_external(host, previous, before, after, *, sample):
             if retained is None or not retained():
                 return stop()
             try:
-                a, b = (client_values._capture(cut, target, raw, roster,
-                                               page_external=(source.file, source.record_id)).page.external
-                        for cut, target, raw, roster, source in zip(cuts, (grant.before, grant.after), originals,
-                                                                     rosters, (pinned.before, pinned.after)))
+                result = inspect(cuts, grant, rosters, originals, pinned, files)
             except native_files._ERRORS + (IndexError,):
                 return stop()
             if not retained():
                 return stop()
-            return _PageExternalBinding(a.state, b.state, a.declaration != b.declaration,
-                                        a.origin != b.origin, a.line != b.line, tuple(files["protected_changes"]))
+            return result
         finally:
             originals = None
             reading = False
 
     return read
+
+
+@dataclass(frozen=True)
+class _ReplacementReview:
+    status: str
+    first_blocker: str | None = None
+    side: str | None = None
+    authorizes_write: bool = field(default=False, init=False)
+    actual_save: str = field(default="UNVERIFIED", init=False)
+    effective_value: str = field(default="UNVERIFIED", init=False)
+
+
+def _unverified_page(cut, target, raw, source):
+    """Diagnose only an exact, already scoped saved original; never select an owner."""
+    scope = target.scope
+    if tuple(sha256(part).hexdigest() for part in raw) != scope.hashes + (scope.page_reply_sha256,):
+        return "CLIENT_ORIGINAL_UNVERIFIED"
+    root = cut.files.entry.parent
+    try:
+        documents = ((key, project_host._bytes(root, key, stamp)) for key, stamp in cut.stamps.items()
+                     if Path(key).suffix.lower() in (".esch2", ".epcb2"))
+        page, = (part for part in saved._sections(documents, {scope.page: "SCH_PAGE", scope.document: "PCB"})
+                 if part[0:3] == ("SCH_PAGE", scope.page, source.file))
+        attributes = sum(h["type"] == "ATTR" and body and body.get("key") == "Value"
+                         and body.get("parentId") == target.page_local
+                         for _, h, body in saved._rows(page) if body)
+    except native_files._ERRORS + (IndexError,):
+        return "SAVED_ROW_OR_TICKET_UNVERIFIED"
+    return "DUPLICATE_EXTERNAL_VALUE" if attributes > 1 else "SAME_DOMAIN_REFERENCE_UNVERIFIED"
+
+
+def _replacement_comparison(cuts, grant, rosters, originals, pinned, files, histories):
+    frames, others, board_exports, peer_exports = [], [], [], []
+    for side, cut, target, roster, raw, source, history in zip(("before", "after"), cuts,
+            (grant.before, grant.after), rosters, originals, (pinned.before, pinned.after), histories):
+        try:
+            evidence, peers = client_values._capture_replacement(cut, target, raw, roster, history)
+        except native_files._ERRORS + (IndexError,):
+            return _ReplacementReview("UNKNOWN", _unverified_page(cut, target, raw, source), side)
+        if cut.files.pages[0].relative_to(cut.files.entry.parent).as_posix() != source.file:
+            return _ReplacementReview("UNKNOWN", "PAGE_SOURCE_UNVERIFIED", side)
+        if evidence.page.inline.state != "MISSING":
+            return _ReplacementReview("BLOCKED", "INLINE_VALUE_COEXISTS", side)
+        if evidence.page.external.state != "LITERAL":
+            return _ReplacementReview("UNKNOWN", "EXTERNAL_LITERAL_UNVERIFIED", side)
+        line, found, frame, other = _attribute_cut(cut, evidence)
+        expected = getattr(grant.attribute, side)
+        observed_head = json.loads(found.split(b"||", 1)[0], object_pairs_hook=nets.unique_object)
+        expected_head = json.loads(expected.split(b"||", 1)[0])
+        if observed_head.get("id") != source.record_id:
+            return _ReplacementReview("BLOCKED", "RECORD_ID_CHANGED", side)
+        ticket = observed_head.get("ticket")
+        if type(ticket) is not int or ticket < 1:
+            return _ReplacementReview("UNKNOWN", "RECORD_TICKET_UNVERIFIED", side)
+        if ticket != expected_head["ticket"]:
+            return _ReplacementReview("BLOCKED", "RECORD_TICKET_CHANGED", side)
+        if line != grant.attribute.line:
+            return _ReplacementReview("BLOCKED", "RECORD_LINE_MOVED", side)
+        if found != expected:
+            return _ReplacementReview("BLOCKED", "EXACT_RECORD_MISMATCH", side)
+        frames.append(frame)
+        others.append(other)
+        board_exports.append(evidence.board.export.declaration)
+        peer_exports.append(peers)
+    if frames[0] != frames[1]:
+        return _ReplacementReview("BLOCKED", "COLLATERAL_PAGE_CHANGE")
+    if files["protected_changes"]:
+        return _ReplacementReview("BLOCKED", "PROTECTED_FILE_CHANGED")
+    if others[0] != others[1]:
+        return _ReplacementReview("BLOCKED", "OTHER_FILE_CHANGED")
+    if board_exports[0] != board_exports[1]:
+        return _ReplacementReview("BLOCKED", "NON_TARGET_BOARD_REFERENCE_CHANGED")
+    before_peers, after_peers = peer_exports
+    if any(a.keys() != b.keys() for a, b in zip(before_peers, after_peers)):
+        return _ReplacementReview("UNKNOWN", "PEER_EXPORT_COVERAGE_UNVERIFIED")
+    # Compare each export across time. Equal schematic and board tables at a
+    # given version do not rule out their coordinated change from the parent.
+    for a, b, blocker in zip(before_peers, after_peers,
+                              ("PEER_SCHEMATIC_DECLARATION_CHANGED", "PEER_BOARD_DECLARATION_CHANGED")):
+        if a != b:
+            return _ReplacementReview("BLOCKED", blocker)
+    return _ReplacementReview("REFERENCE_ONLY")
+
+
+def bind_page_external_replacement(host, previous, before, after, *, sample):
+    """First blocker for an independently planned, existing external Value replacement.
+
+    Only an owner-injected joint PageExternalSample supplies the two exact plan
+    rows and retained client bytes. A reference match is not a write-ready
+    preflight, editor save, selected/effective value, or a new public operation.
+    """
+    stale = _ReplacementReview("UNKNOWN", "JOINT_SAMPLE_OR_CUT_UNVERIFIED")
+
+    def inspect(cuts, grant, rosters, originals, pinned, files):
+        return _replacement_comparison(cuts, grant, rosters, originals, pinned, files, (before, after))
+
+    try:
+        return _bind_joint(host, previous, before, after, sample, True, inspect, stale)
+    except native_files._ERRORS + (IndexError,):
+        blocked = _ReplacementReview("UNKNOWN", "PAIR_OR_PLAN_UNVERIFIED")
+        return lambda: blocked
