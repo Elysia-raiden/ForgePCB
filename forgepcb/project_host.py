@@ -615,7 +615,7 @@ class LogicalHost:
     """A separate pinned Workspace, not an inferred binding to any board."""
 
     def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None,
-                 fragment_authorize=None):
+                 fragment_authorize=None, port_review_authorize=None, port_location_observe=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
@@ -625,6 +625,8 @@ class LogicalHost:
         self._feedback_authorize = feedback_authorize
         self._renewal_authorize = renewal_authorize
         self._fragment_authorize = fragment_authorize
+        self._port_review_authorize = port_review_authorize
+        self._port_location_observe = port_location_observe
         self._fragment_selection = None
         self._fragment_page = None
         self.key = None
@@ -683,6 +685,86 @@ class LogicalHost:
             return dict(status="HOLD")
         return dict(status=page.status, observation_id=key, result=present(page),
                     engineering_approval=False)
+
+    def _port_location(self, msg):
+        import re
+
+        from . import port_external_source as external
+
+        fields = {"op", "observation_id", "target", "role", "external_endpoint", "constraint_kind"}
+        if (set(msg) not in (fields, fields | {"candidate"}) or not nf._label(msg["observation_id"])
+                or ("candidate" in msg and msg["candidate"] is None)):
+            raise ValueError("需要明确的板外位置选择")
+        selection = external.Selection(msg["target"], msg["role"], msg["external_endpoint"],
+                                       msg["constraint_kind"], msg.get("candidate"))
+        if not external._valid(selection):
+            raise ValueError("无效的板外位置选择")
+        key, service, pin, owner = self.key, self.service, self.pin, self._port_location_observe
+        if not key or msg["observation_id"] != key:
+            return {"status": "STALE"}
+        if not callable(owner):
+            return {"status": "HOLD"}
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._port_location_observe is owner)
+
+        sampled = None
+
+        def observe(workspace):
+            nonlocal sampled
+            if not current():
+                return None
+            view = owner(self, key, workspace)  # No selector or request fields reach the holder.
+            if (not current() or type(view) is not external.HostObservation
+                    or view.workspace is not workspace or type(view.cut) is not external.FactCut
+                    or view.cut.pin != pin):
+                return None
+            sampled = view
+            return view
+
+        result = external.read_location(service, selection, observe=observe)
+        if not current():
+            return {"status": "STALE"}
+        if result["state"] != "LOCATED" or sampled is None or not external._live(sampled):
+            return {"status": "HOLD"}
+        location = result["location"]
+        # The wire uses logical source identifiers, never filesystem paths.
+        labels = (location["source"]["reference"], location["source"]["revision"])
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", label)
+               or re.match(r"^[A-Za-z]:", label) for label in labels):
+            return {"status": "HOLD"}
+        return dict(status="LOCATED", observation_id=key, location=location, gaps=result["gaps"])
+
+    def _port_review(self, msg):
+        from .logical_port_review import read_port_review, valid_selection
+
+        if (set(msg) != {"op", "observation_id", "target", "mode"} or not nf._label(msg["observation_id"])
+                or not valid_selection(msg["target"], msg["mode"])):
+            raise ValueError("需要明确的只读端口和工况")
+        key, service, pin, owner = self.key, self.service, self.pin, self._port_review_authorize
+        if not key or msg["observation_id"] != key:
+            return {"status": "STALE"}
+        if not callable(owner):
+            return {"status": "HOLD"}
+        target, mode = msg["target"], msg["mode"]
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._port_review_authorize is owner)
+
+        def authorize(workspace, cut, requested, selected_mode):
+            if not current() or (requested, selected_mode) != (target, mode):
+                return None
+            grant = owner(self, key, workspace, cut, requested, selected_mode)
+            return grant if current() else None
+
+        result = read_port_review(service, target, mode, expected_pin=pin, authorize=authorize)
+        if not current():
+            return {"status": "STALE"}
+        if result is None:
+            return {"status": "HOLD"}
+        return dict(observation_id=key, target=target, mode=mode, **result)
 
     def _fragment_live(self, key, service, pin, owner):
         return (not self.closed and self.key == key and self.service is service
@@ -833,6 +915,10 @@ class LogicalHost:
                 fields += ("first_check_binding",)
             return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
                         logical={k: data[k] for k in fields}, engineering_approval=False)
+        if msg.get("op") == "port-location":
+            return self._port_location(msg)
+        if msg.get("op") == "port-review":
+            return self._port_review(msg)
         if msg.get("op") == "fragment-source-page":
             return self._fragment_page_request(msg)
         if msg.get("op") in ("fragment-sources", "read-fragment"):
