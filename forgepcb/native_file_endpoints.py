@@ -358,7 +358,7 @@ def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators):
     return result
 
 
-def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory, metadata):
+def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory, metadata, *, netlists):
     def stop(reason, location=None):
         return dict(state="UNVERIFIED", reason=reason), native_assembly_compare.unavailable(reason, location)
 
@@ -370,6 +370,12 @@ def _assembly_intent(snapshot, files, supplied, native, dual, pin_inventory, met
             or (supplied.revision, supplied.native_fingerprint) != (identity.revision, snapshot.observed_fingerprint)):
         return stop("assembly_intent_source_or_cut_unverified")
     known = [(item["source_id"], item["location"], item["sha256"]) for item in dual.get("sources", ())]
+    if dual.get("reason") == "netlist_sources_not_distinct":
+        # This rejection follows the original two-sided source and cut checks.
+        # Keep those descriptors only as exclusion evidence, not a public or
+        # usable dual-netlist result.
+        known.extend((side.source_id, side.location, side.expected_sha256)
+                     for side in (netlists.schematic, netlists.pcb))
     if type(pin_inventory) is PinInventoryInput:
         known.append((pin_inventory.source_id, pin_inventory.location, pin_inventory.expected_sha256))
     if any(supplied.source_id == name or supplied.location == where or supplied.expected_sha256 == checksum
@@ -603,6 +609,7 @@ def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, 
     native = _native_endpoints(snapshot, files, pin_inventory, metadata if assembly_intent is not None else None,
                                located_designators=located_designators)
     dual = _dual_netlists(snapshot, files, netlists, native, located_designators=located_designators)
-    intent, comparison = _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory, metadata)
+    intent, comparison = _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory, metadata,
+                                          netlists=netlists)
     return dict(native_endpoints=native, dual_netlist=dual, unverified=fixed_gaps,
                 assembly=assembly | {"intent": intent, "saved_comparison": comparison})
