@@ -178,6 +178,8 @@ class ProjectHost:
         self.manifest = sources
         self.parent_root = parent_root
         self.closed = False
+        self._observation_epoch = 0
+        self._declaration_operation = None
         self._retire()
 
     def _retire(self):
@@ -188,6 +190,7 @@ class ProjectHost:
         self._checkpoint_change = None
         self._checkpoint_review = None
         self._checkpoint_value = None
+        self._checkpoint_value_set = None
 
     def bind_checkpoint_review(self, previous, before, after, *, current):
         from .checkpoint_change import bind_review
@@ -205,6 +208,18 @@ class ProjectHost:
         from .native_value_readback import bind_checkpoint
 
         bind_checkpoint(self, sample, previous)
+
+    def prepare_checkpoint_value_set(self, previous, *, plan):
+        """Freeze a trusted local plan before the synthetic output root exists."""
+        from .protected_declarations import prepare
+
+        return prepare(self, previous, plan)
+
+    def bind_checkpoint_value_set(self, previous, *, operation, sample):
+        """Bind an independently linked, current joint sample, never a wire grant."""
+        from .protected_declarations import bind
+
+        bind(self, previous, operation, sample)
 
     def bind_checkpoint_change(self, previous, *, current):
         from .checkpoint_change import bind
@@ -390,6 +405,7 @@ class ProjectHost:
         return result, retained
 
     def _observe(self):
+        self._observation_epoch += 1
         self._retire()
         cut = _Cut.capture(self.root)
         report = nf.inspect(cut.files)
@@ -490,6 +506,19 @@ class ProjectHost:
                 return {"status": "STALE"}
             # Unlike the generic footer, this restricted view does not expose
             # a fingerprint that depends on the private page declaration.
+            return dict(answer, observation_id=key)
+        elif (msg.get("op") == "checkpoint-review" and msg.get("view") == "page_external_set"
+              and set(msg) == {"op", "observation_id", "document", "local_id", "view"}):
+            reader, cut, key = self._checkpoint_value_set, self.cut, self.key
+            if reader is None:
+                return {"status": "UNVERIFIED", "reason": "holder_unverified"}
+            answer, recheck = reader(msg["document"], msg["local_id"])
+            if (answer["status"] == "STALE" or self.cut is not cut or not cut.current()
+                    or (recheck is not None and not recheck()) or self.key != key or self.cut is not cut
+                    or self._checkpoint_value_set is not reader):
+                if self._checkpoint_value_set is reader:
+                    self._checkpoint_value_set = None
+                return {"status": "STALE"}
             return dict(answer, observation_id=key)
         elif msg.get("op") == "checkpoint-change" and set(msg) == {"op", "observation_id"}:
             if self._checkpoint_change is None:

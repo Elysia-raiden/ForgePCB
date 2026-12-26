@@ -206,6 +206,10 @@ def _page_projection(cut, anchor, evidence):
 
 def rebuild(anchor, held, *, cut=None):
     """Rebuild one side from its own pinned originals; no current session needed."""
+    return _rebuild(anchor, held, cut=cut)[0]
+
+
+def _rebuild(anchor, held, *, cut, collection=False):
     try:
         files = _shape(anchor, held)
         root = anchor.root
@@ -233,8 +237,14 @@ def rebuild(anchor, held, *, cut=None):
               and (anchor.parent_tail is None) == (target.parent is None), "lineage_unverified")
         roster = client_values._roster(native.history, target)
         _need(tuple(sorted(roster[target.uid][2].items())) == anchor.pins, "independent_pin_scope_unverified")
-        evidence = client_values._capture(cut, target, held.replies, roster,
-                                          page_external=(anchor.source.file, anchor.source.record_id))
+        if collection:
+            # L14 verifies that the same current roster owns both client exports
+            # and every peer page identity. The V2 row projection still checks
+            # the supplied member's exact external source below.
+            evidence, _ = client_values._capture_replacement(cut, target, held.replies, roster, native.history)
+        else:
+            evidence = client_values._capture(cut, target, held.replies, roster,
+                                              page_external=(anchor.source.file, anchor.source.record_id))
         state, literal, line, residual, row_fields, plain = _page_projection(cut, anchor, evidence)
         _need(cut.current() and nf._ident(root.lstat()) == anchor.root_entity, "cut_stale")
     except Gap:
@@ -253,7 +263,7 @@ def rebuild(anchor, held, *, cut=None):
             files=sorted(anchor.files), protected=anchor.protected,
             originals=anchor.original_pins, holder=anchor.original_holder)))
     return Site(packet, native, key, state, literal, line, anchor.source.record_id, residual, row_fields, plain,
-                tuple(sorted(cut.hashes.items())))
+                tuple(sorted(cut.hashes.items()))), evidence
 
 
 def decode(text, *, anchor=None, held=None, cut=None):
