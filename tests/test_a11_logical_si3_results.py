@@ -1,4 +1,5 @@
 """A11 hosted SI3 results: genuine A07 issued controls; no simulated verdict."""
+from contextlib import closing
 from dataclasses import asdict, replace
 from hashlib import sha256
 import os
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from forgepcb.configuration_service import ConfigurationService
 from forgepcb.logical_si3_results import Access, CheckScope, Cut, FullCheckInputs, RCWindow, read
 from forgepcb.project import digest
+from forgepcb.transactions import Workspace
 from a07_product_replay_fixture import A07Replay, RC, RC_CLOCK, scope
 
 
@@ -165,6 +167,47 @@ class A11RealSI3ResultsTests(TestCase):
                          ("UNVERIFIED", None, None, "timing_admission_revoked"))
         self.assertEqual((by_scope[rc_failed].verdict, by_scope[rc_passed].verdict), ("FAIL", "PASS"))
         self.assertEqual(self._stable(f), after_revoke)
+
+    def test_terminal_grant_cannot_publish_results_after_a_task_or_timing_change(self):
+        for change in ("task", "timing"):
+            with self.subTest(change=change), TemporaryDirectory() as directory:
+                f = A07Replay(self, Path(directory))
+                base = f.boot()
+                head, files = f.approve(base, f.original["complete_phases"][1])
+                f.open(head)
+                timing_grant, _ = f.issue_timing(head, files, "PASS")
+                jobs = {case: f.run(head, case, "PASS") for case in f.cases}
+                published = f.publish(head)
+                seal = f.seal(head)
+                tick = f.rc_tick
+                f.full(head, seal, files, jobs, code=0, cut=published["trusted_cut"])
+                authority = self._authority(f, head, tick, seal, files)
+                pin = head["pin"]
+                service = ConfigurationService.open(f.db, f.origin_file, expected_pin=pin)
+                current = read(service, expected_pin=pin, authorize=authority)
+                self.assertEqual((current.current.gate, len(current.rows)), ("READY", 3))
+                calls = []
+
+                def advance(store):
+                    access = authority(store)
+                    calls.append(store)
+                    if len(calls) == 3:
+                        if change == "timing":
+                            f.revoke_timing(timing_grant)
+                        else:
+                            with closing(sqlite3.connect(f.db)) as db:
+                                writer = Workspace(db, f.origin)
+                                before = writer.recover(expected=pin)
+                                task = before["task"]
+                                writer.replace_task(replace(task, generation=task.generation + 1), expected=pin)
+                                after = writer.recover()
+                                self.assertNotEqual(after["pin"], pin)
+                                self.assertEqual(after["checkpoint"], before["checkpoint"])
+                    return access
+
+                result = read(service, expected_pin=pin, authorize=advance)
+                self.assertEqual(len(calls), 3)
+                self._empty(result, "si3_storage_or_cut_moved")
 
     def test_actual_independent_timing_store_move_cannot_leave_workbench_overview_green(self):
         from forgepcb import circuit_full_check

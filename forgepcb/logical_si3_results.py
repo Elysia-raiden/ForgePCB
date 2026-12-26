@@ -542,6 +542,8 @@ def read(service: ConfigurationService, *, expected_pin, authorize=None, target=
         return _held("si3_authority_unavailable")
     try:
         with service._workspace() as workspace:
+            db = workspace._db
+            version, = db.execute("PRAGMA main.data_version").fetchone()
             grant = _authorized(workspace, authorize)
             if grant is None:
                 return _held("si3_authority_unavailable")
@@ -588,6 +590,17 @@ def read(service: ConfigurationService, *, expected_pin, authorize=None, target=
             view = _project(cut, plan, report, visible, grant.show_overall and target is None, proofs, timing_gap)
             if _authorized(workspace, authorize) != grant:
                 return _held("si3_authority_changed")
+            # The host can return the same grant after another connection
+            # advances the task or revokes timing. Check only identity and
+            # version witnesses here, never reopen business rows after grant.
+            if timing_boundary is not None and timing_gap is None:
+                trusted, initial_timing = timing_boundary
+                if _timing_mark(trusted) != initial_timing:
+                    return _held("si3_storage_or_cut_moved")
+            if (_stamp(service, grant.inputs) != initial or _anchor(service.origin_path) != cut.origin
+                    or workspace._db is not db or db.in_transaction
+                    or db.execute("PRAGMA main.data_version").fetchone() != (version,)):
+                return _held("si3_storage_or_cut_moved")
             return view
     except WorkspacePinMismatch:
         return _held("si3_workspace_pin_mismatch")
