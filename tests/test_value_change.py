@@ -2,6 +2,7 @@
 from contextlib import closing
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -229,6 +230,57 @@ class ChangeTests(TestCase):
 
         def switch():
             self.scope = replace(self.scope, inline=value_change.PageInline("1k", "4k"))
+            return self.right.raw
+
+        self.assertEqual(self.bind(second=switch)(), {"status": "STALE"})
+
+    def test_external_add_replace_remove_use_exact_records(self):
+        for before, after in ((None, "3k"), ("1k", "3k"), ("3k", None)):
+            self.prepare(dict(after=attr(before) if before else ""), dict(after=attr(after) if after else ""))
+            self.assertNotIn("attribute_review", self.bind()())
+            rows = [attr(v).replace("\n", os.linesep).encode() if v else None for v in (before, after)]
+            plan = value_change.PageAttribute(16, *rows)
+            self.scope = replace(self.scope, attribute=plan)
+            result = self.bind()()
+            self.assertEqual(result["attribute_review"], {"differences": []})
+            self.assertNotIn("3k", json.dumps(result))
+            self.assertNotIn("3k", repr(plan))
+            self.assertEqual(result["status"], "REFERENCE_ONLY")
+            self.assertFalse(result["authorizes_write"])
+
+    def test_external_value_cannot_hide_different_owner_or_collateral_edits(self):
+        plan = value_change.PageAttribute(16, None, attr("3k").replace("\n", os.linesep).encode())
+        for opts, expected in (
+                (dict(before=attr("3k")), ["after_record"]),
+                (dict(after=attr("3k", "another")), ["after_record"]),
+                (dict(after=attr(None)), ["after_record"]),
+                (dict(after=attr("3k").replace('"c"', '"elsewhere"')), ["after_record", "page_records"]),
+                (dict(after=attr("3k") + _line("ATTR", "name", key="Name", parentId="c", value="x"),
+                      board=_line("ATTR", "x", key="Name", parentId="placed", value="x")),
+                 ["page_records", "other_files"])):
+            with self.subTest(opts=opts):
+                self.prepare(right=opts)
+                self.scope = replace(self.scope, attribute=plan)
+                self.assertEqual(self.bind()()["attribute_review"]["differences"], expected)
+
+    def test_invalid_external_requirements_and_late_switch(self):
+        self.prepare(right=dict(after=attr("3k")))
+        one, three = attr("1k").encode(), attr("3k").encode()
+        for malformed in (three + three, three.replace(b'"Value"', b'"Name"'), attr(None).encode(),
+                          attr("3k", "new").encode(), three.replace(b'"ticket": 1', b'"ticket": 2'),
+                          three.replace(b'"3k"', b'"3k", "x": 100')):
+            with self.assertRaises(ValueError):
+                value_change.PageAttribute(16, one, malformed)
+        wrong = value_change.PageAttribute(16, None, three.replace(b'"c"', b'"other"'))
+        with self.assertRaises(ValueError):
+            self.bind(current=lambda: replace(self.scope, attribute=wrong))
+        plan = value_change.PageAttribute(16, None, three)
+        self.scope = replace(self.scope, attribute=plan)
+        with self.assertRaises(ValueError):
+            self.bind(current=lambda: replace(self.scope, inline=value_change.PageInline(None, "3k")))
+
+        def switch():
+            self.scope = replace(self.scope, attribute=replace(plan, line=17))
             return self.right.raw
 
         self.assertEqual(self.bind(second=switch)(), {"status": "STALE"})

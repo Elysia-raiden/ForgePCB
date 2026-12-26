@@ -4,12 +4,13 @@ The owner attests the mapping of checkpoint tokens to identity heads, both
 original pairs, their disclosure rights and the protected set in one sample.
 This is a handoff on a single trusted controller, not a lease or a commit.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from pathlib import Path
 
-from . import checkpoint_change as checkpoints, client_netlists, client_values, native_files, nets, project_host
+from . import checkpoint_change as checkpoints, client_netlists, client_part, client_values
+from . import native_files, nets, project_host
 
 
 @dataclass(frozen=True)
@@ -24,12 +25,56 @@ class PageInline:
             raise ValueError("需要明确且不同的原值和目标值，缺键与空值不能互换")
 
 
+def _attribute(raw):
+    if (type(raw) is not bytes or not 0 < len(raw) <= native_files._FILE_LIMIT
+            or len(raw.splitlines()) != 1):
+        raise ValueError("需要一行完整的预期属性")
+    record = raw.rstrip(b"\r\n")
+    header, body = record.split(b"||", 1)
+    if not body.endswith(b"|"):
+        raise ValueError("属性边界不明")
+    head = json.loads(header.decode("utf-8"), object_pairs_hook=nets.unique_object)
+    row = json.loads(body[:-1].decode("utf-8"), object_pairs_hook=nets.unique_object,
+                     parse_int=_number, parse_float=_number, parse_constant=client_netlists._invalid)
+    if (type(head) is not dict or head.keys() != {"id", "type", "ticket"} or head["type"] != "ATTR"
+            or not native_files._reference_key(head["id"]) or type(head["ticket"]) is not int or head["ticket"] < 1
+            or type(row) is not dict or row.get("key") != "Value"
+            or not native_files._reference_key(row.get("parentId")) or not native_files._label(row.get("value"))):
+        raise ValueError("需要直接附属于页实例的非空 Value 属性")
+    # The typed comparison keeps number spellings; the locality check needs native integers.
+    if not client_part._local_value_page(json.loads(body[:-1].decode("utf-8"))):
+        raise ValueError("不支持非局部属性")
+    value = row.pop("value")
+    return row["parentId"], value, (header, row, raw[len(record):])
+
+
+@dataclass(frozen=True)
+class PageAttribute:
+    """Exact physical ATTR records. A missing side means no row, not a null value."""
+    line: int
+    before: bytes | None = field(repr=False)
+    after: bytes | None = field(repr=False)
+    owner: str = field(init=False, repr=False)
+
+    def __post_init__(self):
+        rows = [_attribute(b) for b in (self.before, self.after) if b is not None]
+        if type(self.line) is not int or self.line < 1 or not rows:
+            raise ValueError("需指定行号和至少一份属性原件")
+        owner, value, protected = rows[0]
+        if len(rows) == 2:
+            _, new_value, new_protected = rows[1]
+            if value == new_value or protected != new_protected:
+                raise ValueError("计划只允许替换同一条属性的值")
+        object.__setattr__(self, "owner", owner)
+
+
 @dataclass(frozen=True)
 class Grant:
     checkpoints: checkpoints.Pair
     before: client_values.Target
     after: client_values.Target
     inline: PageInline | None = None
+    attribute: PageAttribute | None = None
 
 
 def _valid(grant):
@@ -39,6 +84,9 @@ def _valid(grant):
         return False
     pair = grant.checkpoints
     left, right = grant.before, grant.after
+    if grant.attribute is not None and (type(grant.attribute) is not PageAttribute
+                                        or grant.inline is not None or grant.attribute.owner != left.page_local):
+        return False
     for target, files, key in ((left, pair.before, pair.previous_id), (right, pair.after, pair.observation_id)):
         if (target.scope.observation_id != key or target.scope.fingerprint != files.anchor.fingerprint
                 or target.head.project_id != files.anchor.project_id):
@@ -120,6 +168,34 @@ def _inline_review(cuts, sides, plan):
     return {"differences": differences}
 
 
+def _attribute_review(cuts, sides, plan):
+    differences, frames, others = [], [], []
+    for cut, evidence, side in zip(cuts, sides, ("before", "after")):
+        root = cut.files.entry.parent
+        page, = cut.files.pages
+        key = page.relative_to(root).as_posix()
+        raw = project_host._bytes(root, key, cut.stamps[key])
+        if sha256(raw).hexdigest() != evidence.page.sha256:
+            raise ValueError("原理图量值依据不符")
+        number = evidence.page.external.line
+        found = None
+        rest = sha256()
+        for n, row in enumerate(raw.splitlines(keepends=True), 1):
+            if n == number:
+                found = row
+            else:
+                rest.update(row)
+        if found != getattr(plan, side) or number is not None and number != plan.line:
+            differences.append(side + "_record")
+        frames.append((key, rest.digest()))
+        others.append({name: h for name, h in cut.hashes.items() if name != key})
+    if frames[0] != frames[1]:
+        differences.append("page_records")
+    if others[0] != others[1]:
+        differences.append("other_files")
+    return {"differences": differences}
+
+
 def bind(host, previous, before, after, *, current, read_before, read_after):
     """Bind two histories to fresh callbacks without enabling a JSON operation.
 
@@ -179,11 +255,13 @@ def bind(host, previous, before, after, *, current, read_before, read_after):
                 except native_files._ERRORS + (IndexError,):
                     return {"status": "UNVERIFIED"} if retained() else stale()
             result = _delta(files, grant, *sides)
-            if grant.inline is not None:
-                try:
+            try:
+                if grant.inline is not None:
                     result["inline_review"] = _inline_review(cuts, sides, grant.inline)
-                except native_files._ERRORS + (IndexError,):
-                    return {"status": "UNVERIFIED"} if retained() else stale()
+                elif grant.attribute is not None:
+                    result["attribute_review"] = _attribute_review(cuts, sides, grant.attribute)
+            except native_files._ERRORS + (IndexError,):
+                return {"status": "UNVERIFIED"} if retained() else stale()
             return result if retained() else stale()
         finally:
             reading = False
