@@ -335,7 +335,7 @@ def project_saved_clearance(snapshot, *, raw, outline, rule, rule_gap):
             source, wanted = _source(evidence.get("clearance_rules"))
         except _ERRORS:
             return rule_stop("clearance_rules_independent_binding_required", file=location)
-        for descriptor in _competing_originals(evidence):
+        for descriptor in (*_competing_originals(evidence), evidence.get("copper_terminals")):
             try:
                 other_source, other_sha = _source(descriptor)
             except _ERRORS:
