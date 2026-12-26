@@ -1,0 +1,203 @@
+"""Owner-only declaration references for one flat paired export.
+
+The holder independently supplies the current ledger, target and full pair
+permission. These observations do not select a library, resolve an effective
+value, extend a grant, create native events or confer write permission.
+"""
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from . import client_netlists as pairs, native_files as nf, project_host, saved_symbol_pins as saved
+from .identity_history import Head, History, _head
+from .project import digest
+
+
+@dataclass(frozen=True)
+class Target:
+    scope: pairs.Scope
+    head: Head
+    parent: Head | None
+    uid: str
+    persistent_id: str
+    page_local: str
+    board_local: str
+    device: str
+    symbol: str
+
+    def __post_init__(self):
+        _head(self.head)
+        if self.parent is not None:
+            _head(self.parent)
+        if (type(self.scope) is not pairs.Scope or self.scope.page_reply_sha256 is None
+                or self.scope.project_id != self.head.project_id or self.scope.page == self.scope.document
+                or not nf._label(self.uid) or not nf._label(self.persistent_id)
+                or not all(map(nf._reference_key, (self.page_local, self.board_local, self.device, self.symbol)))):
+            raise ValueError("需要同工程的完整目标与页板依据")
+
+
+@dataclass(frozen=True)
+class Field:
+    state: str
+    line: int | None
+    origin: str
+    declaration: str
+
+
+@dataclass(frozen=True)
+class Side:
+    sha256: str
+    inline: Field
+    external: Field
+    definition: Field
+    export: Field
+
+
+@dataclass(frozen=True)
+class Evidence:
+    target: Target
+    page: Side
+    board: Side
+
+
+def _need(condition):
+    if not condition:
+        raise ValueError("量值声明与当前持久身份、原件或覆盖范围不符")
+
+
+def _roster(history, target):
+    _need(type(history) is History and type(target) is Target)
+    bindings = history.bindings(target.head)
+    selected, = (row for row in bindings if row["native_id"] == target.uid)
+    _need(selected["persistent_id"] == target.persistent_id)
+    observation = json.loads(history.dumps())["records"][-1]["observation"]
+    _need(observation["parent"] == (asdict(target.parent) if target.parent else None))
+    data = observation["snapshot"]
+    _need(set(data["pages"]) == {target.scope.page})
+    names = data["nets"]
+    _need(len(set(names.values())) == len(names) and all(map(nf._label, names.values())))
+    result = {}
+    for part in data["components"]:
+        _need(not part["instance"] and part["page_id"] == target.scope.page)
+        pins = part["pins"]
+        _need(all(pin["state"] == "connected" for pin in pins.values()))
+        result[part["native_id"]] = (part["ref"], part["package"],
+                                     {n: names[pin["net_id"]] for n, pin in pins.items()})
+    return result
+
+
+def _exports(target, raw, roster):
+    scope = target.scope
+    capture = json.loads(raw[2])["value"]  # already parsed strictly by pairs.summarize
+    for stamp in (capture["before"], capture["after"]):
+        _need(type(stamp["type"]) is int and stamp["type"] == 1)
+    rows = {r["uid"]: r for r in capture["rows"]}
+    _need(rows.keys() == roster.keys())
+    exports = []
+    for text in raw[:2]:
+        table, parts, props = pairs._read(text, scope.project_id)
+        _need(parts.keys() == roster.keys())
+        for uid, part in parts.items():
+            _need((part.ref, props[uid]["Footprint"], part.pins) == roster[uid]
+                  and rows[uid]["ref"] == part.ref and rows[uid]["device"]["uuid"] == props[uid]["Device"]
+                  and rows[uid]["footprint"]["uuid"] == props[uid]["Footprint"]
+                  and pairs._group(props[uid])[0] in ("MISSING", "NULL", "EMPTY"))
+        _need(props[target.uid]["Device"] == target.device)
+        key, = (k for k, row in table["components"].items() if row["props"]["Unique ID"] == target.uid)
+        _need(nf._label(key))
+        exports.append((key, props[target.uid]))
+    _need(exports[0][1]["Symbol"] == target.symbol)
+    return exports
+
+
+def _side(target, side, local, sources, lines, primary, device, export, file_hash):
+    _need("UNVERIFIED" not in sources.values())
+    document = primary[1]
+    instance = lines["component_line"]
+    external = sources.get("external_line")
+    definition = lines["device_meta_line"]
+    wanted = {instance, external, lines["device_attr_line"]}
+    found = {n: (h, b) for n, h, b in saved._rows(primary) if n in wanted}
+    header, body = found[instance]
+    _need(header["type"] == "COMPONENT" and header["id"] == local)
+    link, _ = found[lines["device_attr_line"]]
+    _need(nf._reference_key(link["id"]))
+    meta, = (b for n, h, b in saved._rows(device) if n == definition and h["type"] == "META")
+    definition_key = (link["id"], target.device, meta["source"], target.symbol, meta["attributes"]["Footprint"])
+
+    def field(kind, line, record, values):
+        # Location and row identity can change independently of the declaration.
+        root = ["value/1", target.head.project_id, target.persistent_id, side, kind]
+        origin = digest([root, document, local, record])
+        if values is None:
+            return Field("NO_ROW", None, origin, digest([root, "NO_ROW"]))
+        value = pairs._value(values)
+        return Field(value["state"], line, origin, digest([root, value]))
+
+    if external is None:
+        _need(sources["external"] == "NO_ROW")
+        attr = field("external", None, None, None)
+    else:
+        head, row = found[external]
+        _need(head["type"] == "ATTR" and nf._reference_key(head["id"])
+              and row["parentId"] == local and row["key"] == "Value")
+        attr = field("external", external, head["id"], {"Value": row["value"]} if "value" in row else {})
+    return Side(file_hash, field("inline", instance, local, body.get("attrs", {})), attr,
+                field("definition", definition, definition_key, meta["attributes"]),
+                field("export", None, *export))
+
+
+def _capture(cut, target, raw, roster):
+    scope = target.scope
+    documents = {k: project_host._bytes(cut.files.entry.parent, k, stamp)
+                 for k, stamp in cut.stamps.items() if Path(k).suffix.lower() in (".esch2", ".epcb2")}
+    report = pairs.summarize(scope, raw, target.uid, documents.items())["part_review"]
+    _need(report["local_id"] == target.page_local)
+    page_export, board_export = _exports(target, raw, roster)
+    sections = list(saved._sections(documents.items(), {scope.page: "SCH_PAGE", scope.document: "PCB"}))
+
+    def one(side, doc, local, export):
+        primary, = (s for s in sections if s[1] == doc)
+        device, = (s for s in sections if s[0] == "DEVICE" and s[1] == target.device and s[2] == primary[2])
+        return _side(target, side, local, report["value_sources"][side], report["device_references"][side],
+                     primary, device, export, sha256(documents[primary[2]]).hexdigest())
+
+    return Evidence(target, one("page", scope.page, target.page_local, page_export),
+                    one("board", scope.document, target.board_local, board_export))
+
+
+def bind(host, history, target, *, current, read):
+    """Register the ordinary pair and return a private reader for this cut only.
+
+    current() attests both the original pair permission and the entire Target.
+    The returned callable yields None on loss of evidence or authority. It is
+    not an operation available to request JSON, even to a client holding a UID.
+    """
+    roster = _roster(history, target)
+    _need(callable(current) and callable(read))
+
+    def grant():
+        live = current()
+        return target.scope if type(live) is Target and live == target else None
+
+    host.bind_client_netlists(target.scope, current=grant, read=read)
+    link = host._client_nets
+    cut = host.cut
+
+    def capture(scope, raw):
+        _need(scope == target.scope)
+        return {"evidence": _capture(cut, target, raw, roster)}
+
+    def observe():
+        if host._client_nets is not link or host.cut is not cut:
+            return None
+        result, retained = host._client_report(target.scope.document, lambda: host._client_nets, capture)
+        if retained is None or not retained():
+            # A failed sample retires this grant, never a replacement session.
+            if host._client_nets is link and host.cut is cut:
+                host._retire()
+            return None
+        return result.get("evidence")
+
+    return observe
