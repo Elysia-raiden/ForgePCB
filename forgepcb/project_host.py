@@ -187,11 +187,24 @@ class ProjectHost:
         self._client_nets = self._client_pin_key = self._client_pin_capture = None
         self._checkpoint_change = None
         self._checkpoint_review = None
+        self._checkpoint_value = None
 
     def bind_checkpoint_review(self, previous, before, after, *, current):
         from .checkpoint_change import bind_review
 
         bind_review(self, previous, before, after, current)
+
+    def bind_checkpoint_value_v2(self, *, sample):
+        """Install a synthetic, owner-only declaration reader, never a wire grant."""
+        from .native_value_readback import bind_checkpoint
+
+        bind_checkpoint(self, sample)
+
+    def bind_checkpoint_value_pair_v2(self, previous, *, sample):
+        """Install one joint before/after holder on the same read-only view."""
+        from .native_value_readback import bind_checkpoint
+
+        bind_checkpoint(self, sample, previous)
 
     def bind_checkpoint_change(self, previous, *, current):
         from .checkpoint_change import bind
@@ -463,6 +476,21 @@ class ProjectHost:
                 answer = dict(status="UNVERIFIED")
             else:
                 answer, recheck = self._checkpoint_review(msg["document"], msg["local_id"])
+        elif (msg.get("op") == "checkpoint-review" and msg.get("view") == "page_external_v2"
+              and set(msg) == {"op", "observation_id", "document", "local_id", "view"}):
+            reader, cut, key = self._checkpoint_value, self.cut, self.key
+            if reader is None:
+                return {"status": "UNVERIFIED", "reason": "holder_unverified"}
+            answer, recheck = reader(msg["document"], msg["local_id"])
+            if (answer["status"] == "STALE" or self.cut is not cut or not cut.current()
+                    or (recheck is not None and not recheck()) or self.key != key or self.cut is not cut
+                    or self._checkpoint_value is not reader):
+                if self._checkpoint_value is reader:
+                    self._checkpoint_value = None
+                return {"status": "STALE"}
+            # Unlike the generic footer, this restricted view does not expose
+            # a fingerprint that depends on the private page declaration.
+            return dict(answer, observation_id=key)
         elif msg.get("op") == "checkpoint-change" and set(msg) == {"op", "observation_id"}:
             if self._checkpoint_change is None:
                 answer = dict(status="UNVERIFIED")
