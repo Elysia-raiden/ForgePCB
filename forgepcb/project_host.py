@@ -615,7 +615,8 @@ class LogicalHost:
     """A separate pinned Workspace, not an inferred binding to any board."""
 
     def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None,
-                 fragment_authorize=None, port_review_authorize=None, port_location_observe=None):
+                 fragment_authorize=None, port_review_authorize=None, port_location_observe=None,
+                 port_candidate_authorize=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
@@ -627,6 +628,7 @@ class LogicalHost:
         self._fragment_authorize = fragment_authorize
         self._port_review_authorize = port_review_authorize
         self._port_location_observe = port_location_observe
+        self._port_candidate_authorize = port_candidate_authorize
         self._fragment_selection = None
         self._fragment_page = None
         self.key = None
@@ -685,6 +687,55 @@ class LogicalHost:
             return dict(status="HOLD")
         return dict(status=page.status, observation_id=key, result=present(page),
                     engineering_approval=False)
+
+    def _port_candidate(self, msg):
+        from . import port_candidate_resume as resume
+        from .logical_object_facts import FactCut
+        from .port_candidate_dependencies import CandidateAccess, CandidateScope, _valid_selection
+
+        initial = msg["op"] == "port-candidate-initial"
+        fields = {"target", "candidate"} if initial else {"target", "candidate", "since"}
+        if (set(msg) != fields | {"op", "observation_id"} or not nf._label(msg["observation_id"])
+                or not _valid_selection(msg["target"], msg["candidate"])
+                or (not initial and type(msg["since"]) is not dict)):
+            raise ValueError("需要明确的端口候选只读请求")
+        key, service, pin, owner = self.key, self.service, self.pin, self._port_candidate_authorize
+        if not key or msg["observation_id"] != key:
+            return {"status": "STALE"}
+        if not callable(owner):
+            return {"status": "HOLD"}
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._port_candidate_authorize is owner)
+
+        sampled = None
+
+        def authorize(workspace):
+            nonlocal sampled
+            if not current():
+                return None
+            access = owner(self, key, workspace)  # No selector or historical cursor reaches the holder.
+            if (not current() or type(access) is not resume.ResumeAccess
+                    or type(access.candidate) is not CandidateAccess):
+                return None
+            grant = access.candidate
+            if (grant.workspace is not workspace or type(grant.scope) is not CandidateScope
+                    or type(grant.scope.cut) is not FactCut or grant.scope.cut.pin != pin):
+                return None
+            sampled = access
+            return access
+
+        reader = resume.read_initial if initial else resume.read
+        result = reader(service, {field: msg[field] for field in fields}, authorize=authorize)
+        if not current():
+            return {"status": "STALE"}
+        state = result["state"]
+        if state not in ("BASELINE", "CONTEXT"):
+            return {"status": "REBUILD" if state == "REBUILD" else "HOLD"}
+        if sampled is None or resume._lifetime(sampled) is not None:
+            return {"status": "HOLD"}
+        return dict(status=state, observation_id=key, result=result)
 
     def _port_location(self, msg):
         import re
@@ -915,6 +966,8 @@ class LogicalHost:
                 fields += ("first_check_binding",)
             return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
                         logical={k: data[k] for k in fields}, engineering_approval=False)
+        if msg.get("op") in ("port-candidate-initial", "port-candidate-resume"):
+            return self._port_candidate(msg)
         if msg.get("op") == "port-location":
             return self._port_location(msg)
         if msg.get("op") == "port-review":
