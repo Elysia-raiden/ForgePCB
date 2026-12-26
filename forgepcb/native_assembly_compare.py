@@ -169,6 +169,11 @@ def compare(declared, native, metadata, *, locator, pcb_locator, fingerprint):
             fields["uid"] = _field("MATCH", uid, uid, locator=loc_saved)
             if ref != current["designator"]:
                 add("MISMATCH", "saved_object_designator_mismatch", "uid", path + "/id", loc_saved)
+            elif disposition["state"] == "DECLARED_ONLY" and part.keys() & {
+                    "state", "installation", "assembly", "dnp"}:
+                # The explicit item is not the only declaration for this part.
+                disposition = dict(state="UNVERIFIED", locator=item_path)
+                add("UNVERIFIED", "assembly_disposition_unverified", "disposition", path, item_path)
             pins = part.get("pins")
             file_pins = {p["number"]: p["pad_net_source"]["locator"] for p in current["pins"]}
             if type(pins) is not dict or not pins or not all(_text(number) for number in pins):
