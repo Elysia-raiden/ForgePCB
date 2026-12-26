@@ -614,7 +614,8 @@ class ProjectHost:
 class LogicalHost:
     """A separate pinned Workspace, not an inferred binding to any board."""
 
-    def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None):
+    def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None,
+                 fragment_authorize=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
@@ -623,6 +624,8 @@ class LogicalHost:
         self.pin = pin
         self._feedback_authorize = feedback_authorize
         self._renewal_authorize = renewal_authorize
+        self._fragment_authorize = fragment_authorize
+        self._fragment_selection = None
         self.key = None
         self.closed = False
 
@@ -680,14 +683,99 @@ class LogicalHost:
         return dict(status=page.status, observation_id=key, result=present(page),
                     engineering_approval=False)
 
+    def _fragment_live(self, key, service, pin, owner):
+        return (not self.closed and self.key == key and self.service is service
+                and self.pin == pin and self._fragment_authorize is owner)
+
+    def _fragment_sources(self, target):
+        from .logical_object_facts import read_facts
+
+        self._fragment_selection = None
+        key, service, pin, owner = self.key, self.service, self.pin, self._fragment_authorize
+        if not callable(owner):
+            return {"status": "HOLD"}
+        page = read_facts(service, target, expected_pin=pin)
+        if not self._fragment_live(key, service, pin, owner):
+            return {"status": "STALE"}
+        if (page.status not in ("OK", "PARTIAL") or page.cut is None or page.target != target
+                or page.cut.pin != pin or page.next_page is not None):
+            return {"status": "HOLD"}
+        ids = tuple(row.id for row in page.items if row.kind == "source" and row.subject == target
+                    and dict(row.fields).get("basis") == "registered_task_source")
+        if not ids:
+            return {"status": "HOLD"}
+        # Only the presented choice is retained, never an OriginalGrant or bytes.
+        self._fragment_selection = key, service, pin, owner, page.cut, target, ids
+        return dict(status="SELECTED", observation_id=key, source_ids=ids)
+
+    def _read_fragment(self, target, source_id, first_line, last_line):
+        from .logical_object_facts import FragmentAccess, read_fragment
+        from base64 import b64encode
+
+        selection = self._fragment_selection
+        if selection is None:
+            return {"status": "HOLD"}
+        key, service, pin, owner, selected_cut, selected_target, ids = selection
+
+        def current():
+            return self._fragment_selection is selection and self._fragment_live(key, service, pin, owner)
+
+        if not current():
+            self._fragment_selection = None
+            return {"status": "HOLD"}
+        if target != selected_target or source_id not in ids:
+            return {"status": "HOLD"}
+
+        def authorize(workspace, cut, requested, selected):
+            if not current() or (cut, requested, selected) != (selected_cut, target, source_id):
+                return None
+            grant = owner(self, key, workspace, cut, requested, selected)
+            if (not current() or type(grant) is not FragmentAccess
+                    or grant.workspace is not workspace or grant.cut is not cut):
+                return None
+            return grant
+
+        result = read_fragment(service, target, expected_pin=pin, source_id=source_id,
+                               first_line=first_line, last_line=last_line, authorize=authorize)
+        if not current():
+            if self._fragment_selection is selection:
+                self._fragment_selection = None
+            return {"status": "STALE"}
+        if result.status != "AVAILABLE" or type(result.content) is not bytes:
+            self._fragment_selection = None
+            return {"status": "HOLD"}
+        return dict(status="AVAILABLE", observation_id=key, content_base64=b64encode(result.content).decode("ascii"))
+
+    def _fragment_request(self, msg):
+        from .logical_object_facts import _MAX_FRAGMENT_LINES, _sha, _target
+
+        fields = {"op", "observation_id", "target"}
+        op = msg["op"]
+        if op == "read-fragment":
+            fields.update(("source_id", "first_line", "last_line"))
+        if set(msg) != fields or not nf._label(msg["observation_id"]) or not _target(msg["target"]):
+            raise ValueError("无效的受限片段请求")
+        if op == "read-fragment" and not (
+                _sha(msg["source_id"]) and type(msg["first_line"]) is int and type(msg["last_line"]) is int
+                and 0 < msg["first_line"] <= msg["last_line"]
+                and msg["last_line"] - msg["first_line"] + 1 <= _MAX_FRAGMENT_LINES):
+            raise ValueError("无效的受限片段行范围")
+        if not self.key or msg["observation_id"] != self.key:
+            return {"status": "STALE"}
+        if op == "fragment-sources":
+            return self._fragment_sources(msg["target"])
+        return self._read_fragment(msg["target"], msg["source_id"], msg["first_line"], msg["last_line"])
+
     def request(self, msg):
         if self.closed or msg == {"op": "close"}:
             self.closed, self.key = True, None
+            self._fragment_selection = None
             return dict(status="CLOSED")
         if type(msg) is not dict:
             raise ValueError("请求须为对象")
         if msg == {"op": "observe"}:
             self.key = None
+            self._fragment_selection = None
             data = self.service.show(expected_pin=self.pin)
             self.key = secrets.token_hex(16)
             fields = ("project_id", "revision", "generation", "configuration_status", "workspace_blockers")
@@ -695,6 +783,8 @@ class LogicalHost:
                 fields += ("first_check_binding",)
             return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
                         logical={k: data[k] for k in fields}, engineering_approval=False)
+        if msg.get("op") in ("fragment-sources", "read-fragment"):
+            return self._fragment_request(msg)
         if not self.key or msg.get("observation_id") != self.key:
             return dict(status="STALE")
         if msg.get("op") == "renewal" and set(msg) == {"op", "observation_id", "changes"}:
