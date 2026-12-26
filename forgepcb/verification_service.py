@@ -19,7 +19,8 @@ from secrets import token_hex
 import sqlite3
 
 from . import circuit_evidence, rule_inputs
-from .context_ledger import Ledger
+from .context_budget import _hex, _label
+from .context_ledger import ClaimPool, ClaimRefused, Ledger
 from .events import EventLog
 from .placement_watch import PlacementUnavailable, PlacementWatch
 from .project import canonical, digest
@@ -191,6 +192,69 @@ def _unsettled_claim(usage, identity):
                for row in usage["rows"])
 
 
+@dataclass(frozen=True)
+class ClaimTerminal:
+    """Separate control-end evidence of the predecessor's business ending."""
+    operation: str
+    response_hash: str
+    source: Source
+
+    def __post_init__(self):
+        if not _hex(self.operation) or not _hex(self.response_hash) or type(self.source) is not Source:
+            raise ValueError("an independent terminal witness is required")
+
+
+@dataclass(frozen=True)
+class ClaimGrant:
+    """An independently approved ordinary action, never a job ID or wire flag."""
+    domain: str
+    check_id: str
+    scope: str
+    version: str
+    input_hash: str
+    execution: str
+    source: Source
+    kind: str = "first"
+    previous: str | None = None
+    terminal: ClaimTerminal | None = None
+
+    def __post_init__(self):
+        _label(self.domain, self.check_id, self.scope, self.version)
+        if (self.domain not in {"native", "logical"} or not _hex(self.input_hash)
+                or not _hex(self.execution) or type(self.source) is not Source
+                or type(self.kind) is not str
+                or self.kind not in {"first", "new", "retry", "recheck"}):
+            raise ValueError("invalid ordinary claim grant")
+        if self.kind == "first":
+            if self.previous is not None or self.terminal is not None:
+                raise ValueError("first claims have no predecessor")
+        elif not _hex(self.previous):
+            raise ValueError("a new action needs the exact predecessor")
+        if self.kind == "recheck":
+            if type(self.terminal) is not ClaimTerminal or self.terminal.operation != self.previous:
+                raise ValueError("recheck requires independent terminal evidence for its predecessor")
+        elif self.terminal is not None:
+            raise ValueError("terminal evidence does not authorize this action kind")
+
+
+@dataclass(frozen=True)
+class ClaimAuthority:
+    """One control-side cut; never composed from a submitted Request."""
+    pool: ClaimPool
+    pin: str
+    task_hash: str
+    scene: str
+    grants: tuple[ClaimGrant, ...]
+
+    def __post_init__(self):
+        _label(self.scene)
+        if (type(self.pool) is not ClaimPool or not _hex(self.pin) or not _hex(self.task_hash)
+                or type(self.grants) is not tuple or any(type(g) is not ClaimGrant for g in self.grants)):
+            raise ValueError("ordinary authority requires a current independent cut")
+        if len({(g.domain, g.check_id, g.scope) for g in self.grants}) != len(self.grants):
+            raise ValueError("ambiguous claim grants in one cut")
+
+
 class ConfiguredClaimRefused(ValueError):
     """The explicit configured candidate was denied before attempting a reserve."""
 
@@ -233,11 +297,20 @@ class _StagedBasis:
 class ContinuousVerification:
     def __init__(self, workspace, rules, policies, ledger, observe_scene, *,
                  observe_runtime=None, exceptions=(), expected=None, _configuration=False,
-                 saved_placement=None):
+                 saved_placement=None, ordinary_authority=None):
         if not isinstance(workspace, Workspace) or type(ledger) is not Ledger or not callable(observe_scene):
             raise ValueError("需要工程、预算池与独立现场读回")
         if observe_runtime is not None and not callable(observe_runtime):
             raise ValueError("运行端读回须为本地可调用对象")
+        if ordinary_authority is not None and (not callable(ordinary_authority) or ledger.claim_pool is None):
+            raise ValueError("ordinary authority requires an explicitly created claim pool")
+        if ledger.claim_pool is not None and (_configuration or saved_placement is not None
+                                             or type(workspace) is not Workspace):
+            raise ValueError("versioned claim pools are ordinary-only")
+        self._ordinary_authority = ordinary_authority
+        self._claim_status = {"status": "NO_TASK", "reason": "not_attempted"}
+        self._ordinary_retries = {}
+        self._ordinary_issued = {}
         if saved_placement is not None:
             if (type(saved_placement) is not PlacementWatch or type(workspace) is not Workspace
                     or _configuration or exceptions):
@@ -279,6 +352,11 @@ class ContinuousVerification:
         """Use only the verified current Workspace configuration for logical dispatch."""
         return cls(workspace, (), {}, ledger, observe_scene, observe_runtime=observe_runtime,
                    expected=expected, _configuration=True)
+
+    @property
+    def claim_status(self):
+        """Last ordinary attempt, without work IDs, values, pool pins or paths."""
+        return dict(self._claim_status)
 
     @property
     def configuration_bound(self):
@@ -364,14 +442,18 @@ class ContinuousVerification:
     def _policy(self, row):
         return self._policies.get(row["check_id"], Policy("unassigned", 0, 0, None))
 
-    def _runtime(self, snapshot, data, row, *, policy=None):
+    def _runtime(self, snapshot, data, row, *, policy=None, claim_basis=False):
+        def no_models():
+            empty = (None, ())
+            return (*empty, digest(["forgepcb.ordinary-runtime/2", []])) if claim_basis else empty
+
         if snapshot.snapshot_kind != "logical":
-            return None, ()
+            return no_models()
         roots = (*row["required_inputs"], row["object_id"])
         model_ids = tuple(sorted(key[6:] for key in _closure(snapshot, roots)
                                  if key.startswith("model/")))
         if not model_ids:
-            return None, ()
+            return no_models()
         scope = RuntimeScope(snapshot.project_id, snapshot.snapshot_kind, row["mode"], row["check_id"],
                              row["scope"], row["validator_version"], (policy or self._policy(row)).owner, model_ids)
         expected = {m.id: m for m in data.models}
@@ -414,7 +496,14 @@ class ContinuousVerification:
                 why = reason or _model_gap(model.source, models.get(model_id))
             if why:
                 gaps.append(("model/" + model_id, why))
-        return epoch, tuple(gaps)
+        result = epoch, tuple(gaps)
+        if not claim_basis:
+            return result
+        # Stable actual material, not this process's runtime ordinal or an
+        # assertion from the request. No material leaves this typed authority.
+        basis = (None if gaps else digest(["forgepcb.ordinary-runtime/2",
+                                            [asdict(models[key]) for key in model_ids]]))
+        return (*result, basis)
 
     def _schedule_one(self, domain, data, plan, row, *, reuse=False):
         q = self._queues[domain]
@@ -647,6 +736,11 @@ class ContinuousVerification:
             raise ValueError("只能重试当前请求")
         job = q.request(old.request, retry=True)
         self._owners[job.job_id] = q
+        if self._ledger.claim_pool is not None and job_id in self._claim_boundaries:
+            # A live controller's actually returned ticket, not a rediscovered
+            # job, bare ID, or reconstruction of another controller's claim.
+            self._ordinary_retries.pop(job_id, None)
+            self._ordinary_retries[job.job_id] = digest(job_id)
         self._budget()
         return q.get(job.job_id)
 
@@ -746,7 +840,175 @@ class ContinuousVerification:
         """交付 (job_id, 规范文本) 或 None；先用 R10c 持久预留累计上限。"""
         return self._claim(constraint=constraint, confirm_reserve=confirm_reserve)
 
+    def _ordinary_right(self):
+        try:
+            right = None if self._ordinary_authority is None else self._ordinary_authority()
+        except Exception:
+            return None
+        if (type(right) is not ClaimAuthority or right.pool != self._ledger.claim_pool
+                or right.pool.origin != self._workspace.origin):
+            return None
+        return right
+
+    def _ordinary_cut(self, authority):
+        # Read the actual Workspace tail and scene again, outside the ledger
+        # writer. A source which has moved cannot silently retarget this action.
+        try:
+            state, scene = self._read(authority.pin)
+        except Exception:
+            # A bound observation provider may be temporarily unavailable.
+            # The action cannot use a previously observed cut as authority.
+            return False
+        return (not state["blockers"] and digest(asdict(state["task"])) == authority.task_hash
+                and scene == authority.scene and self._ordinary_right() == authority)
+
+    def _ordinary_outcome(self, status, reason):
+        self._claim_status = dict(status=status, reason=reason)
+
+    def _ordinary_retry_chain(self, job_id, previous):
+        if self._ordinary_retries.get(job_id) != previous:
+            return ()
+        path = []
+        seen = set()
+        while previous is not None:
+            if previous in seen or previous not in self._ordinary_issued:
+                return ()
+            path.append(previous)
+            seen.add(previous)
+            previous = self._ordinary_issued[previous]
+        return tuple(path)
+
+    def _claim_ordinary(self):
+        authority = self._ordinary_right()
+        if authority is None:
+            return self._ordinary_outcome("AUTHORITY", "current_authority_unavailable")
+        try:
+            self.sync(expected=authority.pin)
+            if not self._ordinary_cut(authority):
+                return self._ordinary_outcome("AUTHORITY", "current_cut_unverified")
+        except Exception:
+            return self._ordinary_outcome("AUTHORITY", "current_cut_unverified")
+
+        candidates = sorted(self._active_jobs(), key=lambda pair: (-pair[0].request.priority, pair[0].request.key))
+        reasons = []
+        for job, activation in candidates:
+            if job.state != "QUEUED" and job.reason != "budget_reservation_denied":
+                if job.state == "WAITING":
+                    reasons.append(("AUTHORITY", "inputs_or_execution_unverified"))
+                continue
+            req = job.request
+            domain = req.binding.snapshot.snapshot_kind
+            gate = (domain, req.binding.check_id, req.binding.scope)
+            grant = next((g for g in authority.grants if (g.domain, g.check_id, g.scope) == gate), None)
+            if grant is None or (grant.version, grant.input_hash) != (req.binding.checker_version, req.input_hash):
+                reasons.append(("AUTHORITY", "current_obligation_not_granted"))
+                continue
+            data = self._version["inputs"][domain]
+            epoch, missing, execution = self._runtime(req.binding.snapshot, data, activation, claim_basis=True)
+            if missing or epoch != req.runtime_epoch or execution != grant.execution:
+                reasons.append(("AUTHORITY", "actual_execution_unverified"))
+                continue
+            retry_chain = ()
+            if grant.kind == "retry":
+                retry_chain = self._ordinary_retry_chain(job.job_id, grant.previous)
+                if not retry_chain:
+                    reasons.append(("AUTHORITY", "live_retry_not_verified"))
+                    continue
+
+            # The held Workspace origin identifies this task chain. Stable
+            # scope includes the actual compiled domain/rule/target and input;
+            # current task version/policy are evidence for this authorization,
+            # not a new slot whenever a local job is rebuilt.
+            slot = digest(["forgepcb.ordinary-slot/2", authority.pool.identity, authority.pool.origin, gate])
+            basis = digest(["forgepcb.ordinary-basis/2", slot, grant.version, grant.input_hash,
+                            authority.scene, execution])
+            payload = _payload(job, data, activation=activation)
+            row = dict(operation=digest(job.job_id), role="verification", **_claim_identity(req),
+                       page_hash=digest(payload), wire_bytes=len(payload.encode()),
+                       input_tokens=None, upper_bound=req.estimate_micros)
+            proof = digest(["forgepcb.ordinary-grant/2", authority.pin, authority.task_hash, asdict(grant),
+                            row["policy_hash"]])
+            accepted = False
+            for attempt in range(2):  # Only a known pre-insert checkpoint conflict can retry.
+                try:
+                    if not self._ordinary_cut(authority):
+                        return self._ordinary_outcome("AUTHORITY", "current_cut_unverified")
+                    used = self._ledger.audit()
+                    self._ledger._reserve_claim(row, slot=slot, basis=basis, kind=grant.kind,
+                        previous=grant.previous, authority=proof,
+                        terminal=grant.terminal.response_hash if grant.terminal is not None else None,
+                        expected=used["checkpoint"], live_retry_chain=retry_chain)
+                except ClaimRefused as refusal:
+                    if refusal.reason == "ledger_changed":
+                        if attempt == 1:
+                            reasons.append(("RECONCILE", refusal.reason))
+                        continue
+                    kind = "BUDGET" if refusal.reason == "budget_reservation_denied" else "RECONCILE"
+                    reasons.append((kind, refusal.reason))
+                    break
+                except Exception:
+                    # A commit may already have landed. Do not retry this
+                    # or switch to another candidate on an ambiguous failure.
+                    return self._ordinary_outcome("RECONCILE", "reservation_unverified")
+                else:
+                    accepted = True
+                    break
+            if not accepted:
+                continue
+
+            try:
+                # A stored amount is not a ticket. Check the actual cut and
+                # current execution again after commit, when locks are clear.
+                epoch, missing, execution = self._runtime(req.binding.snapshot, data, activation, claim_basis=True)
+                booked = self._ledger.audit()
+                if (missing or epoch != req.runtime_epoch or execution != grant.execution
+                        or not any(a["operation"] == row["operation"] and a["authority"] == proof
+                                   for a in booked["actions"])
+                        or not any(a["operation"] == row["operation"] and a["state"] == "RESERVED"
+                                   for a in booked["rows"])
+                        or not self._ordinary_cut(authority)):
+                    return self._ordinary_outcome("RECONCILE", "committed_without_delivery")
+            except (ValueError, sqlite3.Error, OverflowError, OSError):
+                return self._ordinary_outcome("RECONCILE", "committed_without_delivery")
+            q = self._owners[job.job_id]
+            generation = self._version["task"].generation
+            issued = None
+            try:
+                # Callbacks and the ledger transaction have finished. Tie
+                # local publication to the actual Workspace cut, not the
+                # earlier sample taken before scene/authority checks.
+                with self._workspace._claim_guard(authority.pin, generation, fixed_pin=True):
+                    q.budget_available(job.job_id, True)
+                    issued = q.claim(key=req.key, expected_job_id=job.job_id)
+                    if issued is None:
+                        return self._ordinary_outcome("RECONCILE", "committed_without_delivery")
+                    self._running.add(job.job_id)
+                    self._claim_boundaries[job.job_id] = authority.pin, generation
+                    # Only an actually handed-out local ticket extends this
+                    # live chain. Non-retry actions cut any prior ancestry.
+                    self._ordinary_issued[row["operation"]] = grant.previous if grant.kind == "retry" else None
+            except (ValueError, sqlite3.Error, OverflowError, OSError):
+                self._running.discard(job.job_id)
+                self._claim_boundaries.pop(job.job_id, None)
+                self._ordinary_issued.pop(row["operation"], None)
+                if issued is not None:
+                    q.cancel(job.job_id)
+                return self._ordinary_outcome("RECONCILE", "committed_without_delivery")
+            self._ordinary_retries.pop(job.job_id, None)
+            self._ordinary_outcome("CLAIMED", "ordinary_reserved")
+            return job.job_id, payload
+
+        for category in ("RECONCILE", "AUTHORITY", "BUDGET"):
+            reason = next((why for status, why in reversed(reasons) if status == category), None)
+            if reason is not None:
+                return self._ordinary_outcome(category, reason)
+        return self._ordinary_outcome("NO_TASK", "no_current_candidate")
+
     def _claim(self, *, constraint=None, confirm_reserve=None, expected_wire=None, review=None):
+        if self._ledger.claim_pool is not None:
+            if any(value is not None for value in (constraint, confirm_reserve, expected_wire, review)):
+                return self._ordinary_outcome("AUTHORITY", "ordinary_only")
+            return self._claim_ordinary()
         if self._placement_watch is not None and expected_wire is None:
             return None  # Only run_placement can dispatch on this bound service.
         if confirm_reserve is not None and (constraint is None or not callable(confirm_reserve)):
@@ -846,7 +1108,9 @@ class ContinuousVerification:
                     state = self.sync()
                 finally:
                     self._arrival_probe = None
-                if self._configuration and self.claim_boundary(job_id) != self._boundary():
+                if ((self._configuration and self.claim_boundary(job_id) != self._boundary())
+                        or (self._ledger.claim_pool is not None and self.claim_boundary(job_id) !=
+                            (state["pin"], self._version["task"].generation))):
                     reason = "stale_binding"
                 elif state["blockers"]:
                     reason = "workspace_blocked"
