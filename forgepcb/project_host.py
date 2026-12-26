@@ -184,7 +184,7 @@ class ProjectHost:
         self.key = self.cut = self.native_state = None
         self._placement_change = None
         self._client_drc = self._client_board = None
-        self._client_nets = None
+        self._client_nets = self._client_pin_key = self._client_pin_capture = None
         self._checkpoint_change = None
         self._checkpoint_review = None
 
@@ -209,12 +209,19 @@ class ProjectHost:
             raise ValueError("需要当前板及独立客户端检查依据")
         self._client_drc = scope, current, read, self.cut
 
-    def bind_client_netlists(self, scope, *, current, read):
-        """Register a separate retained pair. One page, one board, no native approval."""
+    def bind_client_netlists(self, scope, *, current, read, pin_capture=None):
+        """Register a separate retained pair. One page, one board, no native approval.
+
+        The optional trusted pin_capture returns a Capture (or None) from one
+        owner snapshot of the same live grant and the exact retained originals.
+        The holder must sample them jointly, not compose current() and read().
+        Legacy owners keep the four-key operation, not the opt-in pin views.
+        """
         from .client_netlists import Scope, matches_documents
 
         if (self.closed or self.cut is None or self._client_nets is not None or type(scope) is not Scope
-                or not callable(read) or not callable(current) or self.key != scope.observation_id
+                or not callable(read) or not callable(current)
+                or (pin_capture is not None and not callable(pin_capture)) or self.key != scope.observation_id
                 or self.root != self.cut.files.entry.parent or self.cut.fingerprint != scope.fingerprint
                 or self._client_board != scope.document
                 or not self.cut.current()):
@@ -225,9 +232,11 @@ class ProjectHost:
         if (not matches_documents(scope, entry, _bytes(self.root, entry, self.cut.stamps[entry]), documents)
                 or not self.cut.current()):
             raise ValueError("客户端双表的页板归属未核实")
+        self._client_pin_key = secrets.token_bytes(32) if pin_capture is not None else None
+        self._client_pin_capture = pin_capture
         self._client_nets = scope, current, read, self.cut
 
-    def _client_report(self, document, get_link, summarize):
+    def _client_report(self, document, get_link, summarize, *, pin_capture=None):
         link = get_link()
         if link is None:
             return dict(status="UNVERIFIED"), None
@@ -241,6 +250,40 @@ class ProjectHost:
             return dict(status="STALE"), None
         if scope.document != document:
             return dict(status="UNVERIFIED"), None
+
+        if pin_capture is not None:
+            from .client_netlists import Capture
+
+            def sample():
+                if not attached() or not cut.current():
+                    return None
+                try:
+                    captured = pin_capture()
+                except Exception:
+                    return None
+                if (type(captured) is Capture and type(captured.scope) is type(scope)
+                        and captured.scope == scope and type(captured.originals) is tuple
+                        and all(type(raw) is bytes for raw in captured.originals)
+                        and cut.current() and attached()):
+                    return captured.originals
+                return None
+
+            originals = sample()
+            if originals is None:
+                return dict(status="STALE"), None
+            try:
+                result = summarize(scope, originals)
+            except Exception:
+                result = None
+
+            def retained():
+                # Validate the same bytes and authority at one final owner
+                # sample. Saved cut and attachment still have separate fences.
+                return sample() == originals
+
+            if result is None:
+                return dict(status="UNVERIFIED"), retained
+            return dict(result, native_state=self.native_state), retained
 
         def live():
             try:
@@ -429,23 +472,49 @@ class ProjectHost:
             from . import client_drc
 
             answer, recheck = self._client_report(msg["document"], lambda: self._client_drc, client_drc.summarize)
-        elif msg.get("op") == "client-nets" and set(msg) == {"op", "observation_id", "document", "uid"}:
+        elif msg.get("op") == "client-nets" and set(msg) in (
+                {"op", "observation_id", "document", "uid"},
+                {"op", "observation_id", "document", "uid", "pin_view"},
+                {"op", "observation_id", "document", "uid", "pin_view", "pin_cursor"}):
             from . import client_netlists
 
             uid = msg["uid"]
             if not nf._label(uid) or not nf._label(msg["document"]):
                 raise ValueError("需要准确板标识和客户端器件 ID")
-            cut = self.cut
+            pin_view = msg.get("pin_view")
+            cursor = msg.get("pin_cursor")
+            if ("pin_view" in msg and pin_view not in ("summary", "changes")
+                    or "pin_cursor" in msg and (pin_view != "changes" or type(cursor) is not str)):
+                raise ValueError("引脚续页只能用于 changes 视图")
+            cut, key = self.cut, self._client_pin_key
 
             def summarize(scope, raw):
+                offset = 0 if cursor is None else client_netlists.pin_offset(key, scope, uid, cursor)
+                if offset is None:
+                    return None
+                options = {} if pin_view is None else dict(pin_view=pin_view, pin_offset=offset)
                 if scope.page_reply_sha256 is None:
-                    return client_netlists.summarize(scope, raw, uid)
-                documents = ((key, _bytes(cut.files.entry.parent, key, stamp))
-                             for key, stamp in cut.stamps.items()
-                             if Path(key).suffix.lower() in (".esch2", ".epcb2"))
-                return client_netlists.summarize(scope, raw, uid, documents)
+                    result = client_netlists.summarize(scope, raw, uid, **options)
+                else:
+                    documents = ((name, _bytes(cut.files.entry.parent, name, stamp))
+                                 for name, stamp in cut.stamps.items()
+                                 if Path(name).suffix.lower() in (".esch2", ".epcb2"))
+                    result = client_netlists.summarize(scope, raw, uid, documents, **options)
+                if result is not None and pin_view is not None:
+                    end = offset + len(result["pins"])
+                    result["pin_view"] = pin_view
+                    result["next_pin_cursor"] = (client_netlists.pin_cursor(key, scope, uid, end)
+                                                 if pin_view == "changes" and end < result["pin_differences"]
+                                                 else None)
+                return result
 
-            answer, recheck = self._client_report(msg["document"], lambda: self._client_nets, summarize)
+            if pin_view is None:
+                answer, recheck = self._client_report(msg["document"], lambda: self._client_nets, summarize)
+            elif self._client_pin_capture is None:
+                answer = dict(status="UNVERIFIED")
+            else:
+                answer, recheck = self._client_report(msg["document"], lambda: self._client_nets, summarize,
+                                                       pin_capture=self._client_pin_capture)
         elif msg.get("op") == "placement-change" and set(msg) == {"op", "observation_id", "document", "local_id"}:
             answer, recheck = self._change(msg["document"], msg["local_id"])
         elif msg.get("op") == "saved-stackup" and set(msg) == {"op", "observation_id", "document"}:

@@ -2,11 +2,34 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import hmac
 import json
 import math
 import re
 
 from . import native_files as nf, nets, saved_symbol_pins
+
+
+PIN_PAGE_SIZE = 16
+_PIN_CURSOR = re.compile(r"([0-9a-f]{1,8})\.[0-9a-f]{64}")
+
+
+def pin_cursor(key, scope, uid, offset):
+    binding = json.dumps(["client-nets/pins/1", scope.observation_id, scope.fingerprint,
+                          scope.document, scope.page, scope.project_id, scope.hashes,
+                          scope.page_reply_sha256, uid, offset], separators=(",", ":")).encode()
+    return f"{offset:x}." + hmac.digest(key, binding, "sha256").hex()
+
+
+def pin_offset(key, scope, uid, cursor):
+    """Only a host-issued boundary, never a grant to read the originals."""
+    match = _PIN_CURSOR.fullmatch(cursor)
+    if match:
+        offset = int(match[1], 16)
+        if offset and offset % PIN_PAGE_SIZE == 0 and hmac.compare_digest(
+                cursor, pin_cursor(key, scope, uid, offset)):
+            return offset
+    return None
 
 
 @dataclass(frozen=True)
@@ -35,6 +58,14 @@ class Scope:
                 or any(type(h) is not str or not re.fullmatch("[0-9a-f]{64}", h)
                        for h in (self.fingerprint, *self.hashes)) or self.hashes[0] == self.hashes[1]):
             raise ValueError("需要同次观察、页、板和分别留存的双表摘要")
+
+
+@dataclass(frozen=True)
+class Capture:
+    """One owner sample jointly attesting permission and exact retained bytes."""
+
+    scope: Scope
+    originals: tuple[bytes, ...]
 
 
 def matches_documents(scope, entry_name, entry_bytes, documents):
@@ -105,7 +136,7 @@ def _group(props):
     return "PRESENT", value
 
 
-def summarize(scope, originals, uid, documents=None):
+def summarize(scope, originals, uid, documents=None, *, pin_view=None, pin_offset=0):
     """Bound the preview, not the comparison. Do not infer units or device identity."""
     expected = scope.hashes
     if scope.page_reply_sha256 is not None:
@@ -130,7 +161,19 @@ def summarize(scope, originals, uid, documents=None):
     differences = [k for k in a.attrs if a.attrs[k] != b.attrs[k]
                    or (k in left[2][uid]) != (k in right[2][uid])]
     numbers = sorted(a.pins.keys() | b.pins.keys())
-    pins = [dict(number=k, schematic=a.pins.get(k), pcb=b.pins.get(k)) for k in numbers[:16]]
+    changed, pin_differences = [], 0
+    for number in numbers:
+        if a.pins.get(number) != b.pins.get(number):
+            if pin_view == "changes" and pin_offset <= pin_differences < pin_offset + PIN_PAGE_SIZE:
+                changed.append(number)
+            pin_differences += 1
+    if pin_view == "changes":
+        if pin_offset and not changed:
+            return None
+        visible = changed
+    else:
+        visible = () if pin_view == "summary" else numbers[:PIN_PAGE_SIZE]
+    pins = [dict(number=k, schematic=a.pins.get(k), pcb=b.pins.get(k)) for k in visible]
     group_a, group_b = _group(left[2][uid]), _group(right[2][uid])
     group_changes = sum(_group(left[2][key]) != _group(right[2][key])
                         for key in left[1].keys() & right[1].keys())
@@ -140,7 +183,7 @@ def summarize(scope, originals, uid, documents=None):
                   schematic=dict(ref=a.ref, value=_value(left[2][uid])),
                   pcb=dict(ref=b.ref, value=_value(right[2][uid])),
                   different_fields=differences, pins=pins, omitted=len(numbers)-len(pins),
-                  pin_differences=sum(a.pins.get(k) != b.pins.get(k) for k in numbers),
+                  pin_differences=pin_differences,
                   selected_library=None, connectivity="UNVERIFIED", engineering_approval=False)
     result["multi_part_group"] = dict(schematic=group_a[0], pcb=group_b[0], different=group_a != group_b,
                                       shared_uid_differences=group_changes)

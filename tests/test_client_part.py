@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from forgepcb import client_netlists, project_host
-from test_client_netlists import export
+from test_client_netlists import export, PinOwner
 import test_saved_symbol_pins as fixture
 from test_saved_symbol_pins import _head, _line, _definition
 
@@ -30,14 +30,15 @@ class PartTests(TestCase):
         self.side.sheet.write_text(self.page, encoding="utf-8")
 
     def bind(self, *, group=..., sub="A", alter=None, reader=None, extended=True, board_device="board-device",
-             board_value="1k"):
+             board_value="1k", netlist_widths=(2, 2), pin_views=False):
         def extra(data, fields, pins):
             fields["Symbol"] = "s"
             if group is not ...:
                 fields["Multi-Part Group"] = group
 
         first = self.host.request(dict(op="observe"))
-        pair = export("device", extra=extra), export(board_device, value=board_value)
+        pair = (export("device", extra=extra, width=netlist_widths[0]),
+                export(board_device, value=board_value, width=netlist_widths[1]))
         response = dict(ok=True, value=dict(project="runtime", tab="page@runtime", text=pair[0].decode(), rows=[
             dict(uid="code", ref="R1", id="c", sub=sub, device=dict(uuid="device"),
                  symbol=dict(uuid="s"), footprint=dict(uuid="shared"))]))
@@ -47,7 +48,10 @@ class PartTests(TestCase):
         self.scope = client_netlists.Scope(
             first["observation_id"], first["fingerprint"], "board", "page", "runtime",
             tuple(sha256(s).hexdigest() for s in pair), sha256(self.raw[2]).hexdigest() if extended else None)
-        self.host.bind_client_netlists(self.scope, current=lambda: self.scope, read=reader or (lambda: self.raw))
+        owner = PinOwner(self.scope, self.raw) if pin_views else None
+        self.host.bind_client_netlists(self.scope, current=lambda: self.scope, read=reader or (lambda: self.raw),
+                                       pin_capture=owner.sample if owner is not None else None)
+        return owner
 
     def query(self, **changes):
         args = dict(op="client-nets", observation_id=self.host.key, uid="code", document="board")
@@ -71,6 +75,26 @@ class PartTests(TestCase):
         self.assertFalse(result["engineering_approval"])
         self.assertEqual(result["connectivity"], "UNVERIFIED")
         self.assertEqual(self.query(page_reply_sha256="injected")["status"], "ERROR")
+
+    def test_pin_pages_keep_part_review_but_recheck_instance_reply(self):
+        owner = self.bind(netlist_widths=(34, 1), pin_views=True)
+        original = self.query()
+        self.assertEqual(original["part_review"]["local_id"], "c")
+        self.assertNotIn("pin_view", original)
+        summary = self.query(pin_view="summary")
+        first = self.query(pin_view="changes")
+        request = dict(pin_view="changes", pin_cursor=first["next_pin_cursor"])
+        for value in (summary, first, self.query(**request)):
+            self.assertEqual(value["part_review"], original["part_review"])
+            self.assertEqual(value["pair_changes"], original["pair_changes"])
+            self.assertFalse(value["engineering_approval"])
+        def late():
+            if owner.samples == 2:
+                owner.publish(client_netlists.Capture(self.scope, self.raw[:2] + (self.raw[2] + b" ",)))
+
+        owner.samples = 0
+        owner.before_sample = late
+        self.assertEqual(self.query(**request), {"status": "STALE"})
 
     def paired_device(self, *, page_source="catalogue", board_source="catalogue",
                       alternate=None, tail="", board_device="device", alter=None, board_value="1k",
