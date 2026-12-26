@@ -78,6 +78,10 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
                 != (identity.project_id, identity.revision, native_fingerprint)
                 or type(evidence["editor"]) is not str or not evidence["editor"].strip()):
             raise ValueError("evidence does not match current external native identity")
+        matched = snapshot.matched_identity
+        if (matched is None or (matched.project_id, matched.revision, snapshot.observed_fingerprint)
+                != (identity.project_id, identity.revision, native_fingerprint)):
+            raise ValueError("evidence does not match current captured native identity")
     except _ERRORS:
         reason = "consumer_evidence_scope_unverified"
         return {"geometry": _unverified(reason), "endpoints": _unverified(reason)}
