@@ -81,7 +81,10 @@ def resolve(design, *, native=None, fingerprint=None):
         if uid not in refs or uid in rows:
             raise ValueError("装配声明身份未知或重复")
         ref = refs[uid]
-        bom = Bom(uid, item["state"], None, parts[ref]["footprint"]["name"], item["installation"])
+        footprint = parts[ref].get("footprint")
+        if not isinstance(footprint, dict) or "name" not in footprint:
+            raise ValueError(f"{ref} 封装名称缺失或结构不合法")
+        bom = Bom(uid, item["state"], None, footprint["name"], item["installation"])
         if bom.state == "HOLD" or (bom.state == "FIT" and bom.installation is None):
             raise ValueError(f"{ref} 装配状态或安装方式未定")
         rows[uid] = dict(object_id=uid, designator=ref, state=bom.state, installation=bom.installation,
