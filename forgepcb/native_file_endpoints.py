@@ -232,7 +232,8 @@ def _native_netlist_link(endpoint, sides, *, pcb_file, located_designators):
                     comparison=dict(input=retained(uid, _raw_designator(part), "props", "Designator"),
                         saved=_operand(saved_role, saved_file, uid, dict(designator=_located_label(row["designator"])),
                                        location=located_designators[uid][role]))))
-                continue
+                if part is None or role != "PCB":
+                    continue
             if set(part.pins) != pins.keys():
                 retained_only, saved_only = part.pins.keys() - pins.keys(), pins.keys() - part.pins.keys()
                 source_row = (pins[next(iter(saved_only))]["pad_net_source"] if len(saved_only) == 1
