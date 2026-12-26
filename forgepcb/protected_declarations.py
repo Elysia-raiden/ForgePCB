@@ -6,6 +6,7 @@ retention owner publishes both current sides and that link in one sample.
 Neither capability, saved originals nor member diagnostics are request data.
 """
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 import json
 from pathlib import Path
 
@@ -217,8 +218,18 @@ def _reconstruct(side, cut, key, plan):
     _need(keys.keys() == {plan.target, *plan.protected})
     target = keys[plan.target]
     _need(common.target == target.target and common.source == target.source and common.pins == target.pins)
+    # This cache belongs to one side of one holder sample. Only reuse
+    # successful section parsing for the same ordered file names, exact newly
+    # read bytes and roles. Both document orders are used by the readers.
+    # Keep every stamped read, cut check and per-member ownership/evidence check.
+    @lru_cache(maxsize=2)
+    def read_sections(documents, declared):
+        return tuple((kind, doc, file, line, bytes(raw))
+                     for kind, doc, file, line, raw in saved._sections(documents, dict(declared)))
+
     sides = {}
-    witness, target_evidence = v2._rebuild(common, side.originals, cut=cut, collection=True)
+    witness, target_evidence = v2._rebuild(common, side.originals, cut=cut, collection=True,
+                                           read_sections=read_sections)
     scope = target.target.scope
     head = target.target.head
     _need(scope.observation_id == key, "holder_unverified")
@@ -237,9 +248,8 @@ def _reconstruct(side, cut, key, plan):
     roles = dict(common.files)
     page = project_host._bytes(root, roles["page"], cut.stamps[roles["page"]])
     board = project_host._bytes(root, roles["board"], cut.stamps[roles["board"]])
-    sections = {doc: section for section in saved._sections(
-        ((roles["page"], page), (roles["board"], board)),
-        {scope.page: "SCH_PAGE", scope.document: "PCB"})
+    documents = ((roles["page"], page), (roles["board"], board))
+    sections = {doc: section for section in client_values._saved_sections(documents, scope, read_sections)
                 if (doc := section[1]) in {scope.page, scope.document}}
     for doc, every in ((scope.page, {m.target.page_local for m in candidates}),
                        (scope.document, {m.target.board_local for m in candidates})):
@@ -276,7 +286,8 @@ def _reconstruct(side, cut, key, plan):
             v2._shape(anchor, side.originals)
             site, evidence = witness, target_evidence
         else:
-            site, evidence = v2._rebuild(anchor, side.originals, cut=cut, collection=True)
+            site, evidence = v2._rebuild(anchor, side.originals, cut=cut, collection=True,
+                                         read_sections=read_sections)
         _need(site.key == stable)
         sides[stable] = member, site, evidence, _row_metadata(lines, site.line)
     holes = {site.line for _, site, _, _ in sides.values() if site.line is not None}

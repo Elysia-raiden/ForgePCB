@@ -157,7 +157,7 @@ def _shape(anchor, held):
     return files
 
 
-def _page_projection(cut, anchor, evidence):
+def _page_projection(cut, anchor, evidence, read_sections=None):
     """Locate the exact original row, not a state/digest from an earlier comparison."""
     scope = anchor.target.scope
     page, = cut.files.pages
@@ -166,9 +166,9 @@ def _page_projection(cut, anchor, evidence):
     raw = project_host._bytes(anchor.root, rel, cut.stamps[rel])
     board = cut.files.pcb.relative_to(anchor.root).as_posix()
     _need(_hash(raw) == evidence.page.sha256, "page_original_unverified")
-    page, = (section for section in saved._sections(((rel, raw),
-                      (board, project_host._bytes(anchor.root, board, cut.stamps[board]))),
-                      {scope.page: "SCH_PAGE", scope.document: "PCB"}) if section[:2] == ("SCH_PAGE", scope.page))
+    documents = ((rel, raw), (board, project_host._bytes(anchor.root, board, cut.stamps[board])))
+    page, = (section for section in client_values._saved_sections(documents, scope, read_sections)
+             if section[:2] == ("SCH_PAGE", scope.page))
     hits = []
     for line, head, body in saved._rows(page):
         kind = head["type"]
@@ -209,7 +209,7 @@ def rebuild(anchor, held, *, cut=None):
     return _rebuild(anchor, held, cut=cut)[0]
 
 
-def _rebuild(anchor, held, *, cut, collection=False):
+def _rebuild(anchor, held, *, cut, collection=False, read_sections=None):
     try:
         files = _shape(anchor, held)
         root = anchor.root
@@ -241,11 +241,12 @@ def _rebuild(anchor, held, *, cut, collection=False):
             # L14 verifies that the same current roster owns both client exports
             # and every peer page identity. The V2 row projection still checks
             # the supplied member's exact external source below.
-            evidence, _ = client_values._capture_replacement(cut, target, held.replies, roster, native.history)
+            evidence, _ = client_values._capture_replacement(
+                cut, target, held.replies, roster, native.history, read_sections=read_sections)
         else:
             evidence = client_values._capture(cut, target, held.replies, roster,
                                               page_external=(anchor.source.file, anchor.source.record_id))
-        state, literal, line, residual, row_fields, plain = _page_projection(cut, anchor, evidence)
+        state, literal, line, residual, row_fields, plain = _page_projection(cut, anchor, evidence, read_sections)
         _need(cut.current() and nf._ident(root.lstat()) == anchor.root_entity, "cut_stale")
     except Gap:
         raise

@@ -204,14 +204,21 @@ def _side(target, side, local, sources, lines, primary, device, export, file_has
                 field("export", None, *export))
 
 
-def _capture_verified(cut, target, raw, roster, *, page_external=None, peer_ids=None):
+def _saved_sections(documents, scope, read_sections=None):
+    declared = {scope.page: "SCH_PAGE", scope.document: "PCB"}
+    if read_sections is None:
+        return saved._sections(documents, declared)
+    return read_sections(tuple(documents), tuple(declared.items()))
+
+
+def _capture_verified(cut, target, raw, roster, *, page_external=None, peer_ids=None, read_sections=None):
     scope = target.scope
     documents = {k: project_host._bytes(cut.files.entry.parent, k, stamp)
                  for k, stamp in cut.stamps.items() if Path(k).suffix.lower() in (".esch2", ".epcb2")}
     report = pairs.summarize(scope, raw, target.uid, documents.items())["part_review"]
     _need(report["local_id"] == target.page_local)
     (page_export, board_export), peers, rows = _exports(target, raw, roster, peer_ids)
-    sections = list(saved._sections(documents.items(), {scope.page: "SCH_PAGE", scope.document: "PCB"}))
+    sections = list(_saved_sections(documents.items(), scope, read_sections))
     if peer_ids is not None:
         primary, = (section for section in sections if section[:2] == ("SCH_PAGE", scope.page))
         _peer_page(primary, target, roster, rows)
@@ -231,14 +238,14 @@ def _capture(cut, target, raw, roster, *, page_external=None):
     return _capture_verified(cut, target, raw, roster, page_external=page_external)[0]
 
 
-def _capture_replacement(cut, target, raw, roster, history):
+def _capture_replacement(cut, target, raw, roster, history, *, read_sections=None):
     # Use the independent identity head, never a designator or row GUID in the
     # client's export, to compare all peer values across adjacent captures.
     bindings = history.bindings(target.head)
     peer_ids = {row["native_id"]: row["persistent_id"] for row in bindings}
     _need(len(peer_ids) == len(bindings) == len(set(peer_ids.values()))
           and peer_ids.keys() == roster.keys() and peer_ids.get(target.uid) == target.persistent_id)
-    return _capture_verified(cut, target, raw, roster, peer_ids=peer_ids)
+    return _capture_verified(cut, target, raw, roster, peer_ids=peer_ids, read_sections=read_sections)
 
 
 def bind(host, history, target, *, current, read):
