@@ -79,7 +79,9 @@ def read_rules(snapshot: NativeFileSnapshot, *,
         return _absent(_issue("INDEPENDENT_NATIVE_IDENTITY_REQUIRED", "缺独立固定的保存文件版本"))
     files = snapshot.entry, *snapshot.pages, snapshot.pcb
     try:
-        if (snapshot.project_name != snapshot.matched_identity.project_name or not _matched_file_cut(snapshot, files)):
+        if (snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
+                or snapshot.pcb.role != "PCB" or any(page.role != "SCHEMATIC" for page in snapshot.pages)
+                or not _matched_file_cut(snapshot, files)):
             raise ValueError
     except _ERRORS:
         return _absent(_issue("NATIVE_FILE_CUT_UNVERIFIED", "捕获文件与独立同版清单不符"))
