@@ -26,7 +26,11 @@ class ChangeTests(TestCase):
         for case, opts in ((self.left, left), (self.right, right)):
             case.setUp()
             self.addCleanup(case.doCleanups)
-            case.prepare(**(opts or {}))
+            options = dict(opts or {})
+            if "component" in options:
+                case.original = case.original.replace(_line("COMPONENT", "c", attrs={}, partId="A"),
+                                                       options.pop("component"))
+            case.prepare(**options)
         self.previous, self.host = self.left.host, self.right.host
         self.host.parent_root = self.previous.root
         history = self.left.history
@@ -181,6 +185,53 @@ class ChangeTests(TestCase):
         self.assertEqual(self.bind()(), {"status": "UNVERIFIED"})
         self.prepare(right=dict(after=attr("1k")))
         self.assertEqual(self.bind(first=lambda: self.left.raw[:2])(), {"status": "UNVERIFIED"})
+
+    def test_optional_inline_expectation_does_not_disclose_the_planned_values(self):
+        def side(value):
+            return dict(component=_line("COMPONENT", "c", attrs={"Value": value}, partId="A"))
+
+        for before, after, expected in ((None, side("3k"), []), (side("3k"), None, []),
+                                         (None, side(None), ["after_value"]),
+                                         (None, side(""), ["after_value"]),
+                                         (side("1k"), side("4k"), ["before_value", "after_value"])):
+            self.prepare(before, after)
+            self.assertNotIn("inline_review", self.bind()())
+            plan = value_change.PageInline("3k", None) if after is None else value_change.PageInline(None, "3k")
+            self.scope = replace(self.scope, inline=plan)
+            result = self.bind()()
+            self.assertEqual(result["inline_review"], {"differences": expected})
+            self.assertNotIn("3k", json.dumps(result))
+            self.assertEqual(result["status"], "REFERENCE_ONLY")
+            self.assertFalse(result["engineering_approval"])
+
+    def test_cannot_hide_other_fields_records_or_files_behind_a_value_change(self):
+        before = _line("COMPONENT", "c", attrs={}, partId="A", locked=False, x=420)
+        after = _line("COMPONENT", "c", attrs={"Value": "3k"}, partId="A", locked=0, x=420)
+        self.prepare(dict(component=before), dict(component=after, after=attr("3k"),
+                                                  board=_line("ATTR", "tag", parentId="placed", key="Name", value="x")))
+        self.scope = replace(self.scope, inline=value_change.PageInline(None, "3k"))
+        result = self.bind()()
+        self.assertEqual(result["inline_review"]["differences"], ["component_fields", "page_records", "other_files"])
+        self.assertEqual(result["protected_changes"], ["board"])
+
+    def test_changed_number_lexemes_must_not_round_to_the_same_value(self):
+        before = _line("COMPONENT", "c", attrs={}, partId="A", x=1.0)
+        after = _line("COMPONENT", "c", attrs={"Value": "3k"}, partId="A", x=1.0)
+        self.prepare(dict(component=before), dict(component=after.replace("1.0", "1.00000000000000001")))
+        self.scope = replace(self.scope, inline=value_change.PageInline(None, "3k"))
+        self.assertEqual(self.bind()()["inline_review"]["differences"], ["component_fields"])
+
+    def test_change_of_plan_during_read_retires_the_pair(self):
+        self.prepare()
+        with self.assertRaises(ValueError):
+            value_change.PageInline(None, None)
+        self.scope = replace(self.scope, inline=value_change.PageInline("1k", "3k"))
+
+        def switch():
+            self.scope = replace(self.scope, inline=value_change.PageInline("1k", "4k"))
+            return self.right.raw
+
+        self.assertEqual(self.bind(second=switch)(), {"status": "STALE"})
 
     def test_wrong_identity_or_checkpoint_anchors_never_register(self):
         self.prepare()

@@ -5,9 +5,23 @@ original pairs, their disclosure rights and the protected set in one sample.
 This is a handoff on a single trusted controller, not a lease or a commit.
 """
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from pathlib import Path
 
-from . import checkpoint_change as checkpoints, client_netlists, client_values, native_files, project_host
+from . import checkpoint_change as checkpoints, client_netlists, client_values, native_files, nets, project_host
+
+
+@dataclass(frozen=True)
+class PageInline:
+    """An independently specified page COMPONENT.attrs.Value edit. None means no key."""
+    before: str | None
+    after: str | None
+
+    def __post_init__(self):
+        if (self.before == self.after
+                or not all(v is None or native_files._label(v) for v in (self.before, self.after))):
+            raise ValueError("需要明确且不同的原值和目标值，缺键与空值不能互换")
 
 
 @dataclass(frozen=True)
@@ -15,10 +29,12 @@ class Grant:
     checkpoints: checkpoints.Pair
     before: client_values.Target
     after: client_values.Target
+    inline: PageInline | None = None
 
 
 def _valid(grant):
     if (type(grant) is not Grant or not checkpoints._valid(grant.checkpoints)
+            or (grant.inline is not None and type(grant.inline) is not PageInline)
             or type(grant.before) is not client_values.Target or type(grant.after) is not client_values.Target):
         return False
     pair = grant.checkpoints
@@ -55,6 +71,53 @@ def _delta(files, grant, before, after):
                     changes[key + "s"].append(f"{side}.{kind}")
     return dict(files, scope="checkpoint_value_declarations", observation_id=grant.checkpoints.observation_id,
                 effective_value="UNVERIFIED", **changes)
+
+
+def _number(text):
+    # Distinguish false, 0, 0.0 and long literals. JSON cannot supply tuples.
+    return ("number", text)
+
+
+def _masked_page(cut, evidence, expected):
+    """Compare the original bytes outside the body, and typed fields inside it."""
+    root = cut.files.entry.parent
+    page, = cut.files.pages
+    key = page.relative_to(root).as_posix()
+    raw = project_host._bytes(root, key, cut.stamps[key])
+    if sha256(raw).hexdigest() != evidence.page.sha256:
+        raise ValueError("原理图量值依据不符")
+    lines = raw.splitlines(keepends=True)
+    index = evidence.page.inline.line - 1
+    header, payload = lines[index].split(b"||", 1)
+    body = payload.rstrip(b"\r\n")
+    if not body.endswith(b"|"):
+        raise ValueError("目标记录边界不明")
+    # The same bytes and location have already passed the strict paired reader.
+    component = json.loads(body[:-1].decode("utf-8"), object_pairs_hook=nets.unique_object,
+                           parse_int=_number, parse_float=_number)
+    attrs = component["attrs"]
+    matches = "Value" not in attrs if expected is None else attrs.get("Value") == expected
+    attrs.pop("Value", None)
+    # Bind the boundary as well as the bytes: no other empty record can act as the hole.
+    start = sum(len(lines[i]) for i in range(index)) + len(header) + 2
+    view = memoryview(raw)
+    frame = (key, sha256(view[:start]).digest(), sha256(view[start + len(body) - 1:]).digest())
+    remaining = {name: h for name, h in cut.hashes.items() if name != key}
+    return matches, component, frame, remaining
+
+
+def _inline_review(cuts, sides, plan):
+    old = _masked_page(cuts[0], sides[0], plan.before)
+    new = _masked_page(cuts[1], sides[1], plan.after)
+    differences = []
+    if not old[0]:
+        differences.append("before_value")
+    if not new[0]:
+        differences.append("after_value")
+    for name, a, b in zip(("component_fields", "page_records", "other_files"), old[1:], new[1:]):
+        if a != b:
+            differences.append(name)
+    return {"differences": differences}
 
 
 def bind(host, previous, before, after, *, current, read_before, read_after):
@@ -116,6 +179,11 @@ def bind(host, previous, before, after, *, current, read_before, read_after):
                 except native_files._ERRORS + (IndexError,):
                     return {"status": "UNVERIFIED"} if retained() else stale()
             result = _delta(files, grant, *sides)
+            if grant.inline is not None:
+                try:
+                    result["inline_review"] = _inline_review(cuts, sides, grant.inline)
+                except native_files._ERRORS + (IndexError,):
+                    return {"status": "UNVERIFIED"} if retained() else stale()
             return result if retained() else stale()
         finally:
             reading = False
