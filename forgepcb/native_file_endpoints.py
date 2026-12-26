@@ -342,6 +342,10 @@ def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators):
         return dict(state="UNVERIFIED", reason="invalid_netlist_original")
     link = _native_netlist_link(endpoint, ((a, left, schematic), (b, right, pcb)),
                                pcb_file=snapshot.pcb.relative_path, located_designators=located_designators)
+    inventory = endpoint.get("pin_inventory")
+    if link["state"] == "MATCH" and inventory is not None and any(
+            inventory["source_id"] == side.source_id or inventory["location"] == side.location for side in (a, b)):
+        link = dict(state="UNVERIFIED", issues=(), reason="pin_inventory_netlist_source_not_distinct")
     result = dict(state="MATCH" if report["connectivity"] == "PASS" else "MISMATCH",
                   scope="caller_retained_connectivity_content",
                   sources=tuple(dict(role=x.role, source_id=x.source_id, location=x.location,
