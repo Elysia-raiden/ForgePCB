@@ -111,7 +111,7 @@ def _exports(target, raw, roster):
     return exports
 
 
-def _side(target, side, local, sources, lines, primary, device, export, file_hash):
+def _side(target, side, local, sources, lines, primary, device, export, file_hash, expected_external):
     _need("UNVERIFIED" not in sources.values())
     document = primary[1]
     instance = lines["component_line"]
@@ -137,18 +137,22 @@ def _side(target, side, local, sources, lines, primary, device, export, file_has
 
     if external is None:
         _need(sources["external"] == "NO_ROW")
+        record = None
         attr = field("external", None, None, None)
     else:
         head, row = found[external]
         _need(head["type"] == "ATTR" and nf._reference_key(head["id"])
               and row["parentId"] == local and row["key"] == "Value")
-        attr = field("external", external, head["id"], {"Value": row["value"]} if "value" in row else {})
+        record = head["id"]
+        attr = field("external", external, record, {"Value": row["value"]} if "value" in row else {})
+    if expected_external is not None:
+        _need(primary[0] == "SCH_PAGE" and (primary[2], record) == expected_external)
     return Side(file_hash, field("inline", instance, local, body.get("attrs", {})), attr,
                 field("definition", definition, definition_key, meta["attributes"]),
                 field("export", None, *export))
 
 
-def _capture(cut, target, raw, roster):
+def _capture(cut, target, raw, roster, *, page_external=None):
     scope = target.scope
     documents = {k: project_host._bytes(cut.files.entry.parent, k, stamp)
                  for k, stamp in cut.stamps.items() if Path(k).suffix.lower() in (".esch2", ".epcb2")}
@@ -161,7 +165,8 @@ def _capture(cut, target, raw, roster):
         primary, = (s for s in sections if s[1] == doc)
         device, = (s for s in sections if s[0] == "DEVICE" and s[1] == target.device and s[2] == primary[2])
         return _side(target, side, local, report["value_sources"][side], report["device_references"][side],
-                     primary, device, export, sha256(documents[primary[2]]).hexdigest())
+                     primary, device, export, sha256(documents[primary[2]]).hexdigest(),
+                     page_external if side == "page" else None)
 
     return Evidence(target, one("page", scope.page, target.page_local, page_export),
                     one("board", scope.document, target.board_local, board_export))

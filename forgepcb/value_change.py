@@ -196,6 +196,28 @@ def _attribute_review(cuts, sides, plan):
     return {"differences": differences}
 
 
+def _bind_pair(host, previous, before, after, current, available):
+    cuts, grant = checkpoints._registration(host, previous, current)
+    if not _valid(grant):
+        raise ValueError("相邻声明的目标、观察或身份不符")
+    targets = grant.before, grant.after
+    rosters = client_values._roster(before, grant.before), client_values._roster(after, grant.after)
+    sessions = previous, host
+
+    def attached():
+        return available() and all(session._client_nets is None and session._client_board == target.scope.document
+                                   for session, target in zip(sessions, targets))
+
+    def permission():
+        live = current()
+        return grant.checkpoints if _valid(live) and live == grant else None
+
+    check_files = checkpoints._reader(host, previous, cuts, grant.checkpoints, permission, attached)
+    if not attached() or not all(_documents(cut, target.scope) for cut, target in zip(cuts, targets)):
+        raise ValueError("页板文档与检查点不符")
+    return cuts, grant, rosters, check_files
+
+
 def bind(host, previous, before, after, *, current, read_before, read_after):
     """Bind two histories to fresh callbacks without enabling a JSON operation.
 
@@ -206,26 +228,9 @@ def bind(host, previous, before, after, *, current, read_before, read_after):
     """
     if type(host) is not project_host.ProjectHost or not all(map(callable, (current, read_before, read_after))):
         raise ValueError("需要当前工程与两侧独立原件")
-    cuts, grant = checkpoints._registration(host, previous, current)
-    if not _valid(grant):
-        raise ValueError("相邻声明的目标、观察或身份不符")
+    retired = reading = False
+    cuts, grant, rosters, check_files = _bind_pair(host, previous, before, after, current, lambda: not retired)
     targets = grant.before, grant.after
-    rosters = client_values._roster(before, grant.before), client_values._roster(after, grant.after)
-    sessions = previous, host
-    retired = False
-    reading = False
-
-    def attached():
-        return not retired and all(session._client_nets is None and session._client_board == target.scope.document
-                                   for session, target in zip(sessions, targets))
-
-    def permission():
-        live = current()
-        return grant.checkpoints if _valid(live) and live == grant else None
-
-    check_files = checkpoints._reader(host, previous, cuts, grant.checkpoints, permission, attached)
-    if not attached() or not all(_documents(cut, target.scope) for cut, target in zip(cuts, targets)):
-        raise ValueError("页板文档与检查点不符")
 
     def stale():
         nonlocal retired
@@ -267,3 +272,128 @@ def bind(host, previous, before, after, *, current, read_before, read_after):
             reading = False
 
     return review
+
+
+@dataclass(frozen=True, repr=False)
+class PageExternalSource:
+    """An owner's exact page file and ATTR ID; None is an explicit no-row claim."""
+
+    file: str
+    record_id: str | None
+
+    def __post_init__(self):
+        if (not native_files._relative(self.file) or not self.file.lower().endswith(".esch2")
+                or self.record_id is not None and not native_files._reference_key(self.record_id)):
+            raise ValueError("需要明确的页文件和属性记录")
+
+
+@dataclass(frozen=True, repr=False)
+class PageExternalGrant:
+    pair: Grant
+    before: PageExternalSource
+    after: PageExternalSource
+
+
+@dataclass(frozen=True, repr=False)
+class PageExternalSample:
+    """One jointly sampled grant and both ordered sets of three retained originals."""
+
+    authorization: PageExternalGrant
+    before: tuple[bytes, bytes, bytes]
+    after: tuple[bytes, bytes, bytes]
+
+
+@dataclass(frozen=True)
+class _PageExternalBinding:
+    """Private point-in-time comparison; no literal, source digest or write grant."""
+
+    before_state: str
+    after_state: str
+    declaration_changed: bool
+    record_changed: bool
+    line_changed: bool
+    protected_changes: tuple[str, ...]
+
+
+def _valid_sample(sample):
+    if type(sample) is not PageExternalSample or type(sample.authorization) is not PageExternalGrant:
+        return False
+    permitted = sample.authorization
+    pair = permitted.pair
+    if not _valid(pair) or pair.inline is not None or pair.attribute is not None:
+        return False
+    for source, files, raw in ((permitted.before, pair.checkpoints.before, sample.before),
+                               (permitted.after, pair.checkpoints.after, sample.after)):
+        if (type(source) is not PageExternalSource or source.file not in {f.key for f in files.visible}
+                or type(raw) is not tuple or len(raw) != 3
+                or not all(type(b) is bytes and 0 < len(b) <= native_files._FILE_LIMIT for b in raw)):
+            return False
+    return True
+
+
+def bind_page_external(host, previous, before, after, *, sample):
+    """Internal page.external reader; failed reads permanently retire this reader.
+
+    A trusted in-process holder publishes the current access and all six original
+    byte strings as one immutable sample (or None), not unrelated reads composed
+    by this function. The opening authorization stays pinned; each call confirms
+    its original bytes on both sides of the checkpoint fence. There is no lease,
+    effective value, event, write authorization or request-JSON operation.
+    """
+    if type(host) is not project_host.ProjectHost or not callable(sample):
+        raise ValueError("需要当前工程与联合原件持有者")
+    pinned = originals = None
+    retired = reading = False
+
+    def current():
+        nonlocal pinned, originals
+        try:
+            live = sample()
+        except Exception:
+            return None
+        if not _valid_sample(live):
+            return None
+        if pinned is None:
+            pinned = live.authorization
+        if live.authorization != pinned:
+            return None
+        if reading:
+            raw = live.before, live.after
+            if originals is None:
+                originals = raw
+            elif originals != raw:
+                return None
+        return pinned.pair
+
+    cuts, grant, rosters, check_files = _bind_pair(host, previous, before, after, current, lambda: not retired)
+
+    def stop():
+        nonlocal retired
+        retired = True
+        return None
+
+    def read():
+        nonlocal reading, originals
+        if retired or reading:
+            return stop()
+        reading = True
+        try:
+            files, retained = check_files()
+            if retained is None or not retained():
+                return stop()
+            try:
+                a, b = (client_values._capture(cut, target, raw, roster,
+                                               page_external=(source.file, source.record_id)).page.external
+                        for cut, target, raw, roster, source in zip(cuts, (grant.before, grant.after), originals,
+                                                                     rosters, (pinned.before, pinned.after)))
+            except native_files._ERRORS + (IndexError,):
+                return stop()
+            if not retained():
+                return stop()
+            return _PageExternalBinding(a.state, b.state, a.declaration != b.declaration,
+                                        a.origin != b.origin, a.line != b.line, tuple(files["protected_changes"]))
+        finally:
+            originals = None
+            reading = False
+
+    return read
