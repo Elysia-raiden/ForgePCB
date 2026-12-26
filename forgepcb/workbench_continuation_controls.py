@@ -66,6 +66,7 @@ class ContinuationControls:
 
     def hide(self):
         self.anchor = self.follow = None
+        self._detail_section = None
         self.sections = {}
         self.section.set("")
         self.metrics.set("")
@@ -74,21 +75,35 @@ class ContinuationControls:
         self.more.configure(state="disabled")
         self.frame.grid_remove()
 
+    def _owns_detail(self):
+        return self.anchor is not None and getattr(self.page, "_detail_kind", None) == "continuation"
+
     def _chosen(self, _event=None):
+        if not self._owns_detail():
+            self.hide()
+            return
+        section = self.sections.get(self.section.get())
+        self.expand.configure(state="normal" if section is not None else "disabled")
+        if section is not None and section == self._detail_section:
+            return
         self.follow = None
         self.more.configure(state="disabled")
-        self.expand.configure(state="normal" if self.anchor is not None and self.section.get() in self.sections
-                              else "disabled")
+        if self._detail_section is not None:
+            self._detail_section = None
+            self.metrics.set("")
+            self.page._set_detail("任务接续：上一栏目详情已清除。请显式展开所选栏目。", kind="continuation")
 
     def summary(self):
         self._read()
 
     def read_selected(self):
-        if self.anchor is not None and self.section.get() in self.sections:
-            self._read(DetailRequest(self.anchor, self.sections[self.section.get()], 0))
+        section = self.sections.get(self.section.get())
+        if self._owns_detail() and section is not None:
+            self._read(DetailRequest(self.anchor, section, 0))
 
     def read_next(self):
-        if self.follow is not None:
+        if (self._owns_detail() and self.follow is not None
+                and self.sections.get(self.section.get()) == self._detail_section == self.follow.section):
             self._read(self.follow)
 
     def _read(self, selected=None):
@@ -111,6 +126,7 @@ class ContinuationControls:
             self.hide()
             return
         self.anchor = report.anchor
+        self._detail_section = selected.section if selected is not None else None
         if selected is None:
             self.sections = {part.title: part.key for part in report.sections if part.rows > 0}
             self.section.set("")
