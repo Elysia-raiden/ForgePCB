@@ -211,13 +211,23 @@ def open_circuit_audit_workspace(db, origin):
 
 
 @contextmanager
-def _open_circuit_dispatch_workspace(db, anchor, pin, *, write):
+def _open_circuit_dispatch_workspace(db, origin, pin, *, write):
+    anchor = _anchor(Path(origin))
     if write:
         with _open_workspace_lease(db, anchor, pin=pin, write=True) as workspace:
             yield workspace
     else:
-        with closing(_existing(Path(db), "ro")) as connection:
+        path = Path(db)
+        identity = _identity(path)
+        with closing(_existing(path, "ro")) as connection:
+            # Keep the same connection from before pinned recovery until the
+            # report is ready. A task-only edit need not change any event.
+            version = connection.execute("PRAGMA main.data_version").fetchone()
             yield _PinnedWorkspace(connection, anchor, pin)
+            if (_anchor(Path(origin)) != anchor or identity is None or _identity(path) != identity
+                    or connection.in_transaction or version is None
+                    or connection.execute("PRAGMA main.data_version").fetchone() != version):
+                raise WorkspacePinMismatch("电路只读会话期间工作区已变更或无法核实")
 
 
 def _confirm_dispatch_lease(workspace):
@@ -329,10 +339,9 @@ def open_session(db, origin, pin, local, ledger_path, *, write=False, create_led
     if allow_missing_ledger and (write or audit_only):
         raise ValueError("only circuit status may allow a missing ledger")
 
-    anchor = _anchor(Path(origin))
     # Workspace._claim_guard requires actual SQLite write intent (a zero-row
     # UPDATE), so that a competing writer cannot change the checked parent.
-    with _open_circuit_dispatch_workspace(db, anchor, pin, write=write) as workspace:
+    with _open_circuit_dispatch_workspace(db, origin, pin, write=write) as workspace:
         state = workspace.recover()
         if state["configuration_confirmation"] is None or "logical" not in state["inputs"]:
             raise ValueError("confirmed logical workspace required")

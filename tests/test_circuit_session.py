@@ -339,6 +339,51 @@ class CircuitSessionTests(LocalFiles):
         prepare_review(previous / "task.json", shown, self.review,
                        operation="advanced-edit", resistance=100)
 
+    def test_read_only_audit_cannot_return_after_task_only_advance(self):
+        self.configured()
+        self.prepare_rebind()
+        with self.session(write=True, create_ledger=True):
+            pass
+        before = self.ledger.read_bytes()
+        initial = self.config("show")
+        with self.assertRaises(WorkspacePinMismatch), self.session(audit_only=True) as audit:
+            self.assertEqual(audit.state["pin"], self.pin)
+            self.rebind(self.pin)
+        latest = self.config("show")
+        self.assertNotEqual(initial["pin"], latest["pin"])
+        self.assertEqual(initial["event_checkpoint"], latest["event_checkpoint"])
+        self.assertEqual(initial["revision"], latest["revision"])
+        self.assertEqual(before, self.ledger.read_bytes())
+
+    def test_status_refuses_task_change_during_final_anchor_read(self):
+        from forgepcb import circuit_session
+        from forgepcb.circuit_cli import command
+
+        self.configured()
+        self.prepare_rebind()
+        read = circuit_session._anchor
+        seen = []
+
+        def observe(path):
+            value = read(path)
+            seen.append(value)
+            if len(seen) == 2:
+                self.rebind(self.pin)
+            return value
+
+        args = SimpleNamespace(circuit_action="status", db=self.db, origin=self.origin, pin=self.pin,
+                               local=self.local_file, ledger=self.ledger, artifacts=self.root)
+        with patch.object(circuit_session, "_anchor", observe), self.assertRaises(WorkspacePinMismatch):
+            command(args)
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(self.ledger.exists())
+
+    def test_read_only_session_rejects_other_anchor_at_unchanged_pin(self):
+        self.configured()
+        with self.assertRaises(WorkspacePinMismatch), self.session(allow_missing_ledger=True):
+            self.origin.write_text("0" * 64 + "\n", encoding="ascii")
+        self.assertFalse(self.ledger.exists())
+
     def test_head_changes_after_plan_but_before_first_ledger_create(self):
         self.configured()
         self.prepare_rebind()
