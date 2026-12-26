@@ -29,14 +29,15 @@ class PartTests(TestCase):
         self.page = _definition() + self.device + self.instance
         self.side.sheet.write_text(self.page, encoding="utf-8")
 
-    def bind(self, *, group=..., sub="A", alter=None, reader=None, extended=True, board_device="board-device"):
+    def bind(self, *, group=..., sub="A", alter=None, reader=None, extended=True, board_device="board-device",
+             board_value="1k"):
         def extra(data, fields, pins):
             fields["Symbol"] = "s"
             if group is not ...:
                 fields["Multi-Part Group"] = group
 
         first = self.host.request(dict(op="observe"))
-        pair = export("device", extra=extra), export(board_device)
+        pair = export("device", extra=extra), export(board_device, value=board_value)
         response = dict(ok=True, value=dict(project="runtime", tab="page@runtime", text=pair[0].decode(), rows=[
             dict(uid="code", ref="R1", id="c", sub=sub, device=dict(uuid="device"),
                  symbol=dict(uuid="s"), footprint=dict(uuid="shared"))]))
@@ -72,10 +73,14 @@ class PartTests(TestCase):
         self.assertEqual(self.query(page_reply_sha256="injected")["status"], "ERROR")
 
     def paired_device(self, *, page_source="catalogue", board_source="catalogue",
-                      alternate=None, tail="", board_device="device", alter=None):
+                      alternate=None, tail="", board_device="device", alter=None, board_value="1k",
+                      device_value=None):
         def device(source):
+            attrs = dict(Symbol="s", Footprint="shared")
+            if device_value is not None:
+                attrs["Value"] = device_value
             return _head("DEVICE", "device") + _line(
-                "META", "META", source=source, attributes=dict(Symbol="s", Footprint="shared"))
+                "META", "META", source=source, attributes=attrs)
 
         placement = (_line("COMPONENT", "placed", attrs={"Unique ID": "code"})
                      + _line("ATTR", "ref", parentId="placed", key="Designator", value="R1")
@@ -84,8 +89,120 @@ class PartTests(TestCase):
         board = self.side.pcb + placement + tail + _definition() + device(board_source)
         self.side.sheet.write_text(_definition() + device(page_source) + self.instance, encoding="utf-8")
         self.side.board.write_text(alternate(board) if alternate else board, encoding="utf-8")
-        self.bind(board_device=board_device, alter=alter)
+        self.bind(board_device=board_device, alter=alter, board_value=board_value)
         return self.query()
+
+    def test_saved_value_locations_do_not_imply_an_effective_value(self):
+        self.bind()
+        self.assertNotIn("value_sources", self.query()["part_review"])
+        original = self.instance
+        for fields, state in (({}, "MISSING"), (dict(value=None), "NULL"), (dict(value=""), "EMPTY"),
+                              (dict(value="1k"), "SAME_AS_EXPORT"), (dict(value="private"), "DIFFERS_FROM_EXPORT"),
+                              (dict(value=1), "UNVERIFIED")):
+            with self.subTest(state=state):
+                self.instance = original + _line("ATTR", "v", parentId="c", key="Value", **fields)
+                got = self.paired_device(device_value="1k", board_value="2k")
+                values = got["part_review"]["value_sources"]
+                self.assertEqual(values["page"], dict(inline="MISSING", external=state, external_line=16,
+                                                       definition="SAME_AS_EXPORT"))
+                self.assertEqual(values["board"], dict(inline="MISSING", external="NO_ROW",
+                                                        definition="DIFFERS_FROM_EXPORT"))
+                self.assertEqual(values["effective_value"], "UNVERIFIED")
+                self.assertNotIn("private", json.dumps(got))
+                self.assertEqual(got["native_state"], "HOLD")
+                self.assertFalse(got["engineering_approval"])
+
+    def test_saved_value_conflict_never_chooses_a_winner(self):
+        self.instance += _line("ATTR", "name", key="Name", parentId="c", value="private")
+        def inline(board):
+            return board.replace('"Unique ID": "code"', '"Unique ID": "code", "Value": "private"')
+
+        ext = _line("ATTR", "extra", key="Value", parentId="placed", value="1k")
+        got = self.paired_device(alternate=inline, tail=ext)
+        sources = got["part_review"]["value_sources"]
+        self.assertEqual(sources["page"]["external"], "NO_ROW")
+        self.assertEqual(sources["board"], dict(inline="DIFFERS_FROM_EXPORT", external="SAME_AS_EXPORT",
+                                                external_line=6, definition="MISSING"))
+        self.assertNotIn("private", json.dumps(got))
+        missing = self.paired_device(alternate=inline, board_value=...)
+        self.assertEqual(missing["part_review"]["value_sources"]["board"]["inline"], "NO_EXPORT_LITERAL")
+
+    def test_page_value_requires_a_direct_component_even_when_attr_precedes_it(self):
+        original = self.instance
+        component = _line("COMPONENT", "c", attrs={}, partId="A")
+        external = _line("ATTR", "v", parentId="c", key="Value", value="3k")
+        cases = [(True, {}), (True, {"Reuse Block": None}), (True, {"Reuse Block": ""}), (True, {"Group ID": 0}),
+                 (False, {"Reuse Block": False}), (False, {"Reuse Block": 0}), (False, {"Reuse Block": 0.0}),
+                 (False, {"Reuse Block": []}), (False, {"Reuse Block": {}}),
+                 (False, {"Group ID": False}), (False, {"Group ID": "g"})]
+        for direct, marker in cases:
+            with self.subTest(marker=marker):
+                attrs = {"Value": "1k", **marker}
+                self.instance = original.replace(component, external + _line("COMPONENT", "c", attrs=attrs, partId="A"))
+                result = self.paired_device()
+                self.assertEqual(result["native_state"], "HOLD")
+                self.assertFalse(result["engineering_approval"])
+                sources = result["part_review"]["value_sources"]
+                self.assertEqual(sources["effective_value"], "UNVERIFIED")
+                self.assertEqual(sources["board"]["inline"], "MISSING")
+                if direct:
+                    self.assertEqual(sources["page"], dict(inline="SAME_AS_EXPORT", external="DIFFERS_FROM_EXPORT",
+                                                           external_line=10, definition="MISSING"))
+                else:
+                    self.assertEqual(sources["page"], dict(inline="UNVERIFIED", external="UNVERIFIED",
+                                                           definition="MISSING"))
+
+    def test_attached_ownership_markers_invalidate_only_their_own_value_sources(self):
+        original = self.instance
+        component = _line("COMPONENT", "c", attrs={}, partId="A")
+        inline = _line("COMPONENT", "c", attrs={"Value": "1k"}, partId="A")
+        for side, parent in (("page", "c"), ("board", "placed")):
+            for key in ("Reuse Block", "Group ID"):
+                for value in (None, "", False, "elsewhere", 0):
+                    with self.subTest(side=side, key=key, value=value):
+                        marker = _line("ATTR", "owner", key=key, parentId=parent, value=value)
+                        attr = _line("ATTR", "v", key="Value", parentId=parent, value="3k")
+                        self.instance = original.replace(component, marker + attr + inline if side == "page" else inline)
+                        result = self.paired_device(tail=attr + marker if side == "board" else "")
+                        sources = result["part_review"]["value_sources"]
+                        self.assertEqual(sources["page" if side == "board" else "board"]["external"], "NO_ROW")
+                        clear = value in (None, "") or (key == "Group ID" and type(value) is int)
+                        if clear:
+                            self.assertEqual(sources[side]["external"], "DIFFERS_FROM_EXPORT")
+                            self.assertIn("external_line", sources[side])
+                            self.assertEqual(sources[side]["inline"], "SAME_AS_EXPORT" if side == "page" else "MISSING")
+                        else:
+                            self.assertEqual(sources[side], dict(inline="UNVERIFIED", external="UNVERIFIED",
+                                                                definition="MISSING"))
+
+    def test_ambiguous_marker_without_value_row_does_not_invent_a_row(self):
+        original = self.instance
+
+        def marker(name, **fields):
+            return _line("ATTR", name, parentId="c", key="Reuse Block", **fields)
+
+        for tail in (marker("a", value=None, partitionId="other"), marker("a"),
+                     marker("a", value=None) + marker("b", value="")):
+            with self.subTest(tail=tail):
+                self.instance = original + tail
+                sources = self.paired_device()["part_review"]["value_sources"]
+                self.assertEqual(sources["page"], dict(inline="UNVERIFIED", external="NO_ROW", definition="MISSING"))
+
+    def test_saved_value_duplicate_or_foreign_row_is_not_a_local_witness(self):
+        for side, parent, foreign in (("page", "c", "PCB"), ("board", "placed", "SCH_PAGE")):
+            original = self.instance
+            for links in (dict(docType=foreign), dict(groupID=False), dict(lineGroup="wire"), dict(partitionId=False), None):
+                with self.subTest(side=side, links=links):
+                    extra = _line("ATTR", "x", key="Value", value="private", parentId=parent, **(links or {}))
+                    if links is None:
+                        extra += _line("ATTR", "y", key="Value", value="1k", parentId=parent)
+                    self.instance = original + (extra if side == "page" else "")
+                    got = self.paired_device(tail=extra if side == "board" else "")
+                    report = got["part_review"]["value_sources"][side]
+                    self.assertEqual(report["external"], "UNVERIFIED")
+                    self.assertNotIn("external_line", report)
+                    self.assertNotIn("private", json.dumps(got))
+            self.instance = original
 
     def test_two_identical_device_sections_still_require_separate_local_references(self):
         result = self.paired_device()

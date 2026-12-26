@@ -38,17 +38,61 @@ def _compatible_names(attrs, props):
                for k in ("Device", "Symbol", "Footprint"))
 
 
+def _value_relation(source, key, export):
+    """Report a literal relation only. Never expose a new value or infer precedence."""
+    if key not in source:
+        return "MISSING"
+    raw = source[key]
+    if raw is None:
+        return "NULL"
+    if raw == "":
+        return "EMPTY"
+    if not nf._label(raw):
+        return "UNVERIFIED"
+    if not nf._label(export.get("Value")):
+        return "NO_EXPORT_LITERAL"
+    return "SAME_AS_EXPORT" if raw == export["Value"] else "DIFFERS_FROM_EXPORT"
+
+
+def _external_value(values, line, body, props, local):
+    # An ambiguous parent or a second declaration cannot identify a single row.
+    if not local or values["external"] != "NO_ROW":
+        values.pop("external_line", None)
+        values["external"] = "UNVERIFIED"
+    else:
+        values.update(external_line=line, external=_value_relation(body, "value", props))
+
+
+def _owner_marker(markers, body, local):
+    key = body["key"]
+    value = body.get("value")
+    clear = _ungrouped(value) if key == "Group ID" else value in (None, "")
+    markers[key] = key not in markers and local and "value" in body and clear
+
+
+def _owned_values(values, markers):
+    # A marker may precede or follow both the component and the Value ATTR.
+    if all(markers.values()):
+        return values
+    external = "NO_ROW" if values["external"] == "NO_ROW" else "UNVERIFIED"
+    return dict(inline="UNVERIFIED", external=external)
+
+
 def _links(page, local, props):
     # Only a direct page instance. Inline alternatives or duplicate ownership
     # cannot be resolved by choosing the first matching ATTR.
     expected = ("Unique ID", "Designator", "Device", "Footprint", "Symbol")
-    found = {}
+    found, values = {}, dict(external="NO_ROW")
+    markers = {}
     for line, head, body in saved._rows(page):
         if not body:
             continue
         if head["type"] == "COMPONENT":
             attrs = body.get("attrs", {})
             if head["id"] == local:
+                markers["component"] = (_local_value_page(body) and attrs.get("Reuse Block") in (None, "")
+                                        and _ungrouped(attrs.get("Group ID")))
+                values["inline"] = _value_relation(attrs, "Value", props)
                 _require(not set(expected).intersection(attrs)
                          and attrs.get("Devices") in (None, "[]")
                          and attrs.get("Footprints") in (None, "[]")
@@ -57,18 +101,28 @@ def _links(page, local, props):
                 _require(all(attrs.get(k) != props[k] for k in ("Unique ID", "Designator")))
         elif head["type"] == "ATTR":
             key = body.get("key")
-            if body.get("parentId") == local and key in expected:
+            if body.get("parentId") == local and key == "Value":
+                _external_value(values, line, body, props, _local_value_page(body))
+            elif body.get("parentId") == local and key in ("Reuse Block", "Group ID"):
+                _owner_marker(markers, body, _local_value_page(body))
+            elif body.get("parentId") == local and key in expected:
                 _require(nf._local_page_row(body) and key not in found and body.get("value") == props[key])
+                markers[key] = _local_value_page(body)
                 found[key] = line
             elif key in ("Unique ID", "Designator"):
                 _require(body.get("value") != props[key])
     _require(len(found) == len(expected))
-    return found
+    return found, _owned_values(values, markers)
 
 
 def _ungrouped(value):
     # Both spellings occur in saved PCB rows. False and 0.0 are not IDs.
     return value in (None, "") or type(value) is int and value == 0
+
+
+def _local_value_page(body):
+    return (nf._local_page_row(body) and body.get("partitionId") in (None, "")
+            and _ungrouped(body.get("groupID")))
 
 
 def _local_board_row(body):
@@ -97,26 +151,31 @@ def _board_reference(board, props, board_props):
                      and all(attrs.get(k) in (None, "[]") for k in ("Devices", "Footprints", "Symbols"))
                      and _compatible_names(attrs, props))
             _require(not matches)
-            matches.append((line, head["id"]))
-    (component_line, local), = matches
-    found = {}
+            matches.append((line, head["id"], _value_relation(attrs, "Value", board_props)))
+    (component_line, local, inline), = matches
+    values = dict(inline=inline, external="NO_ROW")
+    found, markers = {}, {}
     # ATTR rows can precede the placement. Rescan the captured slice rather
     # than retaining every decoded board primitive while looking up its UID.
     for line, head, body in saved._rows(board):
         if head["type"] != "ATTR" or not body:
             continue
         key = body.get("key")
-        if body.get("parentId") == local and key in (*fields, "Unique ID", "Symbol"):
+        if body.get("parentId") == local and key == "Value":
+            _external_value(values, line, body, board_props, _local_board_row(body))
+        elif body.get("parentId") == local and key in ("Reuse Block", "Group ID"):
+            _owner_marker(markers, body, _local_board_row(body))
+        elif body.get("parentId") == local and key in (*fields, "Unique ID", "Symbol"):
             _require(key in fields and key not in found and _local_board_row(body)
                      and body.get("value") == props[key])
             found[key] = line
         elif key in ("Unique ID", "Designator"):
             _require(body.get("value") != props[key])
     _require(len(found) == len(fields))
-    return component_line, found["Device"]
+    return component_line, found["Device"], _owned_values(values, markers)
 
 
-def _device_references(sections, page, board, props, board_props, origin, links):
+def _device_references(sections, page, board, props, board_props, origin, links, page_values):
     candidates = [s for s in sections if s[1] == props["Device"]]
     device, = (s for s in candidates if s[2] == page[2])
     _require(device[0] == "DEVICE")
@@ -126,7 +185,7 @@ def _device_references(sections, page, board, props, board_props, origin, links)
     _require(header["id"] == "META" and _compatible_names(attrs, props)
              and all(attrs[k] == props[k] for k in ("Symbol", "Footprint")))
     if len(candidates) == 1:
-        return line, None
+        return line, {}
 
     # Compare raw slices, including the header and line endings. Never select
     # a library, reorder tickets or treat equal bytes as an instance binding.
@@ -134,11 +193,15 @@ def _device_references(sections, page, board, props, board_props, origin, links)
     _require(len(candidates) == 2 and other[0] == "DEVICE" and device[4] == other[4]
              and len(rows) == 2 and nf._label(meta.get("source"))
              and nf._reference_key(rows[0][2].get("version")))
-    other_line, = (n for n, h, _ in saved._rows(other) if h["type"] == "META")
-    component, attr = _board_reference(board, props, board_props)
-    return line, dict(
+    (other_line, other_meta), = ((n, r) for n, h, r in saved._rows(other) if h["type"] == "META")
+    component, attr, board_values = _board_reference(board, props, board_props)
+    page_values["definition"] = _value_relation(attrs, "Value", props)
+    board_values["definition"] = _value_relation(other_meta["attributes"], "Value", board_props)
+    references = dict(
         page=dict(component_line=origin["component_line"], device_attr_line=links["Device"], device_meta_line=line),
         board=dict(component_line=component, device_attr_line=attr, device_meta_line=other_line))
+    return line, dict(device_references=references, value_sources=dict(
+        page=page_values, board=board_values, effective_value="UNVERIFIED"))
 
 
 def compare(scope, documents, reply, original, uid, props, board_props=None):
@@ -149,10 +212,10 @@ def compare(scope, documents, reply, original, uid, props, board_props=None):
     board, = (s for s in sections if s[1] == scope.document)
     local = item["id"]
     symbol, instance_key, origin = saved._reference(page, local)
-    links = _links(page, local, props)
-    line, references = _device_references(sections, page, board, props, board_props, origin, links)
+    links, page_values = _links(page, local, props)
+    line, details = _device_references(sections, page, board, props, board_props, origin, links, page_values)
     capture = reply["value"]
-    if references is not None and ("before" in capture or "after" in capture):
+    if details and ("before" in capture or "after" in capture):
         before = capture["before"]
         _require(before == capture["after"] and before["project"] == scope.project_id
                  and before["doc"] == scope.page and before["tab"] == capture["tab"])
@@ -174,4 +237,4 @@ def compare(scope, documents, reply, original, uid, props, board_props=None):
                 device_attr_line=links["Device"], device_meta_line=line, symbol_attr_line=links["Symbol"],
                 part_keys_equal=keys[0] == keys[1], saved_projection_equal=projection[0] == projection[1],
                 candidates=candidates, effective_part="UNVERIFIED", library_provenance="UNVERIFIED", selected_library=None,
-                **({"device_references": references} if references is not None else {}))
+                **details)
