@@ -587,7 +587,12 @@ def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, 
     else:
         files = snapshot.entry, *snapshot.pages, snapshot.pcb
         try:
-            reason = None if _matched_file_cut(snapshot, files) else "native_file_cut_unverified"
+            if (snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
+                    or snapshot.pcb.role != "PCB" or any(row.role != "SCHEMATIC" for row in snapshot.pages)
+                    or not _matched_file_cut(snapshot, files)):
+                reason = "native_file_cut_unverified"
+            else:
+                reason = None
         except _ERRORS:
             reason = "native_file_cut_unverified"
     if reason is not None:
