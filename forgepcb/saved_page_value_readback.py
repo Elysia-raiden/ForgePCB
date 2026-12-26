@@ -2,7 +2,7 @@
 
 The holder grants access independently of the host observations. This reader
 does not install a host request handler, create a grant, or decide whether an
-observed change was allowed. The existing v2 reader rebuilds each saved row.
+observed change was allowed. The legacy v2 projection is external only.
 """
 
 from dataclasses import asdict, dataclass
@@ -10,8 +10,10 @@ from hashlib import sha256
 import json
 from os import fspath
 
-from . import client_values, native_files as nf, native_value_readback as v2, project_host
+from . import client_netlists, client_values, native_files as nf, native_value_readback as v2, nets, project, project_host
 from . import saved_symbol_pins as saved
+from . import transaction_inputs as wire
+from .event_inputs import NativeReadback
 
 
 _ERRORS = nf._ERRORS + (IndexError, StopIteration)
@@ -21,6 +23,9 @@ _ERRORS = nf._ERRORS + (IndexError, StopIteration)
 class Side:
     originals: v2.Originals
     anchors: tuple[v2.Anchor, ...]
+    # Empty is the existing external-only API. A nonempty grant must name
+    # every stable ID exactly once; a reader cannot switch representation.
+    representations: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, repr=False)
@@ -31,6 +36,16 @@ class Pair:
 
 class _Denied(ValueError):
     pass
+
+
+@dataclass(frozen=True, repr=False)
+class _InlineSite:
+    native: NativeReadback
+    record_id: str
+    line: int
+    state: str
+    literal: str | None
+    file_hashes: tuple[tuple[str, str], ...]
 
 
 def _need(ok, reason):
@@ -52,22 +67,76 @@ def _ownership(anchor):
             target.symbol, target.scope.page, target.scope.document, anchor.source.file, anchor.instance)
 
 
-def _page_coverage(cut, common, rows):
-    """Require the full live page roster and map only direct ATTR ownership."""
-    files = dict(common.files)
-    scope = common.target.scope
-    inputs = tuple((files[role], project_host._bytes(common.root, files[role], cut.stamps[files[role]]))
+def _saved_page(cut, anchor):
+    files = dict(anchor.files)
+    scope = anchor.target.scope
+    inputs = tuple((files[role], project_host._bytes(anchor.root, files[role], cut.stamps[files[role]]))
                    for role in ("page", "board"))
     page, = (s for s in saved._sections(inputs, {scope.page: "SCH_PAGE", scope.document: "PCB"})
              if s[:2] == ("SCH_PAGE", scope.page))
     _need(page[2] == files["page"], "page_scope_unverified")
-    by_local = {anchor.target.page_local: (anchor.target.uid, site) for anchor, site in rows.values()}
+    return page, sha256(inputs[0][1]).hexdigest()
+
+
+def _inline(anchor, held, cut):
+    """Admit originals independently, then disclose only this COMPONENT's key."""
+    files = v2._shape(anchor, held)
+    root, target = anchor.root, anchor.target
+    _need(root == root.resolve(strict=True) and nf._ident(root.lstat()) == anchor.root_entity
+          and cut.files.entry.parent == root, "root_unverified")
+    native_page, = cut.files.pages
+    _need(anchor.source.record_id is None and set(files.values()) == set(cut.hashes)
+          and (files["entry"], files["page"], files["board"]) ==
+              (cut.files.entry.name, native_page.relative_to(root).as_posix(),
+               cut.files.pcb.relative_to(root).as_posix())
+          and cut.fingerprint == target.scope.fingerprint, "file_scope_unverified")
+    checkpoint = json.loads(held.checkpoint, object_pairs_hook=nets.unique_object)
+    _need(type(checkpoint) is dict and set(checkpoint) == {
+        "created", "files", "fingerprint", "name", "parent", "revision", "task"}
+          and (checkpoint["revision"], checkpoint["parent"]) == (anchor.tail, anchor.parent_tail)
+          and checkpoint["fingerprint"] == cut.fingerprint and checkpoint["files"] == cut.hashes
+          and project.digest({k: v for k, v in checkpoint.items() if k != "revision"}) == anchor.tail,
+          "checkpoint_unverified")
+    native = wire.decode(NativeReadback, dict(history=held.identity.decode("utf-8"),
+        expected=asdict(target.head), physical=json.loads(held.physical, object_pairs_hook=nets.unique_object),
+        expected_physical_sha256=anchor.physical_pin))
+    _need(native.observation()["parent"] == (asdict(target.parent) if target.parent else None)
+          and native.physical.source == anchor.physical_source
+          and native.physical.parent_sha256 == anchor.physical_parent
+          and (anchor.parent_tail is None) == (target.parent is None), "lineage_unverified")
+    roster = client_values._roster(native.history, target)
+    _need(tuple(sorted(roster[target.uid][2].items())) == anchor.pins, "independent_pin_scope_unverified")
+    # Admission is from retained evidence and direct ownership checks; the
+    # literal itself only comes from the uniquely located saved COMPONENT.
+    evidence = client_values._capture(cut, target, held.replies, roster, page_external=(files["page"], None))
+    page, digest = _saved_page(cut, anchor)
+    _need(digest == evidence.page.sha256 and evidence.page.external.state == "NO_ROW",
+          "representation_ambiguous")
+    line, component = next((line, body) for line, head, body in saved._rows(page)
+                           if head["type"] == "COMPONENT" and head["id"] == target.page_local)
+    attrs = component.get("attrs", {})
+    _need(type(attrs) is dict and ("Value" not in attrs or attrs["Value"] is None
+          or type(attrs["Value"]) is str and (attrs["Value"] == "" or nf._label(attrs["Value"]))),
+          "declaration_unverified")
+    observed = client_netlists._value(attrs)
+    _need((observed["state"], line) == (evidence.page.inline.state, evidence.page.inline.line),
+          "declaration_unverified")
+    _need(cut.current() and nf._ident(root.lstat()) == anchor.root_entity, "cut_stale")
+    return _InlineSite(native, target.page_local, line, observed["state"], observed.get("text"),
+                       tuple(sorted(cut.hashes.items())))
+
+
+def _page_coverage(cut, common, rows):
+    """Require the full live page roster and direct source ownership."""
+    page, _ = _saved_page(cut, common)
+    by_local = {a.target.page_local: (a.target.uid, site, mode) for a, site, mode in rows.values()}
     _need(len(by_local) == len(rows), "ownership_unverified")
-    components, uids, sources = set(), {}, {}
+    components, uids, sources = {}, {}, {}
     for number, header, body in saved._rows(page):
+        _need(header["type"] in v2._PAGE_ROWS and type(body) is dict, "page_coverage_unverified")
         if header["type"] == "COMPONENT":
             _need(header["id"] in by_local and header["id"] not in components, "ownership_unverified")
-            components.add(header["id"])
+            components[header["id"]] = number
         elif header["type"] == "ATTR" and body.get("key") in ("Unique ID", "Value"):
             local = body.get("parentId")
             _need(type(local) is str and local in by_local, "ownership_unverified")
@@ -77,15 +146,26 @@ def _page_coverage(cut, common, rows):
             else:
                 _need(local not in sources, "ownership_unverified")
                 sources[local] = (header["id"], number)
-    _need(components == uids.keys() == by_local.keys(), "coverage_unverified")
-    for local, (_, site) in by_local.items():
-        wanted = None if site.state == "NO_ROW" else (site.record_id, site.line)
-        _need(sources.get(local) == wanted, "record_unverified")
+    _need(components.keys() == uids.keys() == by_local.keys(), "coverage_unverified")
+    for local, (_, site, mode) in by_local.items():
+        if mode == "INLINE":
+            _need(local not in sources and (local, components[local]) == (site.record_id, site.line),
+                  "representation_ambiguous")
+        else:
+            wanted = None if site.state == "NO_ROW" else (site.record_id, site.line)
+            _need(sources.get(local) == wanted, "record_unverified")
 
 
 def _side(sample, owner, cut, key):
     _need(type(sample) is Side and type(sample.originals) is v2.Originals
-          and type(sample.anchors) is tuple and bool(sample.anchors), "holder_unverified")
+          and type(sample.anchors) is tuple and bool(sample.anchors)
+          and type(sample.representations) is tuple, "holder_unverified")
+    modes = {}
+    for entry in sample.representations:
+        _need(type(entry) is tuple and len(entry) == 2 and nf._label(entry[0])
+              and type(entry[1]) is str and entry[1] in ("INLINE", "EXTERNAL")
+              and entry[0] not in modes, "representation_unverified")
+        modes[entry[0]] = entry[1]
     rows = {}
     common = None
     for anchor in sample.anchors:
@@ -93,18 +173,23 @@ def _side(sample, owner, cut, key):
         target = anchor.target
         _need(anchor.root == owner.root and target.scope.observation_id == key
               and target.scope.fingerprint == cut.fingerprint, "holder_unverified")
-        # Rebuild the full originals and the exact external Value from the
-        # live stamped files; no declaration value is supplied by the holder.
-        site = v2.rebuild(anchor, sample.originals, cut=cut)
+        k = target.persistent_id
+        _need(not modes or k in modes, "representation_unverified")
+        mode = modes.get(k)
+        if mode == "INLINE":
+            site = _inline(anchor, sample.originals, cut)
+        else:
+            site = v2.rebuild(anchor, sample.originals, cut=cut)
+            _need(site.key == (k, "page.external", "Value"), "ownership_unverified")
         if common is None:
             common = anchor
         _need(_common(anchor) == _common(common), "holder_unverified")
-        _need(site.key == (target.persistent_id, "page.external", "Value")
-              and target.persistent_id not in rows, "ownership_unverified")
-        rows[target.persistent_id] = (anchor, site)
+        _need(k not in rows, "ownership_unverified")
+        rows[k] = (anchor, site, mode)
+    _need(not modes or modes.keys() == rows.keys(), "representation_unverified")
     native = next(iter(rows.values()))[1].native
     eligible = {r["persistent_id"]: r["native_id"] for r in native.history.bindings(common.target.head)}
-    _need(eligible == {k: a.target.uid for k, (a, _) in rows.items()}, "coverage_unverified")
+    _need(eligible == {k: a.target.uid for k, (a, _, _) in rows.items()}, "coverage_unverified")
     _page_coverage(cut, common, rows)
     return common, rows, native
 
@@ -124,27 +209,31 @@ def _pair(sample, previous, host, cuts, keys):
           and before.keys() == after.keys()
           and (a.authority_holder, a.original_holder, a.authority_epoch)
           == (b.authority_holder, b.original_holder, b.authority_epoch), "holder_unverified")
-    for k, (prior, old_site) in before.items():
-        now, new_site = after[k]
+    for k, (prior, old_site, prior_mode) in before.items():
+        now, new_site, new_mode = after[k]
+        _need(prior_mode == new_mode, "representation_unverified")
         _need(_ownership(prior) == _ownership(now), "ownership_unverified")
         _need(old_site.record_id is None or new_site.record_id is None
               or old_site.record_id == new_site.record_id, "record_unverified")
     # Only the attestation digest survives this invocation; no old Value or
     # retained original bytes are kept in the returned reader.
-    identity = [[asdict(rows[k][0]) for k in sorted(rows)] for rows in (before, after)]
+    identity = [[(asdict(rows[k][0]), rows[k][2]) for k in sorted(rows)] for rows in (before, after)]
     pin = sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False, allow_nan=False,
                             separators=(",", ":"), default=fspath).encode("utf-8")).hexdigest()
     return before, after, pin
 
 
-def _reference(anchor, site):
+def _reference(anchor, site, mode):
     target = anchor.target
-    return dict(project=target.scope.project_id, fingerprint=target.scope.fingerprint, checkpoint=anchor.tail,
+    ref = dict(project=target.scope.project_id, fingerprint=target.scope.fingerprint, checkpoint=anchor.tail,
                 logical_version=target.head.version, root_ref=anchor.root_ref, root_entity=anchor.root_entity,
                 document=target.scope.page, persistent_id=target.persistent_id, uid=target.uid,
                 local_id=target.page_local, state=site.state, literal=site.literal,
                 source=dict(file=anchor.source.file, sha256=dict(site.file_hashes)[anchor.source.file],
                             record_id=site.record_id, line=site.line))
+    if mode is not None:
+        ref["representation"] = mode
+    return ref
 
 
 def bind(previous, host, *, current):
