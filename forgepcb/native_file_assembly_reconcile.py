@@ -63,7 +63,9 @@ def _report_gate(snapshot, report):
         return _issue("UNVERIFIED", "independent_native_identity_required", "native_files"), None, ()
     files = snapshot.entry, *snapshot.pages, snapshot.pcb
     try:
-        if not _matched_file_cut(snapshot, files):
+        if (snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
+                or snapshot.pcb.role != "PCB" or any(row.role != "SCHEMATIC" for row in snapshot.pages)
+                or not _matched_file_cut(snapshot, files)):
             raise ValueError
     except _ERRORS:
         return _issue("UNVERIFIED", "native_file_cut_unverified", "native_files"), None, ()
