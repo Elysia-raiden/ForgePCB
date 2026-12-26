@@ -29,14 +29,14 @@ class PartTests(TestCase):
         self.page = _definition() + self.device + self.instance
         self.side.sheet.write_text(self.page, encoding="utf-8")
 
-    def bind(self, *, group=..., sub="A", alter=None, reader=None, extended=True):
+    def bind(self, *, group=..., sub="A", alter=None, reader=None, extended=True, board_device="board-device"):
         def extra(data, fields, pins):
             fields["Symbol"] = "s"
             if group is not ...:
                 fields["Multi-Part Group"] = group
 
         first = self.host.request(dict(op="observe"))
-        pair = export("device", extra=extra), export("board-device")
+        pair = export("device", extra=extra), export(board_device)
         response = dict(ok=True, value=dict(project="runtime", tab="page@runtime", text=pair[0].decode(), rows=[
             dict(uid="code", ref="R1", id="c", sub=sub, device=dict(uuid="device"),
                  symbol=dict(uuid="s"), footprint=dict(uuid="shared"))]))
@@ -70,6 +70,97 @@ class PartTests(TestCase):
         self.assertFalse(result["engineering_approval"])
         self.assertEqual(result["connectivity"], "UNVERIFIED")
         self.assertEqual(self.query(page_reply_sha256="injected")["status"], "ERROR")
+
+    def paired_device(self, *, page_source="catalogue", board_source="catalogue",
+                      alternate=None, tail="", board_device="device", alter=None):
+        def device(source):
+            return _head("DEVICE", "device") + _line(
+                "META", "META", source=source, attributes=dict(Symbol="s", Footprint="shared"))
+
+        placement = (_line("COMPONENT", "placed", attrs={"Unique ID": "code"})
+                     + _line("ATTR", "ref", parentId="placed", key="Designator", value="R1")
+                     + _line("ATTR", "dev", parentId="placed", key="Device", value="device")
+                     + _line("ATTR", "fp", parentId="placed", key="Footprint", value="shared"))
+        board = self.side.pcb + placement + tail + _definition() + device(board_source)
+        self.side.sheet.write_text(_definition() + device(page_source) + self.instance, encoding="utf-8")
+        self.side.board.write_text(alternate(board) if alternate else board, encoding="utf-8")
+        self.bind(board_device=board_device, alter=alter)
+        return self.query()
+
+    def test_two_identical_device_sections_still_require_separate_local_references(self):
+        result = self.paired_device()
+        self.assertEqual(result["status"], "REFERENCE_ONLY")
+        self.assertEqual(result["native_state"], "HOLD")
+        self.assertEqual((result["connectivity"], result["engineering_approval"]), ("UNVERIFIED", False))
+        report = result["part_review"]
+        self.assertEqual(report["device_references"], {
+            "page": {"component_line": 10, "device_attr_line": 14, "device_meta_line": 8},
+            "board": {"component_line": 2, "device_attr_line": 4, "device_meta_line": 13},
+        })
+        self.assertEqual((report["effective_part"], report["library_provenance"]), ("UNVERIFIED", "UNVERIFIED"))
+        self.assertIsNone(report["selected_library"])
+        self.assertNotIn("catalogue", json.dumps(result))
+
+    def test_each_board_owner_row_must_be_local_to_the_pcb(self):
+        def mark(record, **fields):
+            def altered(text):
+                lines = text.splitlines(keepends=True)
+                for i, line in enumerate(lines):
+                    head, raw = line.split("||", 1)
+                    if json.loads(head)["id"] == record:
+                        body = json.loads(raw.removesuffix("|\n"))
+                        lines[i] = head + "||" + json.dumps(body | fields) + "|\n"
+                        return "".join(lines)
+                self.fail("missing fixture record")
+            return altered
+
+        for record in ("placed", "dev", "ref", "fp"):
+            with self.subTest(record=record, valid=True):
+                local = mark(record, docType="PCB", partitionId="", groupID=0, groupId="", lineGroup=None)
+                self.assertEqual(self.paired_device(alternate=local)["status"], "REFERENCE_ONLY")
+            for field, value in (("docType", "SCH_PAGE"), ("docType", None), ("lineGroup", "wire"),
+                                 ("groupId", False), ("groupID", False), ("groupId", 0.0),
+                                 ("partitionId", False), ("partitionId", "elsewhere"), ("groupID", [])):
+                with self.subTest(record=record, field=field, value=value):
+                    result = self.paired_device(alternate=mark(record, **{field: value}))
+                    self.assertEqual(result["status"], "UNVERIFIED")
+                    self.assertNotIn("part_review", result)
+                    self.assertNotIn("pins", result)
+
+    def test_revoked_board_device_is_refused_before_binding(self):
+        def revoked(board):
+            return board.replace('"META", "id": "META"', '"META", "revoke": true, "id": "META"')
+
+        with self.assertRaises(ValueError):
+            self.paired_device(alternate=revoked)
+        self.assertEqual(self.query()["status"], "UNVERIFIED")
+
+    def test_two_device_references_fail_closed_on_unresolved_ownership_or_definition(self):
+        for options in (
+            dict(board_source="elsewhere"),
+            dict(page_source="", board_source=""),
+            dict(board_device="other"),
+            dict(alternate=lambda b: b.replace('"version": "v1"', '"version": "v2"')),
+            dict(alternate=lambda b: b.replace('"source": "catalogue"', '"source":"catalogue"')),
+            dict(alternate=lambda b: b.replace('"DEVICE"', '"FOOTPRINT"')),
+            dict(alternate=lambda b: b.replace('"Unique ID": "code"', '"Unique ID": "another"')),
+            dict(alternate=lambda b: b.replace('"value": "device"', '"value": "other"')),
+            dict(alternate=lambda b: b.replace('"value": "shared"', '"value": "wrong"')),
+            dict(alternate=lambda b: b.replace('"Unique ID": "code"', '"Unique ID": "code", "Reuse Block": "u"')),
+            dict(alternate=lambda b: b.replace('"attrs":', '"partitionId": "q", "attrs":')),
+            dict(alter=lambda d, v, i: v.update(before={"doc": "page"}, after={"doc": "another"})),
+            dict(alter=lambda d, v, i: v.update(before={}, after={})),
+            dict(alternate=lambda b: b.replace('"value": "R1"', '"value": "R2"')),
+            dict(alternate=lambda b: b.replace('"Unique ID": "code"', '"Unique ID": "code", "Device": "device"')),
+            dict(tail=_line("COMPONENT", "other", attrs={"Unique ID": "code"})),
+            dict(tail=_line("ATTR", "extra", parentId="other", key="Designator", value="R1")),
+            dict(tail=_line("ATTR", "extra", parentId="placed", key="Device", value="device")),
+        ):
+            with self.subTest(options=options):
+                result = self.paired_device(**options)
+                self.assertEqual(result["status"], "UNVERIFIED")
+                self.assertNotIn("part_review", result)
+                self.assertNotIn("pins", result)
 
     def test_name_and_instance_agree_with_opposite_copies(self):
         marked = _definition().replace('"A"', '"B"')

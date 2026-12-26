@@ -149,5 +149,6 @@ def summarize(scope, originals, uid, documents=None):
 
         reply = json.loads(originals[2], object_pairs_hook=nets.unique_object,
                            parse_constant=_invalid, parse_float=_finite)
-        result["part_review"] = client_part.compare(scope, documents, reply, originals[0], uid, left[2][uid])
+        result["part_review"] = client_part.compare(
+            scope, documents, reply, originals[0], uid, left[2][uid], right[2][uid])
     return result

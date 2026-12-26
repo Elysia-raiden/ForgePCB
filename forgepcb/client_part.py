@@ -66,7 +66,82 @@ def _links(page, local, props):
     return found
 
 
-def compare(scope, documents, reply, original, uid, props):
+def _ungrouped(value):
+    # Both spellings occur in saved PCB rows. False and 0.0 are not IDs.
+    return value in (None, "") or type(value) is int and value == 0
+
+
+def _local_board_row(body):
+    return (body.get("docType", "PCB") == "PCB"
+            and body.get("partitionId") in (None, "")
+            and body.get("lineGroup") in (None, "")
+            and _ungrouped(body.get("groupId")) and _ungrouped(body.get("groupID")))
+
+
+def _board_reference(board, props, board_props):
+    """Only a flat placement with one inline UID and direct, local ATTR links."""
+    fields = ("Designator", "Device", "Footprint")
+    _require(type(board_props) is dict and all(board_props[k] == props[k] for k in ("Unique ID", *fields))
+             and board_props.get("Symbol", props["Symbol"]) == props["Symbol"])
+    matches = []
+    for line, head, body in saved._rows(board):
+        if head["type"] != "COMPONENT" or not body:
+            continue
+        attrs = body.get("attrs", {})
+        _require(attrs.get("Designator") != props["Designator"])
+        if attrs.get("Unique ID") == props["Unique ID"]:
+            _require(nf._reference_key(head["id"]) and _local_board_row(body)
+                     and body.get("parentId") in (None, "") and attrs.get("Reuse Block") in (None, "")
+                     and _ungrouped(attrs.get("Group ID"))
+                     and not set((*fields, "Symbol")).intersection(attrs)
+                     and all(attrs.get(k) in (None, "[]") for k in ("Devices", "Footprints", "Symbols"))
+                     and _compatible_names(attrs, props))
+            _require(not matches)
+            matches.append((line, head["id"]))
+    (component_line, local), = matches
+    found = {}
+    # ATTR rows can precede the placement. Rescan the captured slice rather
+    # than retaining every decoded board primitive while looking up its UID.
+    for line, head, body in saved._rows(board):
+        if head["type"] != "ATTR" or not body:
+            continue
+        key = body.get("key")
+        if body.get("parentId") == local and key in (*fields, "Unique ID", "Symbol"):
+            _require(key in fields and key not in found and _local_board_row(body)
+                     and body.get("value") == props[key])
+            found[key] = line
+        elif key in ("Unique ID", "Designator"):
+            _require(body.get("value") != props[key])
+    _require(len(found) == len(fields))
+    return component_line, found["Device"]
+
+
+def _device_references(sections, page, board, props, board_props, origin, links):
+    candidates = [s for s in sections if s[1] == props["Device"]]
+    device, = (s for s in candidates if s[2] == page[2])
+    _require(device[0] == "DEVICE")
+    rows = list(saved._rows(device))
+    (line, header, meta), = (r for r in rows if r[1]["type"] == "META")
+    attrs = meta["attributes"]
+    _require(header["id"] == "META" and _compatible_names(attrs, props)
+             and all(attrs[k] == props[k] for k in ("Symbol", "Footprint")))
+    if len(candidates) == 1:
+        return line, None
+
+    # Compare raw slices, including the header and line endings. Never select
+    # a library, reorder tickets or treat equal bytes as an instance binding.
+    other, = (s for s in candidates if s[2] == board[2])
+    _require(len(candidates) == 2 and other[0] == "DEVICE" and device[4] == other[4]
+             and len(rows) == 2 and nf._label(meta.get("source"))
+             and nf._reference_key(rows[0][2].get("version")))
+    other_line, = (n for n, h, _ in saved._rows(other) if h["type"] == "META")
+    component, attr = _board_reference(board, props, board_props)
+    return line, dict(
+        page=dict(component_line=origin["component_line"], device_attr_line=links["Device"], device_meta_line=line),
+        board=dict(component_line=component, device_attr_line=attr, device_meta_line=other_line))
+
+
+def compare(scope, documents, reply, original, uid, props, board_props=None):
     """Single-page, single-part, shared symbol; never elect a winning copy."""
     item = _instance(reply, scope, original, uid, props)
     sections = list(saved._sections(documents, {scope.page: "SCH_PAGE", scope.document: "PCB"}))
@@ -75,12 +150,12 @@ def compare(scope, documents, reply, original, uid, props):
     local = item["id"]
     symbol, instance_key, origin = saved._reference(page, local)
     links = _links(page, local, props)
-    device, = (s for s in sections if s[1] == props["Device"])
-    _require(device[0] == "DEVICE" and device[2] == page[2])
-    (line, header, meta), = (r for r in saved._rows(device) if r[1]["type"] == "META")
-    attrs = meta["attributes"]
-    _require(header["id"] == "META" and _compatible_names(attrs, props)
-             and all(attrs[k] == props[k] for k in ("Symbol", "Footprint")))
+    line, references = _device_references(sections, page, board, props, board_props, origin, links)
+    capture = reply["value"]
+    if references is not None and ("before" in capture or "after" in capture):
+        before = capture["before"]
+        _require(before == capture["after"] and before["project"] == scope.project_id
+                 and before["doc"] == scope.page and before["tab"] == capture["tab"])
     sources = [s for s in sections if s[1] == symbol]
     _require(len(sources) == 2 and all(s[0] == "SYMBOL" for s in sources)
              and {s[2] for s in sources} == {page[2], board[2]})
@@ -98,4 +173,5 @@ def compare(scope, documents, reply, original, uid, props):
     return dict(status="REFERENCE_ONLY", local_id=local, component_line=origin["component_line"],
                 device_attr_line=links["Device"], device_meta_line=line, symbol_attr_line=links["Symbol"],
                 part_keys_equal=keys[0] == keys[1], saved_projection_equal=projection[0] == projection[1],
-                candidates=candidates, effective_part="UNVERIFIED", library_provenance="UNVERIFIED", selected_library=None)
+                candidates=candidates, effective_part="UNVERIFIED", library_provenance="UNVERIFIED", selected_library=None,
+                **({"device_references": references} if references is not None else {}))
