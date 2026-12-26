@@ -626,6 +626,7 @@ class LogicalHost:
         self._renewal_authorize = renewal_authorize
         self._fragment_authorize = fragment_authorize
         self._fragment_selection = None
+        self._fragment_page = None
         self.key = None
         self.closed = False
 
@@ -690,7 +691,7 @@ class LogicalHost:
     def _fragment_sources(self, target):
         from .logical_object_facts import read_facts
 
-        self._fragment_selection = None
+        self._fragment_page = self._fragment_selection = None
         key, service, pin, owner = self.key, self.service, self.pin, self._fragment_authorize
         if not callable(owner):
             return {"status": "HOLD"}
@@ -707,6 +708,55 @@ class LogicalHost:
         # Only the presented choice is retained, never an OriginalGrant or bytes.
         self._fragment_selection = key, service, pin, owner, page.cut, target, ids
         return dict(status="SELECTED", observation_id=key, source_ids=ids)
+
+    def _fragment_page_request(self, msg):
+        from .logical_object_facts import _sha, _target, read_facts
+
+        # Any explicit page attempt retires the previous choice and cursor.
+        pending = self._fragment_page
+        marker = self._fragment_page = object()
+        self._fragment_selection = None
+        fields = {"op", "observation_id", "target"}
+        if (set(msg) not in (fields, fields | {"cursor"})
+                or not nf._label(msg["observation_id"]) or not _target(msg["target"])
+                or ("cursor" in msg and not _sha(msg["cursor"]))):
+            raise ValueError("无效的片段来源分页请求")
+        key, service, pin, owner = self.key, self.service, self.pin, self._fragment_authorize
+        if not key or msg["observation_id"] != key:
+            return {"status": "STALE"}
+        if not callable(owner):
+            return {"status": "HOLD"}
+        target, cursor, expected_cut = msg["target"], None, None
+        if "cursor" in msg:
+            if type(pending) is not tuple:
+                return {"status": "HOLD"}
+            token, old_key, old_service, old_pin, old_owner, expected_cut, old_target, cursor = pending
+            if (token != msg["cursor"] or old_key != key or old_service is not service
+                    or old_pin != pin or old_owner is not owner or old_target != target):
+                return {"status": "HOLD"}
+
+        # The token only refers to this session's native FactCursor. read_facts
+        # validates its selection and prefix against one current page, never ahead.
+        page = read_facts(service, target, expected_pin=pin, page=cursor)
+        if self._fragment_page is not marker or not self._fragment_live(key, service, pin, owner):
+            return {"status": "STALE"}
+        if (page.status not in ("OK", "PARTIAL") or page.target != target or page.cut is None
+                or page.cut.pin != pin or page.start != (cursor.offset if cursor else 0)
+                or (cursor is not None and page.cut != expected_cut)):
+            return {"status": "HOLD"}
+        ids = tuple(row.id for row in page.items if row.kind == "source" and row.subject == target
+                    and dict(row.fields).get("basis") == "registered_task_source"
+                    and dict(row.fields).get("association") == "exact_extraction_locator")
+        token = secrets.token_hex(32) if page.next_page is not None else None
+        if self._fragment_page is not marker or not self._fragment_live(key, service, pin, owner):
+            return {"status": "STALE"}
+        if ids:
+            self._fragment_selection = key, service, pin, owner, page.cut, target, ids
+        self._fragment_page = None
+        if token is not None:
+            self._fragment_page = token, key, service, pin, owner, page.cut, target, page.next_page
+        return dict(status="PAGE", observation_id=key, source_ids=ids, start=page.start,
+                    count=len(page.items), complete=page.start == 0 and token is None, next_cursor=token)
 
     def _read_fragment(self, target, source_id, first_line, last_line):
         from .logical_object_facts import FragmentAccess, read_fragment
@@ -769,13 +819,13 @@ class LogicalHost:
     def request(self, msg):
         if self.closed or msg == {"op": "close"}:
             self.closed, self.key = True, None
-            self._fragment_selection = None
+            self._fragment_page = self._fragment_selection = None
             return dict(status="CLOSED")
         if type(msg) is not dict:
             raise ValueError("请求须为对象")
         if msg == {"op": "observe"}:
             self.key = None
-            self._fragment_selection = None
+            self._fragment_page = self._fragment_selection = None
             data = self.service.show(expected_pin=self.pin)
             self.key = secrets.token_hex(16)
             fields = ("project_id", "revision", "generation", "configuration_status", "workspace_blockers")
@@ -783,6 +833,8 @@ class LogicalHost:
                 fields += ("first_check_binding",)
             return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
                         logical={k: data[k] for k in fields}, engineering_approval=False)
+        if msg.get("op") == "fragment-source-page":
+            return self._fragment_page_request(msg)
         if msg.get("op") in ("fragment-sources", "read-fragment"):
             return self._fragment_request(msg)
         if not self.key or msg.get("observation_id") != self.key:
