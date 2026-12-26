@@ -969,21 +969,51 @@ class Workbench:
         self._write(self.result_detail, "已定位所选原作业的只读方向建议。请重读结果后再选其他原作业。")
         self.tabs.select(self.decision_page)
 
+    def _check_lookup_cut(self, service, snapshot, selected):
+        # A synchronous query can finish after an independent Workspace
+        # transaction. Diagnose a moved or unreadable cut before displaying it.
+        if not selected():
+            return False
+        try:
+            live = service.show(expected_pin=snapshot["pin"])
+            keys = ("project_id", "pin", "revision", "generation", "event_checkpoint")
+            if type(live) is not dict or type(live.get("generation")) is not int:
+                raise ValueError("查询切点无法核实")
+            if any(live.get(key) != snapshot.get(key) for key in keys):
+                raise WorkspacePinMismatch("查询切点已变化")
+        except WorkspacePinMismatch:
+            if selected():
+                self._invalidate_snapshot("查询未完成：" + _STALE_SNAPSHOT, rejected_pin=snapshot["pin"])
+            return False
+        except _FROM_SERVICE as error:
+            if selected():
+                self._invalidate_snapshot(f"{_UNREAD_SNAPSHOT}\n不能核对查询切点：{error}")
+            return False
+        return selected()
+
     def query_result_object(self):
-        row, snapshot = self._selected_result(), self.result_snapshot
-        if self.service is None or row is None or row.target is None:
+        row, snapshot, service = self._selected_result(), self.result_snapshot, self.service
+        if service is None or row is None or row.target is None:
             return
+
+        def selected():
+            return (self.service is service and self.snapshot is snapshot
+                    and self.result_snapshot is snapshot and self._selected_result() is row)
+
         self.select_result()  # Discard any earlier object before the next read.
         try:
-            reply = self.service.query(row.target, expected_pin=snapshot["pin"])
+            reply = service.query(row.target, expected_pin=snapshot["pin"])
             detail = _result_object_text(reply, row.target, snapshot)
         except WorkspacePinMismatch:
-            self._invalidate_snapshot(_STALE_SNAPSHOT, rejected_pin=snapshot["pin"])
+            if selected():
+                self._invalidate_snapshot(_STALE_SNAPSHOT, rejected_pin=snapshot["pin"])
         except _FROM_SERVICE as error:
-            self._write(self.result_detail, f"{_result_scope(snapshot)}\n\n{row.detail}"
-                        f"\n\n本版对象未核：{error}")
+            if Workbench._check_lookup_cut(self, service, snapshot, selected):
+                self._write(self.result_detail, f"{_result_scope(snapshot)}\n\n{row.detail}"
+                            f"\n\n本版对象未核：{error}")
         else:
-            self._write(self.result_detail, f"{_result_scope(snapshot)}\n\n{row.detail}\n\n{detail}")
+            if Workbench._check_lookup_cut(self, service, snapshot, selected):
+                self._write(self.result_detail, f"{_result_scope(snapshot)}\n\n{row.detail}\n\n{detail}")
 
     def _render_features(self):
         text = self.snapshot_unavailable or _feature_text(self.snapshot, self.draft, self.check.get(),
@@ -1673,20 +1703,31 @@ class Workbench:
         if self.snapshot is None:
             return
         Workbench._clear_fact_cursor(self)
-        target, snapshot = self.query_target.get().strip(), self.snapshot
+        target, snapshot, service = self.query_target.get().strip(), self.snapshot, self.service
+
+        def selected():
+            return (self.service is service and self.snapshot is snapshot
+                    and self.query_target.get().strip() == target)
+
         self._write(self.query_result, _unqueried_text(target, snapshot, searching=True))
         try:
             if not target:
                 raise ValueError("请输入已存对象，例如 port/console")
-            result = self.service.query(target, expected_pin=snapshot["pin"])
-            self._write(self.query_result, _query_text(result, target, snapshot))
-            self._say("只读查询结束；对象或资料缺口见本页，未写入工程。")
+            result = service.query(target, expected_pin=snapshot["pin"])
+            detail = _query_text(result, target, snapshot)
         except WorkspacePinMismatch:
-            self._invalidate_snapshot("查询未完成：" + _STALE_SNAPSHOT, rejected_pin=snapshot["pin"])
+            if selected():
+                self._invalidate_snapshot("查询未完成：" + _STALE_SNAPSHOT, rejected_pin=snapshot["pin"])
         except _FROM_SERVICE as error:
+            if not selected() or (target and not Workbench._check_lookup_cut(self, service, snapshot, selected)):
+                return
             self._write(self.query_result,
                         _unqueried_text(target, snapshot) + f"\n查询未完成：{error}\n请核对对象并重读工作区。")
             self._say("没有采用旧版或未核对的资料结果。")
+        else:
+            if Workbench._check_lookup_cut(self, service, snapshot, selected):
+                self._write(self.query_result, detail)
+                self._say("只读查询结束；对象或资料缺口见本页，未写入工程。")
 
 
 def launch(*, open_service, initial=None, open_initial=None, continuation_reader=None, direction_reader=None,
