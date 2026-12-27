@@ -189,6 +189,7 @@ class ProjectHost:
         self._client_drc = self._client_board = None
         self._client_nets = self._client_pin_key = self._client_pin_capture = None
         self._checkpoint_change = None
+        self._endpoint_pose_recheck = None
         self._checkpoint_review = None
         self._checkpoint_value = None
         self._checkpoint_value_set = None
@@ -226,6 +227,17 @@ class ProjectHost:
         from .checkpoint_change import bind
 
         bind(self, previous, current)
+
+    def bind_endpoint_pose_recheck(self, previous, *, current):
+        """Return a withdrawal function for this observation.
+
+        Requests/observations are serial. For concurrent withdrawal, call
+        the returned function before replacing the retained pair or authority.
+        It waits for any admitted stdio delivery to finish flushing.
+        """
+        from .native_endpoint_pose_review import bind
+
+        return bind(self, previous, current)
 
     def bind_client_drc(self, scope, *, current, read):
         """Only the local owner may register a retained client check for this observation."""
@@ -526,6 +538,12 @@ class ProjectHost:
                 answer = dict(status="UNVERIFIED")
             else:
                 answer, recheck = self._checkpoint_change()
+        elif msg.get("op") == "endpoint-pose-recheck":
+            if (set(msg) != {"op", "observation_id", "target_persistent_id"}
+                    or not nf._label(msg["target_persistent_id"])):
+                raise ValueError("需要当次观察和目标持久件键")
+            reader = self._endpoint_pose_recheck
+            return {"status": "UNVERIFIED"} if reader is None else reader(msg["target_persistent_id"])
         elif msg.get("op") == "client-drc" and set(msg) == {"op", "observation_id", "document"}:
             from . import client_drc
 
@@ -1077,8 +1095,12 @@ def serve(host, source, sink):
     """No filesystem or write parameters are accepted on the request channel."""
     for line in source:
         with ExitStack() as delivery:
+            pose = None
             try:
                 message = json.loads(line, object_pairs_hook=unique_object)
+                if (isinstance(host, ProjectHost) and type(message) is dict
+                        and message.get("op") == "endpoint-pose-recheck"):
+                    pose = host._endpoint_pose_recheck
                 if (type(host) is LogicalHost and not host.closed and type(message) is dict
                         and message.get("op") == "operation-receipt"):
                     result = host._receipt(message, delivery)
@@ -1086,7 +1108,11 @@ def serve(host, source, sink):
                     result = host.request(message)
             except (ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error):
                 result = dict(status="ERROR", reason="invalid_request_or_unavailable_input")
-            sink.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
+            wire = json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n"
+            if (pose is not None and result.get("status") == "REFERENCE_ONLY"
+                    and not pose.admit(delivery)):
+                wire = '{"status":"STALE"}\n'
+            sink.write(wire)
             sink.flush()
         if host.closed:
             break
