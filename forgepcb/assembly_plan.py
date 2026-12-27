@@ -49,7 +49,13 @@ def resolve(design, *, native=None, fingerprint=None):
         if ref in parts:
             raise ValueError("装配设计位号重复")
         parts[ref] = part
-    places = design["pcb"]["place"]
+    if type(design) is dict and "pcb" not in design:
+        raise ValueError("装配设计与坐标位号不符")
+    pcb = design["pcb"]
+    if (type(pcb) in (type(None), list, str, int, float, bool)
+            or type(pcb) is dict and "place" not in pcb):
+        raise ValueError("装配设计与坐标位号不符")
+    places = pcb["place"]
     if not isinstance(places, dict) or parts.keys() != places.keys():
         raise ValueError("装配设计与坐标位号不符")
     if native is not None and native.keys() != parts.keys():
