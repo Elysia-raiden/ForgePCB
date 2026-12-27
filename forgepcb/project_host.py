@@ -651,6 +651,10 @@ class LogicalHost:
         self._port_candidate_authorize = port_candidate_authorize
         self._receipt_session = receipt_session
         self._confirmation_readback_authorize = confirmation_readback_authorize
+        from .logical_candidate_review import DisclosureGate
+
+        self._candidate_review_position = DisclosureGate()
+        self._candidate_review = None
         self._fragment_selection = None
         self._fragment_page = None
         self.key = None
@@ -709,6 +713,32 @@ class LogicalHost:
             return dict(status="HOLD")
         return dict(status=page.status, observation_id=key, result=present(page),
                     engineering_approval=False)
+
+    def bind_candidate_review(self, session):
+        """Attach separate local authority to an already observed position."""
+        from .logical_candidate_review import CandidateReviewSession
+
+        with self._candidate_review_position.hold():
+            if (type(session) is not CandidateReviewSession or self.closed or self.key is None
+                    or session.observation_id != self.key):
+                raise ValueError("需要已观察位置的独立两候选读取许可")
+            self._candidate_review = session
+
+    def _deliver_candidate_review(self, msg, stack):
+        from .logical_candidate_review import CandidateReviewSession, selection
+
+        chosen = selection(msg)
+        key, service, pin, session = self.key, self.service, self.pin, self._candidate_review
+        if not key or key != msg["observation_id"]:
+            return {"status": "STALE"}
+        if type(session) is not CandidateReviewSession:
+            return {"status": "HOLD"}
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._candidate_review is session)
+
+        return session.deliver(service, key, pin, chosen, current, self._candidate_review_position, stack)
 
     def _receipt(self, msg, stack):
         from .operation_receipt import ReceiptSession
@@ -1027,6 +1057,10 @@ class LogicalHost:
         return self._read_fragment(msg["target"], msg["source_id"], msg["first_line"], msg["last_line"])
 
     def request(self, msg):
+        with self._candidate_review_position.hold():
+            return self._request(msg)
+
+    def _request(self, msg):
         if self.closed or msg == {"op": "close"}:
             self.closed, self.key = True, None
             self._fragment_page = self._fragment_selection = None
@@ -1104,6 +1138,9 @@ def serve(host, source, sink):
                 if (type(host) is LogicalHost and not host.closed and type(message) is dict
                         and message.get("op") == "operation-receipt"):
                     result = host._receipt(message, delivery)
+                elif (type(host) is LogicalHost and not host.closed and type(message) is dict
+                      and message.get("op") == "candidate-review-pair"):
+                    result = host._deliver_candidate_review(message, delivery)
                 else:
                     result = host.request(message)
             except (ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error):
