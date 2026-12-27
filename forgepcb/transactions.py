@@ -504,12 +504,17 @@ class Workspace(_Disk):
         state.log = log
         return state, entries
 
-    @contextmanager
     def _claim_guard(self, pin, generation, *, fixed_pin=False):
-        """按 Workspace → Ledger 顺序持锁。显式固定的尾针过期是授权拒绝。"""
+        """按 Workspace → Ledger 顺序持锁。领取始终要求无阻塞。"""
+        return self._delivery_guard(pin, generation, fixed_pin=fixed_pin, require_clear=True)
+
+    @contextmanager
+    def _delivery_guard(self, pin, generation, *, fixed_pin, require_clear):
+        """Protect the verified cut. A historical receipt does not claim work."""
         with self._transaction():
             checked = self._claim_witness
-            if checked is None or checked.pin != pin or checked.generation != generation or checked.blockers:
+            if (checked is None or checked.pin != pin or checked.generation != generation
+                    or (require_clear and checked.blockers)):
                 raise ValueError("领取父版、任务代次或阻塞状态未核实")
             last = None
             for _, last in self._verified_rows():

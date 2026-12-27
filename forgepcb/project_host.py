@@ -1,4 +1,5 @@
 """Single-process local project host. Observations are not grants or approvals."""
+from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -616,7 +617,8 @@ class LogicalHost:
 
     def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None,
                  fragment_authorize=None, port_review_authorize=None, port_location_observe=None,
-                 port_candidate_authorize=None, confirmation_readback_authorize=None):
+                 port_candidate_authorize=None, confirmation_readback_authorize=None,
+                 receipt_session=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
@@ -629,6 +631,7 @@ class LogicalHost:
         self._port_review_authorize = port_review_authorize
         self._port_location_observe = port_location_observe
         self._port_candidate_authorize = port_candidate_authorize
+        self._receipt_session = receipt_session
         self._confirmation_readback_authorize = confirmation_readback_authorize
         self._fragment_selection = None
         self._fragment_page = None
@@ -688,6 +691,23 @@ class LogicalHost:
             return dict(status="HOLD")
         return dict(status=page.status, observation_id=key, result=present(page),
                     engineering_approval=False)
+
+    def _receipt(self, msg, stack):
+        from .operation_receipt import ReceiptSession
+
+        if set(msg) != {"op", "observation_id"} or not nf._label(msg["observation_id"]):
+            raise ValueError("回执查询只接受当前观察")
+        key, service, pin, session = self.key, self.service, self.pin, self._receipt_session
+        if not key or key != msg["observation_id"]:
+            return {"status": "STALE"}
+        if type(session) is not ReceiptSession:
+            return {"status": "HOLD"}
+
+        def current():
+            return (not self.closed and self.key == key and self.service is service
+                    and self.pin == pin and self._receipt_session is session)
+
+        return session.deliver(service, pin, key, current, stack)
 
     def _confirmation_readback(self, msg):
         from . import configuration_confirmation_readback as readback
@@ -1005,6 +1025,9 @@ class LogicalHost:
                 fields += ("first_check_binding",)
             return dict(status="OBSERVED", scope="logical_only", observation_id=self.key,
                         logical={k: data[k] for k in fields}, engineering_approval=False)
+        if msg.get("op") == "operation-receipt":
+            with ExitStack() as stack:
+                return self._receipt(msg, stack)
         if msg.get("op") == "confirmation-readback":
             return self._confirmation_readback(msg)
         if msg.get("op") in ("port-candidate-initial", "port-candidate-resume"):
@@ -1053,13 +1076,18 @@ def add_parser(commands):
 def serve(host, source, sink):
     """No filesystem or write parameters are accepted on the request channel."""
     for line in source:
-        try:
-            message = json.loads(line, object_pairs_hook=unique_object)
-            result = host.request(message)
-        except (ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error):
-            result = dict(status="ERROR", reason="invalid_request_or_unavailable_input")
-        sink.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
-        sink.flush()
+        with ExitStack() as delivery:
+            try:
+                message = json.loads(line, object_pairs_hook=unique_object)
+                if (type(host) is LogicalHost and not host.closed and type(message) is dict
+                        and message.get("op") == "operation-receipt"):
+                    result = host._receipt(message, delivery)
+                else:
+                    result = host.request(message)
+            except (ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error):
+                result = dict(status="ERROR", reason="invalid_request_or_unavailable_input")
+            sink.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
+            sink.flush()
         if host.closed:
             break
 

@@ -54,3 +54,5 @@ python -X utf8 -B -m unittest discover -s tests -p test_configuration_cli.py -v
 ```
 
 该入口不会排队、调用检查器或占用预算；输出中的零计数只覆盖这次配置预览，不能用作全工程的执行账本。命令记录调用方提供的操作者标识，不做身份认证，也不判断固件、实板、制造或工程放行。
+
+提交后丢失响应时，可信逻辑宿主可[按原操作核对回执](operation-receipt.md)，无需重新确认。
