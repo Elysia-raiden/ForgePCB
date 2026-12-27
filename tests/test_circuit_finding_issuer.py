@@ -38,9 +38,7 @@ from forgepcb.project import canonical
 from forgepcb.transactions import Workspace
 
 db, ledger_path, artifacts, indexes, control, origin, pin, budget = sys.argv[1:]
-ledger = Ledger.__new__(Ledger)
-ledger.budget = Budget(**json.loads(budget))
-ledger._uri = Path(ledger_path).as_uri() + "?mode=ro"
+ledger = Ledger(ledger_path, Budget(**json.loads(budget)), read_only=True)
 with (closing(sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True)) as sql,
       patch.object(circuit_spice, "execute", side_effect=AssertionError("cold executed")) as solve,
       patch.object(Ledger, "_reserve", side_effect=AssertionError("cold reserved")) as reserve,

@@ -295,6 +295,10 @@ class CircuitSessionTests(LocalFiles):
         with patch("forgepcb.circuit_session.LocalCircuitRuntime", side_effect=AssertionError("cold read")):
             with self.session(audit_only=True) as session:
                 self.assertEqual(session.ledger.audit()["calls"], 1)
+                self.assertIsNone(session.ledger.claim_pool)
+                with self.assertRaises(sqlite3.OperationalError):
+                    with session.ledger._transaction(write=True) as (db, _, _):
+                        db.execute("UPDATE seal SET checkpoint=checkpoint")
                 with self.assertRaises(sqlite3.OperationalError):
                     with session.workspace._claim_guard(self.pin, session.state["task"].generation):
                         self.fail("audit obtained write intent")

@@ -45,9 +45,7 @@ with (closing(sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True)) as conn
       patch.object(Ledger, "_finish", side_effect=AssertionError("cold read settled")) as finish):
     workspace = Workspace(connection, authority.origin)
     # Use the actual Ledger audit implementation with a physically read-only connection.
-    ledger = Ledger.__new__(Ledger)
-    ledger.budget = Budget(**json.loads(budget))
-    ledger._uri = Path(budget_db).as_uri() + "?mode=ro"
+    ledger = Ledger(budget_db, Budget(**json.loads(budget)), read_only=True)
     result = read_history(workspace, ledger, Path(directory), Path(index), authority=authority)
     for hook in (solve, reserve, finish):
         hook.assert_not_called()

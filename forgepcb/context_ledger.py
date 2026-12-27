@@ -87,7 +87,7 @@ def _usage(rows):
 class Ledger:
     """create 仅供初建。正常打开绝不创建新库或改变已固定的限额。"""
 
-    def __init__(self, path, budget, *, expected=None, claim_pool=None):
+    def __init__(self, path, budget, *, expected=None, claim_pool=None, read_only=False):
         if type(budget) is not Budget:
             raise ValueError("未绑定预算")
         if claim_pool is not None and (type(claim_pool) is not ClaimPool or not _hex(expected)
@@ -96,7 +96,9 @@ class Ledger:
         self.budget = budget
         self._pool = claim_pool
         self._path = Path(path).resolve()
-        self._uri = self._path.as_uri() + "?mode=rw"
+        if type(read_only) is not bool:
+            raise ValueError("预算账读取模式必须明确")
+        self._uri = self._path.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
         current = self.audit()["checkpoint"]
         if expected is not None and expected != current:
             raise ValueError("独立预算检查点不匹配")

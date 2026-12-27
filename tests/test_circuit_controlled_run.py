@@ -120,8 +120,7 @@ class PinnedCircuitControlTests(TestCase):
         locator = result["admission_locator"]
         self.assertEqual(locator, dict(origin=f.workspace.origin, operation=result["operation"],
                                        job_id=result["job_id"]))
-        ledger = Ledger.__new__(Ledger)
-        ledger.budget, ledger._uri = f.ledger.budget, f.ledger_file.as_uri() + "?mode=ro"
+        ledger = Ledger(f.ledger_file, f.ledger.budget, read_only=True)
         with open_circuit_audit_workspace(f.db, self.origin) as workspace:
             return read_complete_admission(workspace, ledger, f.artifacts, f.indexes, control_path=f.authority,
                                            expected_origin=locator["origin"], expected_pin=pin,

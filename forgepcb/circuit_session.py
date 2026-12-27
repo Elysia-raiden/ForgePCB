@@ -316,14 +316,9 @@ def _open_ledger(path, budget, *, write, create, allow_missing):
     if write:
         return Ledger(current, budget), current
 
-    # This SI2b Ledger has no mode option, and the service requires its exact
-    # type. Bind its connection URI before using the original audit path;
-    # mode=ro prevents writes even if a query accidentally reaches _reserve.
-    ledger = Ledger.__new__(Ledger)
-    ledger.budget = budget
-    ledger._uri = current.as_uri() + "?mode=ro"
-    ledger.audit()
-    return ledger, current
+    # Run the same initialization and audit as a writable open, but keep
+    # SQLite itself responsible for rejecting accidental reservations.
+    return Ledger(current, budget, read_only=True), current
 
 
 @contextmanager

@@ -44,8 +44,7 @@ class CurrentCircuitReceiptTests(TestCase):
         target = self.target(pin) if target is None else target
         before = {p: p.read_bytes() for p in (f.db, f.ledger_file, f.authority, *f.artifacts.iterdir(), *f.indexes.iterdir())}
         audit = f.ledger.audit()
-        ledger = Ledger.__new__(Ledger)
-        ledger.budget, ledger._uri = f.ledger.budget, f.ledger_file.as_uri() + "?mode=ro"
+        ledger = Ledger(f.ledger_file, f.ledger.budget, read_only=True)
         with (closing(sqlite3.connect(f.db.as_uri() + "?mode=ro", uri=True)) as sql,
               patch.object(circuit_spice, "execute", side_effect=AssertionError("reader attempted solve")) as solve,
               patch.object(Ledger, "_reserve", side_effect=AssertionError("reader attempted reserve")) as reserve,
