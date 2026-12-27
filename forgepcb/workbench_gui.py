@@ -1650,6 +1650,7 @@ class Workbench:
 
     def _clear_fact_cursor(self):
         self.fact_cursor = None
+        self.fact_read = object()
         if hasattr(self, "fact_next_button"):
             self.fact_next_button.configure(state="disabled")
 
@@ -1679,10 +1680,16 @@ class Workbench:
             self._clear_fact_cursor()
             return
         self._clear_fact_cursor()
+        read = self.fact_read
+
+        def selected():
+            return (self.snapshot is snapshot and self.service is service and self.fact_read is read
+                    and self.query_target.get().strip() == target)
+
         self._write(self.query_result, "读取最小证据链；上一页不会作为未核内容保留。")
         page = read_facts(service, target, expected_pin=snapshot["pin"], limit=16,
                           page=asdict(previous[2]) if next_page else None)
-        if self.snapshot is not snapshot or self.service is not service:
+        if not Workbench._check_lookup_cut(self, service, snapshot, selected):
             return
         if "workspace_pin_mismatch" in page.gaps:
             self._invalidate_snapshot("最小证据链未完成：" + _STALE_SNAPSHOT,
