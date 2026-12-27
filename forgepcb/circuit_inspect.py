@@ -21,6 +21,16 @@ _NON_ACCEPTED = frozenset({
     "reconciliation_required", "runtime_inputs_changed", "sequence_gap", "snapshot_or_request_changed",
     "stale_binding", "stale_result", "workspace_blocked",
 })
+_MEASUREMENT_GUIDANCE = {
+    "sample_voltage_cycle_coverage_missing":
+        "The captured samples do not cover every required cycle.",
+    "waveform_not_sufficient_or_quantization_ambiguous":
+        "Effective waveform coverage may be insufficient, or voltage quantization may make "
+        "threshold classification ambiguous; the receipt does not distinguish these conditions.",
+    "case_unresolved_without_rule_violation":
+        "The declared operating case remains unresolved; the sample-voltage rule did not establish a violation.",
+}
+
 _MAX_RECORD_BYTES = 16 * 1024 * 1024  # The fixed solver emits at most 100,000 sample pairs.
 _INVALID = (AttributeError, IndexError, KeyError, OverflowError, RecursionError, TypeError, ValueError)
 
@@ -431,5 +441,10 @@ def inspect_evidence(state, ledger, artifacts: Path, job_id: str) -> dict:
         summary["findings"] = [asdict(issue) | dict(finding_id=issue.finding_id, objects=list(issue.objects))
                                for issue in queue.findings]
     elif result["verdict"] == "UNKNOWN":
-        problem("evidence_unknown", "The accepted queue receipt does not establish a design verdict.")
+        message = "The accepted queue receipt does not establish a design verdict."
+        if summary["solver"]["verified"] and summary["waveform"] is not None:
+            guidance = _MEASUREMENT_GUIDANCE.get(queue.gap)
+            if guidance is not None:
+                message += " " + guidance
+        problem("evidence_unknown", message)
     return result
