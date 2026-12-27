@@ -67,7 +67,7 @@ class EmptyComponents(ValueError):
 
 def decode(content, *, diagnose_empty=False):
     raw = json.loads(content, object_pairs_hook=unique_object)
-    if raw.get("ok") is not True:
+    if type(raw) is not dict or raw.get("ok") is not True:
         raise ValueError("原生网表导出未成功")
     sch, pcb = (raw["value"][k] for k in ("sch", "pcb"))
     if required(sch, "projectId") != required(pcb, "projectId"):

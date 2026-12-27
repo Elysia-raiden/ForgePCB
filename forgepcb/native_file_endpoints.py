@@ -64,7 +64,25 @@ def _body_is_pinned(item):
 
 
 def _matches_native(item, files):
-    return any(item.location == row.relative_path or item.expected_sha256 == row.sha256 for row in files)
+    from .native_files import _relative
+
+    def ordinary(value):
+        if (type(value) is not str or not value or not value.isprintable()
+                or value != value.strip() or value.startswith("/") or value.endswith("/")
+                or any(c in value for c in "\\:?#")):
+            return None
+        parts = value.split("/")
+        if ".." in parts or parts[-1] == ".":
+            return None
+        spelling = "/".join(part for part in parts if part not in ("", "."))
+        return spelling if _relative(spelling) else None
+
+    def same_spelling(left, right):
+        normalized = ordinary(left)
+        return normalized is not None and normalized == ordinary(right)
+
+    return any(item.location == row.relative_path or item.expected_sha256 == row.sha256
+               or same_spelling(item.location, row.relative_path) for row in files)
 
 
 def _withheld(reason, *, pages=()):
@@ -503,12 +521,15 @@ def read_saved_pcb_endpoints(snapshot: NativeFileSnapshot) -> dict:
 
 def compare_saved_pcb_nets(snapshot, source):
     """Compare only current PAD_NET rows to a retained PCB table from this cut."""
-    from .native_files import _relative
+    from .native_files import NativeFile, _relative
 
     identity = snapshot.matched_identity
     if (identity is None or type(source) is not PinnedNetlist or source.role != "PCB"
             or (source.revision, source.native_fingerprint) != (identity.revision, snapshot.observed_fingerprint)
             or not _body_is_pinned(source)
+            or type(snapshot.pages) is not tuple
+            or any(type(row) is not NativeFile or type(row.data) is not bytes
+                   for row in (snapshot.entry, *snapshot.pages, snapshot.pcb))
             or _matches_native(source, (snapshot.entry, *snapshot.pages, snapshot.pcb))):
         return dict(state="UNVERIFIED", reason="pcb_netlist_source_or_cut_unverified")
     try:
