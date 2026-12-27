@@ -572,6 +572,7 @@ class Workbench:
     seed_basis = None
     seed_started = False
     pending_seen_advance = False
+    port_query_target = ""
 
     def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None,
                  si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None,
@@ -598,7 +599,6 @@ class Workbench:
         self.options = {}
         self.dirty_form = False
         self.preview_result = None
-        self.port_query_target = ""
         root.title("ForgePCB · 离线逻辑工作台")
         root.geometry("1024x700")
         root.minsize(620, 440)
@@ -1058,9 +1058,15 @@ class Workbench:
         self._write(self.query_result, _unqueried_text(self.query_target_value.get().strip(), self.snapshot,
                                                       unavailable=self.snapshot_unavailable))
 
+    def _port_is_queryable(self, key):
+        if self.snapshot is None or not key:
+            return False
+        saved = self.snapshot.get("configuration")
+        return not saved or key in saved["requirements"]["ports"]
+
     def query_selected_port(self):
         selected = self.port.get()
-        if self.snapshot is None or not selected:
+        if not self._port_is_queryable(selected):
             return
         self.port_query_target = "port/" + selected
         self._set_query_target(self.port_query_target)
@@ -1093,7 +1099,7 @@ class Workbench:
         self.query_button.configure(state="normal" if active else "disabled")
         if hasattr(self, "fact_button"):
             self.fact_button.configure(state="normal" if active else "disabled")
-        self.query_port_button.configure(state="normal" if active and self.port.get() else "disabled")
+        self.query_port_button.configure(state="normal" if self._port_is_queryable(self.port.get()) else "disabled")
         button = getattr(self, "seed_button", None)
         if button is not None:
             available = editable and self.draft is None and _seed_draft(self.seed_basis) is not None
@@ -1159,7 +1165,7 @@ class Workbench:
             self.check.set("")
             self.port_query_target = ""
             self._set_query_target("configuration")
-        self._display_snapshot(snapshot, draft, preserve_draft=same)
+        self._display_snapshot(snapshot, draft, preserve_draft=same, exact_port=same)
         self.tabs.select(0)
         self._say(self._draft_readback_message("已打开；未写入工程。到「工程配置」查看。"))
         return True
@@ -1286,7 +1292,8 @@ class Workbench:
                     lines.append(f"未应用 {form[0]} · {code}：{_input_text(value)}")
         return "\n\n".join(lines)
 
-    def _display_snapshot(self, snapshot, draft, *, preserve_draft=False, preserve_pending=False):
+    def _display_snapshot(self, snapshot, draft, *, preserve_draft=False, preserve_pending=False,
+                          exact_port=False):
         self._remember_draft_basis()
         keep = preserve_draft and self._draft_has_local_input()
         redraw = not preserve_draft or self.draft != draft or self.dirty_form or self.draft_loaded
@@ -1303,10 +1310,15 @@ class Workbench:
             self.draft_loaded = False
         self.project_name.set(f"{snapshot['project_id']} · {snapshot['revision']}（任务代 {snapshot['generation']}）")
         self._write(self.overview, _overview_text(snapshot) + "\n\n" + self._entry_guidance())
+        tracked_key = self.port_query_target.removeprefix("port/")
+        if exact_port and tracked_key and not self._port_is_queryable(tracked_key):
+            if self.query_target.get() == self.port_query_target:
+                self._set_query_target("configuration")
+            self.port_query_target = ""
         self._query_target_changed()
         options = _declaration_options(draft, self.seed_basis, snapshot.get("configuration"), explicit=False)
         if not keep and (redraw or options != self.options):
-            self._set_draft(draft)
+            self._set_draft(draft, exact_port=exact_port)
         else:
             # Do not rewrite port widgets while the operator still owns their input.
             self._show_saved_lock(self.port.get())
@@ -1403,32 +1415,33 @@ class Workbench:
                 self.pending_seen_advance = True
             observed = _pending_readback(snapshot, pending)
             if observed == "ID_UNPROVEN":
-                self._display_snapshot(snapshot, draft, preserve_draft=True, preserve_pending=True)
+                self._display_snapshot(snapshot, draft, preserve_draft=True, preserve_pending=True, exact_port=True)
                 retry = "可重读或精确重试。" if self._can_retry_pending() else "父版已变，仅可重读核对，不重送。"
                 self._say("已存历史有同编号，但未能核对为本次请求；仍保留原请求。" + retry)
                 return
             if observed == "UNPROVEN":
-                self._display_snapshot(snapshot, draft, preserve_draft=True, preserve_pending=True)
+                self._display_snapshot(snapshot, draft, preserve_draft=True, preserve_pending=True, exact_port=True)
                 retry = "可显式重试同一次确认。" if self._can_retry_pending() else "父版已变，不重送。"
                 self._say("尚未在当前已核历史确认本次请求；保留编号，" + retry)
                 return
-            self._display_snapshot(snapshot, draft, preserve_draft=observed != "CONFIRMED")
+            self._display_snapshot(snapshot, draft, preserve_draft=observed != "CONFIRMED", exact_port=True)
             if observed == "CONFIRMED":
                 self._say(f"本次确认已在工程原件中核实 · {pending.actor} · {pending.operation_id}")
             else:
                 self._say("父版已推进，但已核历史没有本次编号；旧候选已丢弃。先核对保留输入，再重新试配。")
             return
-        self._display_snapshot(snapshot, draft, preserve_draft=True)
+        self._display_snapshot(snapshot, draft, preserve_draft=True, exact_port=True)
         self._say(self._draft_readback_message("已依据工作区原件重读；未写入工程。"))
 
-    def _set_draft(self, draft):
+    def _set_draft(self, draft, *, exact_port=False):
         old_port = self.port.get()
         self.draft, self.candidate, self.dirty_form = draft, None, False
         self.preview_result = None
         self.options = _declaration_options(draft, self.seed_basis, (self.snapshot or {}).get("configuration"),
                                             explicit=self.draft_loaded)
         self.port.configure(values=tuple(self.options))
-        self.port.set(old_port if old_port in self.options else next(iter(self.options), ""))
+        fallback = "" if exact_port else next(iter(self.options), "")
+        self.port.set(old_port if old_port in self.options else fallback)
         self._sync_checks()
         self._set_controls()
         self.select_port()
