@@ -56,3 +56,13 @@ python -X utf8 -B -m unittest discover -s tests -p test_configuration_cli.py -v
 该入口不会排队、调用检查器或占用预算；输出中的零计数只覆盖这次配置预览，不能用作全工程的执行账本。命令记录调用方提供的操作者标识，不做身份认证，也不判断固件、实板、制造或工程放行。
 
 提交后丢失响应时，可信逻辑宿主可[按原操作核对回执](operation-receipt.md)，无需重新确认。
+
+### 核对缺失的检查计划
+
+配置确认后，工作区换代可能需要重新登记规划原件。只读取本次可恢复的信息：
+
+```sh
+python -m forgepcb config plan-recovery --db DB --origin ORIGIN --pin PIN
+```
+
+尾针须独立取得并与当前工作区匹配。报告列出要重新取得的登记原件，以及仍有确认依据、无需重提的设置。`status: OK` 只表示报告可读，能否规划看 `plan.status`，工程门禁看 `plan.gate`。此命令不写工作区、不重提配置、不派发检查。
