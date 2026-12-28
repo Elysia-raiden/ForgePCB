@@ -219,7 +219,7 @@ def _changes_with_uid(a, b):
             if (left != right
                     or (type(left) is bool and type(right) in (int, float))
                     or (type(right) is bool and type(left) in (int, float))):
-                yield "property", [y.ref, field, left, right], None
+                yield "property", [y.ref, field, left, right], uid
         for pin in sorted(x.pins.keys() | y.pins.keys()):
             left, right = x.pins.get(pin), y.pins.get(pin)
             if left != right and not (left in renames and renames[left] == right):
@@ -237,6 +237,7 @@ def compare(a, b, limit=5):
     sample = defaultdict(list)
     pin_ids = []
     ref_rename_ids = []
+    property_ids = []
     for kind, detail, uid in _changes_with_uid(a, b):
         totals[kind] += 1
         if len(sample[kind]) < limit:
@@ -245,6 +246,8 @@ def compare(a, b, limit=5):
                 pin_ids.append(uid)
             elif kind == "ref_rename":
                 ref_rename_ids.append(uid)
+            elif kind == "property":
+                property_ids.append(uid)
     report = {"before": stats(a), "after": stats(b), "counts": dict(totals),
               "sample": dict(sample), "omitted": sum(max(0, n-limit) for n in totals.values())}
     # Match the visible prefix in changes(), using identity from its own side.
@@ -257,6 +260,8 @@ def compare(a, b, limit=5):
         sample_object_ids["pin"] = pin_ids
     if ref_rename_ids:
         sample_object_ids["ref_rename"] = ref_rename_ids
+    if property_ids:
+        sample_object_ids["property"] = property_ids
     if sample_object_ids:
         report["sample_object_ids"] = sample_object_ids
     return report
