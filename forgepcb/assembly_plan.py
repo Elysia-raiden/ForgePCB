@@ -40,7 +40,8 @@ def _text(value):
 def resolve(design, *, native=None, fingerprint=None):
     """独立调用核对设计及声明；原生导出时还须与同版双网表的身份逐件一致。"""
     parts = {}
-    if not isinstance(design.get("parts"), list) or not design["parts"]:
+    if (type(design) in (list, bool, int, float, type(None), str)
+            or not isinstance(design.get("parts"), list) or not design["parts"]):
         raise ValueError("缺少非空的装配设计器件清单，无法证明齐套")
     for part in design["parts"]:
         if not isinstance(part, dict) or part.keys() & {"state", "installation", "assembly", "dnp"}:
