@@ -998,7 +998,7 @@ class LogicalHost:
         return dict(status="PAGE", observation_id=key, source_ids=ids, start=page.start,
                     count=len(page.items), complete=page.start == 0 and token is None, next_cursor=token)
 
-    def _read_fragment(self, target, source_id, first_line, last_line):
+    def _read_fragment(self, target, source_id, first_line, last_line, *, delivery=None):
         from .logical_object_facts import FragmentAccess, read_fragment
         from base64 import b64encode
 
@@ -1025,8 +1025,16 @@ class LogicalHost:
                 return None
             return grant
 
+        if delivery is not None:
+            def retire():
+                with self._candidate_review_position.hold():
+                    if self._fragment_selection is selection:
+                        self._fragment_selection = None
+
+            delivery.bind(current, retire)
+
         result = read_fragment(service, target, expected_pin=pin, source_id=source_id,
-                               first_line=first_line, last_line=last_line, authorize=authorize)
+                               first_line=first_line, last_line=last_line, authorize=authorize, _delivery=delivery)
         if not current():
             if self._fragment_selection is selection:
                 self._fragment_selection = None
@@ -1036,7 +1044,7 @@ class LogicalHost:
             return {"status": "HOLD"}
         return dict(status="AVAILABLE", observation_id=key, content_base64=b64encode(result.content).decode("ascii"))
 
-    def _fragment_request(self, msg):
+    def _fragment_request(self, msg, *, delivery=None):
         from .logical_object_facts import _MAX_FRAGMENT_LINES, _sha, _target
 
         fields = {"op", "observation_id", "target"}
@@ -1054,7 +1062,8 @@ class LogicalHost:
             return {"status": "STALE"}
         if op == "fragment-sources":
             return self._fragment_sources(msg["target"])
-        return self._read_fragment(msg["target"], msg["source_id"], msg["first_line"], msg["last_line"])
+        return self._read_fragment(msg["target"], msg["source_id"], msg["first_line"], msg["last_line"],
+                                   delivery=delivery)
 
     def request(self, msg):
         with self._candidate_review_position.hold():
@@ -1129,7 +1138,7 @@ def serve(host, source, sink):
     """No filesystem or write parameters are accepted on the request channel."""
     for line in source:
         with ExitStack() as delivery:
-            pose = None
+            pose = fragment = None
             try:
                 message = json.loads(line, object_pairs_hook=unique_object)
                 if (isinstance(host, ProjectHost) and type(message) is dict
@@ -1141,6 +1150,13 @@ def serve(host, source, sink):
                 elif (type(host) is LogicalHost and not host.closed and type(message) is dict
                       and message.get("op") == "candidate-review-pair"):
                     result = host._deliver_candidate_review(message, delivery)
+                elif (type(host) is LogicalHost and not host.closed and type(message) is dict
+                      and message.get("op") == "read-fragment"):
+                    from .logical_object_facts import _FragmentDelivery
+
+                    fragment = _FragmentDelivery(delivery, host._candidate_review_position)
+                    with host._candidate_review_position.hold():
+                        result = host._fragment_request(message, delivery=fragment)
                 else:
                     result = host.request(message)
             except (ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error):
@@ -1149,6 +1165,10 @@ def serve(host, source, sink):
             if (pose is not None and result.get("status") == "REFERENCE_ONLY"
                     and not pose.admit(delivery)):
                 wire = '{"status":"STALE"}\n'
+            if fragment is not None and result.get("status") == "AVAILABLE":
+                refused = fragment.finish()
+                if refused is not None:
+                    wire = '{"status":"' + refused + '"}\n'
             sink.write(wire)
             sink.flush()
         if host.closed:

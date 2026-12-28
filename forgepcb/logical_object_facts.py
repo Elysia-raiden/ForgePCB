@@ -1,4 +1,5 @@
 """A10: bounded evidence projection over the existing pinned logical query."""
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, fields, replace
 import json
 import os
@@ -571,7 +572,60 @@ def _authorization(authorize, workspace, cut, target, source_id, binding):
     return None
 
 
-def read_fragment(service, target, *, expected_pin, source_id, first_line, last_line, authorize=None):
+class _FragmentDelivery:
+    """One stdio frame with a pinned byte authorization and actual write lifetime."""
+
+    def __init__(self, stack, position):
+        self._stack = stack
+        self._position = position
+        self._pending = None
+        self._current = None
+        self._retire = None
+
+    def bind(self, current, retire):
+        self._current, self._retire = current, retire
+
+    def stage(self, pending, check):
+        self._stack.callback(pending.close)
+        self._pending = check
+
+    def finish(self):
+        try:
+            if self._pending is not None and self._pending():
+                return None
+        except _READ_ERRORS:
+            pass
+        status = "STALE" if self._current is not None and not self._current() else "HOLD"
+        if self._retire is not None:
+            self._retire()
+        return status
+
+    def admit(self, service, opened, origin, workspace, state, cut, still_granted):
+        # This is the original reader's terminal sample, on its original
+        # handle but after encoding. Never run external authority callbacks
+        # once the downstream publication locks have been taken.
+        if not self._current() or not _current(service, opened, workspace, state, final_check=still_granted):
+            return False
+        with ExitStack() as guard:
+            guard.enter_context(self._position.hold(disclose=True))
+            if not self._current():
+                return False
+            writer = guard.enter_context(service._workspace(write=True))
+            writer._db.execute("PRAGMA busy_timeout=0")
+            live = writer.recover(expected=cut.pin)
+            if _cut(live) != cut or _blocked(live):
+                return False
+            guard.enter_context(writer._delivery_guard(cut.pin, cut.generation,
+                                                       fixed_pin=True, require_clear=False))
+            if (not self._current() or not os.path.samestat(opened, service.database_path.stat())
+                    or not os.path.samestat(origin, service.origin_path.stat())
+                    or _anchor(service.origin_path) != service.workspace_origin):
+                return False
+            self._stack.callback(guard.pop_all().close)
+            return True
+
+
+def read_fragment(service, target, *, expected_pin, source_id, first_line, last_line, authorize=None, _delivery=None):
     """One bounded fragment of a selected registered logical original.
 
     No path reader, upload, model route or native data. Only the host may
@@ -587,7 +641,8 @@ def read_fragment(service, target, *, expected_pin, source_id, first_line, last_
         return unavailable
     try:
         opened = service.database_path.stat()
-        with service._workspace() as workspace:
+        with ExitStack() as pending:
+            workspace = pending.enter_context(service._workspace())
             state = workspace.recover(expected=expected_pin)
             if _blocked(state):
                 return unavailable
@@ -619,6 +674,14 @@ def read_fragment(service, target, *, expected_pin, source_id, first_line, last_
             def still_granted():
                 return _authorization(authorize, workspace, cut, target, source_id, binding) == permission
 
+            if _delivery is not None:
+                origin = service.origin_path.stat()
+
+                def admit():
+                    return _delivery.admit(service, opened, origin, workspace, state, cut, still_granted)
+
+                _delivery.stage(pending.pop_all(), admit)
+                return Fragment("AVAILABLE", location=result.location, content=result.content)
             if _current(service, opened, workspace, state, final_check=still_granted):
                 return Fragment("AVAILABLE", location=result.location, content=result.content)
     except _READ_ERRORS:
