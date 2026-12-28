@@ -64,6 +64,29 @@ class ReviewTests(unittest.TestCase):
     def compare(self, *trials, policy=POLICY):
         return compare(policy, BASE, readback(BASE), trials)
 
+    def test_known_protected_copper_must_survive_actual_readback(self):
+        guard = Shape("neigh", "unselected", "trace", ("L1",), Rect(6, 6, 7, 7), "native:neigh")
+        old = replace(BASE, shapes=(*BASE.shapes, guard))
+        trial = candidate("new", extra_shapes={guard.object_id: guard})
+        draft = replace(trial.proposal, parent_hash=old.fingerprint)
+        trial = replace(trial, proposal=draft)
+        policy = replace(POLICY, parent_hash=old.fingerprint, protected_ids=(*POLICY.protected_ids, guard.object_id))
+
+        def add(book, item):
+            return replace(book, copper=replace(book.copper, nodes=(*book.copper.nodes, item)))
+
+        prior = add(readback(old), Node(guard.object_id, "L1", "trace", True, "parent:protected-copper"))
+        restored = add(trial.readback, Node(guard.object_id, "L1", "trace", True, "candidate:protected-copper"))
+        wrong = add(trial.readback, Node(guard.object_id, "L2", "trace", True, "candidate:wrong-layer"))
+        for read, expected in ((restored, "READY_FOR_REVIEW"), (trial.readback, "UNKNOWN"),
+                               (wrong, "UNKNOWN"), (restored, "READY_FOR_REVIEW")):
+            row, = compare(policy, old, prior, (replace(trial, readback=read),))["trials"]
+            self.assertEqual(row["state"], expected)
+            if expected == "UNKNOWN":
+                self.assertIn(dict(reason="protected_copper_identity_unverified", subject=guard.object_id,
+                                   state="UNKNOWN"), row["issues"])
+                self.assertTrue(row["channels"])  # independent monitored paths stay visible.
+
     def test_shorter_route_with_reference_gap_never_beats_verified_trial(self):
         short = candidate("short", length=40, plane_split=True)
         longer = candidate("other", length=55, via_count=1)

@@ -287,6 +287,44 @@ def _bound(native, readback, proposal):
     return ""
 
 
+def _protected_copper_gaps(policy, native, parent, candidate):
+    """Retain exact protected identities the parent actually linked to copper.
+
+    Node and native-object spaces are not generally interchangeable. Only an
+    exact parent identity with matching primitive kind and layer establishes a
+    continuity obligation here; never guess mappings from envelopes or counts.
+    """
+    shapes = {shape.object_id: shape for shape in native.shapes}
+    before_nodes, after_nodes = ({n.node_id: n for n in book.copper.nodes}
+                                 for book in (parent, candidate))
+    before_vias, after_vias = ({v.via_id: v for v in book.copper.vias}
+                               for book in (parent, candidate))
+    gaps = []
+    for uid in sorted(policy.protected_ids):
+        shape = shapes.get(uid)
+        if shape is None:
+            continue
+        kind = {"trace": "trace", "pour": "plane"}.get(shape.kind)
+        if kind is not None:
+            original, observed = before_nodes.get(uid), after_nodes.get(uid)
+            if original is None or original.kind != kind or original.layer not in shape.layers:
+                continue
+            matched = observed is not None and (observed.kind, observed.layer) == (
+                original.kind, original.layer)
+        elif shape.kind == "via":
+            original, observed = before_vias.get(uid), after_vias.get(uid)
+            if (original is None or original.start_layer not in shape.layers
+                    or original.end_layer not in shape.layers):
+                continue
+            matched = observed is not None and (observed.start_layer, observed.end_layer, observed.plated) == (
+                original.start_layer, original.end_layer, original.plated)
+        else:
+            continue
+        if not matched:
+            gaps.append(_issue("protected_copper_identity_unverified", subject=uid, state="UNKNOWN"))
+    return gaps
+
+
 def _read_channel(book, channel, assembly_evidence=None, covered_reference_sources=None,
                   consumed_device_sources=None, consumed_copper_sources=None):
     nodes = {n.node_id for n in book.copper.nodes}
@@ -352,6 +390,7 @@ def _review(policy, before, base_book, trial):
                 issues.append(_issue(gap, subject=label, state="UNKNOWN"))
         if not any(i["reason"] in ("readback_snapshot_mismatch", "independent_readback_missing",
                                   "actual_fill_or_coverage_missing") for i in issues):
+            issues.extend(_protected_copper_gaps(policy, before, base_book, new_book))
             if base_book.fill_ref == new_book.fill_ref:
                 issues.append(_issue("candidate_fill_not_fresh", state="UNKNOWN"))
             if base_book.copper.layers != new_book.copper.layers:

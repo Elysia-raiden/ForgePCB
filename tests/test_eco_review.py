@@ -134,6 +134,35 @@ class EcoTests(TestCase):
         self.assertEqual(trial.settle(LIVE, AFTER, route_proof(AFTER))["state"], "LATE_ARCHIVED")
         self.assertEqual(len(trial.late_receipts), 1)
 
+    def test_protected_copper_hole_rolls_back_until_new_valid_trial(self):
+        neighbor = route.Shape("KEEP", "neighbor", "trace", ("L1",), Rect(11, 4, 12, 8), "native:neighbor")
+        base = replace(BASE, native=replace(BASE.native, shapes=(*BASE.native.shapes, neighbor)))
+        after = replace(AFTER, native=replace(AFTER.native, shapes=(*AFTER.native.shapes, neighbor)))
+        policy = replace(POLICY, parent_hash=base.native.fingerprint, protected_ids=(*POLICY.protected_ids, "KEEP"))
+        live = replace(LIVE, frame_hash=base.fingerprint)
+
+        def witnessed(frame):
+            proof = route_proof(frame)
+            node = Node("KEEP", "L1", "trace", True, "protected-actual:" + frame.native.revision)
+            return replace(proof, copper=replace(proof.copper, nodes=(*proof.copper.nodes, node)))
+
+        def begin():
+            trial = eco.DryRun(OLD, base, policy, witnessed(base), live)
+            requested = plan(trial, base=base, policy=policy)
+            self.assertEqual(trial.stage(requested, approval(requested, live), live)["state"], "AWAITING_READBACK")
+            return trial
+
+        trial = begin()
+        rejected = trial.settle(live, after, route_proof(after))
+        self.assertEqual(rejected["state"], "ROLLED_BACK")
+        self.assertIn("route_reverification_not_ready", rejected["reasons"])
+        self.assertEqual(trial.active_native, base.native)
+        self.assertEqual(trial.settle(live, after, witnessed(after))["state"], "LATE_ARCHIVED")
+        restored = begin().settle(live, after, witnessed(after))
+        self.assertEqual(restored["state"], "VERIFIED_DRY_RUN")
+        self.assertFalse(restored["write_authorized"])
+        self.assertFalse(restored["release_authorized"])
+
     def test_whitelisted_route_still_cannot_change_kept_slice_or_pins(self):
         for observed, reason in (
                 (replace(AFTER, piece_geometry=(("AB", "changed-arc:same-length"),)), "kept_geometry_changed"),
