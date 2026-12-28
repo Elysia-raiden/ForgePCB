@@ -17,6 +17,26 @@ MODES = [("ordinary", {}), ("drc", {"drc": True}), ("ground-count", {"drc": True
          ("ground_geometry", {"drc": True, "ground": True, "ground_geometry": True})]
 
 
+# Independent synthetic disk representation, not an adapter response.
+def ground_board_original(owner, net, boundary, fills):
+    def raw_paths(path):
+        return path if isinstance(path[0], list) else [path]
+
+    rows = (
+        (dict(type="DOCHEAD"), dict(docType="PCB", uuid="pcb", client="synthetic")),
+        (dict(type="LAYER", ticket=1, id=json.dumps(["LAYER", 2])),
+         dict(layerId=2, layerType="BOTTOM", use=True)),
+        (dict(type="POUR", ticket=2, id=owner),
+         dict(layerId=2, netName=net, path=raw_paths(boundary))),
+        (dict(type="POURED", ticket=3, id=json.dumps(["POURED", owner])),
+         dict(pourFill=[row | dict(path=raw_paths(row["path"])) for row in fills])),
+        (dict(type="PAD_NET", ticket=4, id=json.dumps(["PAD_NET", "unit", "01", "pad"])),
+         dict(padNet="N1")),
+    )
+    return "".join(json.dumps(head) + "||" + json.dumps(body) + "|\n"
+                   for head, body in rows).encode()
+
+
 class ExportSnapshotTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -31,7 +51,9 @@ class ExportSnapshotTests(unittest.TestCase):
             "synthetic.eprj3": json.dumps(dict(name="synthetic", format="folder", profile={
                 "pcbs": {"pcb": {}}, "sheets": {"sheet": {}}})).encode(),
             "pages/sheet.esch2": b"SCH_PAGE|\r\n",
-            "boards/pcb.epcb2": b'["PAD_NET",{"pad":"01","net":"N1"}]|\n',
+            "boards/pcb.epcb2": ground_board_original(
+                "ground", "GND", ["R", 22, 50, 48, 28, 0, 0],
+                [dict(id="solid", fill=True, strokeWidth=0, path=["R", 25, 45, 30, 20, 0, 0])]),
             "local.ecfg": b'["CONFIG",{"val":0}]|\n',
             "local.evar": b'["VAR",{}]|\n',
         }
@@ -42,6 +64,14 @@ class ExportSnapshotTests(unittest.TestCase):
         self.unchanged = self.bytes_at(self.root)
         self.fingerprint = project.digest({k: sha256(data).hexdigest() for k, data in self.native.items()})
         self.copy = None
+
+    def ground_original(self, *, owner="ground", net="GND", boundary, fills):
+        key = "boards/pcb.epcb2"
+        data = ground_board_original(owner, net, boundary, fills)
+        self.native[key] = data
+        self.write(self.root, key, data)
+        self.unchanged = self.bytes_at(self.root)
+        self.fingerprint = project.digest({k: sha256(v).hexdigest() for k, v in self.native.items()})
 
     @staticmethod
     def write(folder, key, data):

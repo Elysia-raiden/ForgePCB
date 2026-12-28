@@ -130,6 +130,10 @@ class ExportReadinessTests(TestCase):
             "withGeometry": True, "path": ["R", 22, 50, 48, 28, 0, 0],
             "endpointNet": "REF", "pourNet": "REF" if "ground_target" in opts else "GND",
         } | data
+        if opts.get("ground_geometry"):
+            self.work.ground_original(net=fields["pourNet"], boundary=fields["path"],
+                                      fills=[dict(id=row["id"], fill=row["fill"], strokeWidth=row["lineWidth"],
+                                                  path=fields["path"]) for row in fields["fills"]])
         (suites / "node-fixture.json").write_text(json.dumps(fields), encoding="utf-8")
         args = self.work.options(opts)
         args.node = coverage._NODE

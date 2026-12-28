@@ -158,6 +158,7 @@ class GroundExportCoverage(TestCase):
                                  path=[0.5, 20, "L", 18, 21.5, 22, 24, "ARC", -90, 35, 29]),
                             dict(id="stroke-two", fill=False, strokeWidth=0.25, path=[[1, 2, "L", 5, 6]]),
                         ])
+        self.fixture.ground_original(owner="G-raw", boundary=observed["boundary"], fills=observed["fills"])
         for fail in (False, True):
             def edit(values):
                 values.update(groundGeometry=observed, groundFills=3)
@@ -169,6 +170,32 @@ class GroundExportCoverage(TestCase):
                 self.assertEqual(report["ground_fills"], 3)
                 self.assertEqual(payload["groundGeometry"], observed)
                 self.assertNotIn("physical", report)
+
+    def test_equal_count_with_wrong_face_member_is_refused_before_seal(self):
+        opts = COUNT | {"ground_geometry": True}
+        boundary = ["R", 22, 50, 48, 28, 0, 0]
+        bottom = dict(id="bottom-solid", fill=True, strokeWidth=0,
+                      path=["R", 25, 45, 30, 20, 0, 0])
+        other_face = dict(id="top-solid", fill=True, strokeWidth=0,
+                          path=["R", 10, 40, 20, 10, 0, 0])
+        self.fixture.ground_original(boundary=boundary, fills=[bottom])
+
+        def observe(value, row):
+            value["groundGeometry"]["fills"] = [row]
+
+        self.rejected(opts, lambda v: observe(v, other_face), "raw.fills[0].id")
+        self.rejected(opts, lambda v: observe(v, bottom | {"path": other_face["path"]}), "raw.fills[0].path")
+        board = self.fixture.native["boards/pcb.epcb2"]
+        wrong_role = board.replace(b'"layerType": "BOTTOM"', b'"layerType": "SIGNAL"')
+        self.assertNotEqual(board, wrong_role)
+        self.fixture.native["boards/pcb.epcb2"] = wrong_role
+        self.fixture.write(self.fixture.root, "boards/pcb.epcb2", wrong_role)
+        self.fixture.unchanged = self.fixture.bytes_at(self.fixture.root)
+        self.rejected(opts, lambda v: observe(v, bottom), "saved.layers")
+        self.fixture.ground_original(boundary=boundary, fills=[bottom])
+        report, raw = self.exported(opts, lambda v: observe(v, bottom))
+        self.assertEqual((report["status"], raw["groundGeometry"]["fills"]), ("PASS", [bottom]))
+
 
 # 合成启动器仅向实际 export-nets.js 注入 API；真正运行 Node 与 Python export，
 # 不调用 EDA，也不伪造 Python 收到的成功结果。
@@ -364,7 +391,9 @@ class NativeCollectionCoverage(TestCase):
         self.fixture.out.unlink()
         paths = [["R", 1.25, 20.5, 11, 10, 0, 0], [2.125, 9, "ARC", 180, 4.5, 9]]
         items = [dict(id="raw-stroke", fill=False, lineWidth=0.125)]
-        got = cli.export(self.args(opts, dict(fills=items, withGeometry=True, path=paths)))
+        data = dict(fills=items, withGeometry=True, path=paths)
+        self.saved_node_original(data)
+        got = cli.export(self.args(opts, data))
         _, _, seal = nets.decode(self.fixture.out.read_bytes())
         value = json.loads(self.fixture.out.read_bytes())["value"]
         self.assertEqual((got["ground_fills"], seal["editor"]), (1, "synthetic-node"))
@@ -387,7 +416,16 @@ class NativeCollectionCoverage(TestCase):
                     fills=[dict(id="native-raw-region", fill=True, lineWidth=0),
                            dict(id="native-raw-stroke", fill=False, lineWidth=0.125)])
 
+    def saved_node_original(self, native):
+        boundary = native.get("boundary", native.get("path"))
+        paths = native.get("paths") or [native["path"]] * len(native["fills"])
+        fills = [dict(id=o["id"], fill=o["fill"], strokeWidth=o["lineWidth"], path=path)
+                 for o, path in zip(native["fills"], paths, strict=True)]
+        self.fixture.ground_original(net=native.get("pourNet", "GND"), boundary=boundary, fills=fills)
+
     def export_paths(self, opts, data):
+        if opts.get("ground_geometry"):
+            self.saved_node_original(data)
         got = cli.export(self.args(opts, data))
         raw = self.fixture.out.read_bytes()
         _, _, proof = nets.decode(raw)
@@ -496,6 +534,7 @@ class NativeCollectionCoverage(TestCase):
             data = dict(fills=[dict(id="calibrated", fill=True, lineWidth=0)], withGeometry=True,
                         path=["R", 22, 50, 48, 28, 0, 0], endpointNet=net, pourNet=net)
             with self.subTest(net=net):
+                self.saved_node_original(data)
                 report = cli.export(self.args(opts, data))
                 observed = json.loads(self.fixture.out.read_bytes())["value"]
                 self.assertEqual(report["status"], "PASS")

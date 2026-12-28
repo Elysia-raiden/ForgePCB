@@ -212,6 +212,39 @@ def _equal(left, right):
             _require(a == b, f"raw.fills[{i}].{field}", "saved/reopened values differ", conflict=True)
 
 
+def require_saved_export_ground(root, files, payload, geometry):
+    """Bind exported v1 geometry to the frozen saved board before sealing.
+
+    The adapter's collection is nested under a pour but individual rows
+    carry no independent parent/layer. Counts and equal requested net
+    names cannot establish ownership of those rows.
+    """
+    try:
+        board_path, = (p for p in files if p.lower().endswith(".epcb2"))
+        entry_path, = (p for p in files if p.lower().endswith(".eprj3"))
+        entry = native_poses._object(native_poses._saved_bytes(root, files, entry_path))
+        pcb_id, = entry["profile"]["pcbs"]
+        document = native_poses._read_saved(native_poses._saved_bytes(root, files, board_path), pcb_id,
+                                            strict_layer_keys=True)
+        saved = _saved_raw(document)
+        layer = document.board.get(board.normalized(project.canonical(["LAYER", saved.layer])))
+        _require(saved.layer == 2 and layer is not None and layer.kind == "LAYER" and layer.body is not None
+                 and layer.body.get("layerType") == "BOTTOM" and layer.body.get("use") is True,
+                 "saved.layers", "保存版未证明所选层为启用的底铜")
+        exact = _json(payload, "reopened.receipt")["value"]["groundGeometry"]
+        sealed = _json(project.canonical(geometry), "sealed.groundGeometry")
+        keys = ("pour_id", "parent_id", "net", "layer", "boundary", "fills")
+        reopened = _raw(*(exact[k] for k in keys), "reopened", reopened=True)
+        _equal(saved, reopened)
+        # The actual receipt uses the Python-serialized value. Do not silently
+        # round a valid exact original into something else at publication.
+        _equal(reopened, _raw(*(sealed[k] for k in keys), "sealed", reopened=True))
+    except _Gap as exc:
+        raise ValueError(f"导出覆盖 UNKNOWN：value.groundGeometry：{exc.location}：{exc.reason}") from None
+    except (ArithmeticError, AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        raise ValueError("导出覆盖 UNKNOWN：value.groundGeometry：无法核对冻结版保存原件") from None
+
+
 def _rectangle_equivalence(saved, reopened, records, expected_net):
     # Only representation may differ. Never ignore the boundary/result
     # identity, actual layer, net, fill bit, line width or extra paths.

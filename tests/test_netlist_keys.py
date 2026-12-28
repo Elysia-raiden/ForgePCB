@@ -67,6 +67,10 @@ class NetlistKeysTests(TestCase):
             "path": ["R", 22, 50, 48, 28, 0, 0],
             "pourNet": "REF" if "ground_target" in opts else "GND",
         } | fixture
+        if opts.get("ground_geometry"):
+            self.fixture.ground_original(net=data["pourNet"], boundary=data["path"],
+                                         fills=[dict(id=row["id"], fill=row["fill"], strokeWidth=row["lineWidth"],
+                                                     path=data["path"]) for row in data["fills"]])
         (self.fixture.scripts / "node-fixture.json").write_text(json.dumps(data), encoding="utf-8")
         args = self.fixture.options(opts)
         args.node = pour.NODE

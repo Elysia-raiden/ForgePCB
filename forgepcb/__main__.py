@@ -101,8 +101,11 @@ def export(args):
             raise ValueError(str(error)) from None
         count = export_coverage.ground_count(raw["value"]) if options["ground"] else None
         if options.get("ground_geometry"):
+            from .pour_evidence import require_saved_export_ground
+
             export_coverage.ground_geometry(raw["value"], count,
                                             target=options.get("ground_target"), sides=(sch, pcb))
+            require_saved_export_ground(copy, frozen, payload, raw["value"]["groundGeometry"])
         report = nets.check(sch, pcb, args.limit)
         if options["drc"]:
             drc = raw["value"]["drc"]
