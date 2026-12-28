@@ -417,6 +417,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
             parser.error("补充原件需同版 --identity 及 --evidence")
     if args.command == "config" and args.config_action == "seed" and args.draft_only:
         return configuration_cli.run_seed_draft_only(args)
+    if args.command == "config" and args.config_action == "query" and args.mode is not None:
+        return configuration_cli.run_mode_port_query(args)
     if args.command == "workbench" and ((args.db is None) != (args.origin is None)
                                         or (args.pin is not None and args.db is None)):
         parser.error("工作台需一并指定 --db 和 --origin；--pin 只能用于显式打开工作区")

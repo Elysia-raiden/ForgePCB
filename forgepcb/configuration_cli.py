@@ -1,5 +1,7 @@
 """Persistent logical project configuration; never runs checks or writes native EDA data."""
+from contextlib import ExitStack
 import json
+import os
 from math import isfinite
 from pathlib import Path
 import sqlite3
@@ -76,6 +78,7 @@ def add_parser(commands):
         if action == "query":
             parser.add_argument("--target", required=True, help="逻辑事实 ID、port/<ID> 或 check/<ID>")
             parser.add_argument("--since-revision", help="同一工作区已提交的逻辑基础版")
+            parser.add_argument("--mode", help="只读当前已确认的端口工况，不与 --since-revision 混用")
         if action == "results":
             parser.add_argument("--check-id", help="详情检查 ID；与 scope、mode 一并指定")
             parser.add_argument("--scope", help="精确范围")
@@ -175,6 +178,123 @@ def run_seed_draft_only(args):
     return 0
 
 
+_PORT_QUERY_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+                      OverflowError, RecursionError, sqlite3.Error)
+
+
+def _mode_port_projection(state, target, mode, cut):
+    from . import configuration_query, configuration_workflow as workflow, port_candidate_dependencies as evidence, resources
+
+    if mode != cut.mode:
+        return None
+    public = configuration_query.query(state, target=target)
+    if (public["status"] != "OK" or "current_configuration_source_unavailable" in public["gaps"]
+            or "workspace_lock_intent_source_unverified" in public["gaps"]):
+        return None
+    cfg, task = state["configuration"], state["task"]
+    library = evidence._source(cfg["library"])
+    policy = evidence._registered(task, evidence._source(cfg["policy"]), unique_ref=True)
+    if workflow._policy(policy) != library:
+        return None
+    source = evidence._registered(task, library)
+    if not workflow._library_shape(source):
+        return None
+    active = evidence._active_allocations(mode, cfg["assignment"], cfg["requirements"],
+                                         cfg["effective_requirements"], resources.capabilities(source), source)
+    port = target.removeprefix("port/")
+    instance = active.get(port)
+    if instance is None:
+        return None
+    assignment = public["rows"][target]["assignment"]
+    mode_row = public["rows"].get("mode/" + mode)
+    if mode_row != {"resource_state": instance} or assignment["instance"] != instance:
+        return None
+    locations = {where for role, signal in assignment["signals"].items()
+                 for where in (workflow._path("functions", instance, role),
+                               workflow._path("pads", signal["pad"]))}
+    sources = [item for item in public["sources"] if item["locator"] in locations and
+               (item["reference"], item["revision"], item["sha256"]) ==
+               (library.reference, library.revision, library.sha256)]
+    if not locations or {row["locator"] for row in sources} != locations:
+        return None
+    return dict(status="OK", target=target, mode=mode, project_id=cut.project_id,
+                revision=cut.revision, pin=cut.pin, generation=cut.generation,
+                event_checkpoint=cut.event_checkpoint,
+                rows={target: {"assignment": assignment}, "mode/" + mode: mode_row},
+                sources=sources, scope="confirmed_port_mode_not_engineering_acceptance")
+
+
+def _mode_output(line, code):
+    # Once this output starts, never follow a partial failure with a second JSON line.
+    try:
+        if sys.stdout.write(line + "\n") != len(line) + 1:
+            return 2
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        return 2
+    return code
+
+
+def run_mode_port_query(args):
+    """Only the opt-in current mode query gets a delivery admission; no writer authority."""
+    from .logical_port_review import valid_selection
+    from .port_candidate_dependencies import _cut
+    from .transactions import WorkspacePinMismatch
+
+    if (not valid_selection(args.target, args.mode) or args.since_revision is not None
+            or len(args.pin) != 64 or any(ch not in "0123456789abcdef" for ch in args.pin)):
+        return _mode_output('{"status":"ERROR","reason":"invalid_port_mode_query"}', 2)
+    stale = '{"status":"STALE","reason":"port_mode_delivery_cut_unavailable"}'
+    hold = '{"status":"HOLD","reason":"port_mode_delivery_unverified"}'
+    try:
+        service = ConfigurationService._locate(args.db, args.origin)
+        database = service.database_path.stat()
+        origin = service.origin_path.stat()
+        with service._workspace() as workspace:
+            state = workspace.recover(expected=args.pin)
+            cut = _cut(state)
+            result = _mode_port_projection(state, args.target, args.mode, cut)
+        if result is None:
+            return _mode_output('{"status":"UNKNOWN","reason":"port_mode_binding_unverified"}', 1)
+        line = json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    except WorkspacePinMismatch:
+        return _mode_output(stale, 1)
+    except _PORT_QUERY_ERRORS:
+        return _mode_output(hold, 1)
+
+    def bound():
+        return (os.path.samestat(database, service.database_path.stat())
+                and os.path.samestat(origin, service.origin_path.stat())
+                and _anchor(service.origin_path) == service.workspace_origin)
+
+    transmitted = False
+    try:
+        with ExitStack() as delivery:
+            # Final admission is after encoding, before stdout. Take the existing
+            # no-row-change Workspace reservation through the actual write and flush.
+            # The read authorization is still just the pinned workspace; no
+            # user command acquires any configuration-mutation operation.
+            guard = delivery.enter_context(service._workspace(write=True))
+            guard._db.execute("PRAGMA busy_timeout=0")
+            if not bound() or _cut(guard.recover(expected=cut.pin)) != cut:
+                raise WorkspacePinMismatch("port mode cut moved")
+            delivery.enter_context(guard._delivery_guard(cut.pin, cut.generation,
+                                                          fixed_pin=True, require_clear=False))
+            if not bound():
+                raise WorkspacePinMismatch("port mode origin moved")
+            # Successful admission orders this one frame before cooperating
+            # writes. Bytes already accepted by a sink cannot be recalled.
+            transmitted = True
+            return _mode_output(line, 0)
+    except WorkspacePinMismatch:
+        if not transmitted:
+            return _mode_output(stale, 1)
+    except _PORT_QUERY_ERRORS:
+        if not transmitted:
+            return _mode_output(hold, 1)
+    return 2
+
+
 def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None,
             feedback_authorize=None):
     from .event_inputs import LogicalDesign
@@ -226,6 +346,8 @@ def command(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
     if action == "show":
         return service.show(expected_pin=pin, include_logical=getattr(args, "include_logical", False))
     if action == "query":
+        if getattr(args, "mode", None) is not None:
+            raise ValueError("工况端口查询仅能经带交付保护的 CLI 输出")
         return service.query(args.target, expected_pin=pin, since_revision=args.since_revision)
     if action == "preview":
         return service.preview(_preview_draft(args, pin), expected_pin=pin)
