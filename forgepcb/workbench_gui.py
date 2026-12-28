@@ -577,7 +577,7 @@ class Workbench:
     def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None,
                  si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None,
                  reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None,
-                 si3_navigation_authorize=None, current_request_status_reader=None):
+                 si3_navigation_authorize=None, current_request_status_reader=None, current_request_original_reader=None):
         self.si3_authorize = si3_authorize
         self.si3_navigation_authorize = si3_navigation_authorize
         self.entry_readers = (
@@ -634,7 +634,8 @@ class Workbench:
                                           reason_shelf=reason_shelf, anomaly_reader=anomaly_reader,
                                           continuation_authorize=continuation_authorize,
                                           current_request_reader=current_request_reader,
-                                          current_request_status_reader=current_request_status_reader)
+                                          current_request_status_reader=current_request_status_reader,
+                                          current_request_original_reader=current_request_original_reader)
         self.status = tk.StringVar(value="请分别选择逻辑工程数据库和独立来源锚文件。")
         status_bar = ttk.Label(root, textvariable=self.status, wraplength=600, padding=(12, 8),
                                name="workbench_status")
@@ -1293,7 +1294,7 @@ class Workbench:
         return "\n\n".join(lines)
 
     def _display_snapshot(self, snapshot, draft, *, preserve_draft=False, preserve_pending=False,
-                          exact_port=False):
+                          exact_port=False, retain_requested=False):
         self._remember_draft_basis()
         keep = preserve_draft and self._draft_has_local_input()
         redraw = not preserve_draft or self.draft != draft or self.dirty_form or self.draft_loaded
@@ -1329,7 +1330,11 @@ class Workbench:
         self._write(self.details, details)
         self._render_results()
         if self.decision_view is not None:
-            self.decision_view.reset()
+            keep_request = getattr(self.decision_view, "refresh_requested_selection", None)
+            if retain_requested and callable(keep_request):
+                keep_request()
+            else:
+                self.decision_view.reset()
 
     def _reviewed_draft_parent(self):
         if self.pending is not None or not self._draft_needs_choice():
@@ -1430,7 +1435,7 @@ class Workbench:
             else:
                 self._say("父版已推进，但已核历史没有本次编号；旧候选已丢弃。先核对保留输入，再重新试配。")
             return
-        self._display_snapshot(snapshot, draft, preserve_draft=True, exact_port=True)
+        self._display_snapshot(snapshot, draft, preserve_draft=True, exact_port=True, retain_requested=True)
         self._say(self._draft_readback_message("已依据工作区原件重读；未写入工程。"))
 
     def _set_draft(self, draft, *, exact_port=False):
@@ -1753,7 +1758,7 @@ class Workbench:
 def launch(*, open_service, initial=None, open_initial=None, continuation_reader=None, direction_reader=None,
            si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None,
            reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None,
-           si3_navigation_authorize=None, current_request_status_reader=None):
+           si3_navigation_authorize=None, current_request_status_reader=None, current_request_original_reader=None):
     """Show the local workbench. A normal close returns zero and emits no JSON."""
     try:
         import tkinter as tk
@@ -1769,7 +1774,8 @@ def launch(*, open_service, initial=None, open_initial=None, continuation_reader
                     periodic_reader=periodic_reader, reason_shelf=reason_shelf, anomaly_reader=anomaly_reader,
                     continuation_authorize=continuation_authorize, current_request_reader=current_request_reader,
                     si3_navigation_authorize=si3_navigation_authorize,
-                    current_request_status_reader=current_request_status_reader)
+                    current_request_status_reader=current_request_status_reader,
+                    current_request_original_reader=current_request_original_reader)
     if initial is not None:
         app.open_workspace(*initial, opener=open_initial)
     root.mainloop()

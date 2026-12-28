@@ -94,6 +94,12 @@ class ReasonShelf:
             self.items.item(reason, values=("未核", ""))
         self._controls()
 
+    def keep_requested(self):
+        """Retain a revalidated row, leaving its content and actions unread."""
+        self.selected = "requested"
+        self.items.selection_set("requested")
+        self._controls()
+
     def _selected(self, _event=None):
         selection = self.items.selection()
         selected = selection[0] if len(selection) == 1 and selection[0] in _LABELS else None

@@ -1,5 +1,6 @@
 """Read-only P04/P05 presentation, with no authority construction or adoption."""
 
+from dataclasses import dataclass
 import sqlite3
 
 from .transactions import WorkspacePinMismatch
@@ -108,13 +109,27 @@ def hosted_trigger_direction_reader(*, authorize):
     return lambda service: read_triggers(service, authorize=authorize)
 
 
-def hosted_requested_direction_reader(*, observe):
-    """Install an explicit read-only adapter to existing trusted host observations."""
-    from .logical_requested import read_requested
+@dataclass(frozen=True, repr=False)
+class _HostedRequestedReader:
+    observe: object
+    original_fence: object = None
 
+    def __call__(self, service):
+        from .logical_requested import read_requested
+
+        return read_requested(service, observe=self.observe)
+
+
+def hosted_requested_direction_reader(*, observe, original_fence=None):
+    """Bind the optional disclosure fence only if this owner participates in it."""
     if not callable(observe):
         raise TypeError("requested direction reader requires an independent host callback")
-    return lambda service: read_requested(service, observe=observe)
+    if original_fence is not None:
+        from .workbench_requested_original import RequestedOriginalFence
+
+        if type(original_fence) is not RequestedOriginalFence:
+            raise TypeError("requested direction disclosure requires the paired host fence")
+    return _HostedRequestedReader(observe, original_fence)
 
 
 def _trigger_projection(report, snapshot):
@@ -225,11 +240,15 @@ class DecisionPage:
     reason_shelf = None
     continuation_controls = None
     requested_status = None
+    _retained_request = None
+    _request_original_binding = None
+    requested_original_button = None
+    requested_original_reader = None
 
     def __init__(self, app, pane, *, continuation_reader, direction_reader,
                  milestone_processing=None, periodic_processing=None, periodic_reader=None,
                  reason_shelf=False, anomaly_reader=None, continuation_authorize=None,
-                 current_request_reader=None, current_request_status_reader=None):
+                 current_request_reader=None, current_request_status_reader=None, current_request_original_reader=None):
         self.app = app
         self.anomaly_reader = anomaly_reader
         self.current_request_reader = current_request_reader
@@ -277,6 +296,13 @@ class DecisionPage:
 
                 self.requested_status = RequestedStatusControls.connect(
                     self, self.reason_shelf, current_request_status_reader)
+            if self._paired_original(current_request_reader, current_request_original_reader):
+                self.requested_original_reader = current_request_original_reader
+                self.requested_original_button = app.ttk.Button(
+                    self.reason_shelf.frame, name="read_requested_original", text="读取获准原文",
+                    state="disabled", command=self.read_requested_original)
+                self.requested_original_button.grid(row=3, column=0, sticky="w")
+                self.requested_original_button.grid_remove()
         self.reset()
 
     def _write(self, message, *, kind=None):
@@ -286,8 +312,12 @@ class DecisionPage:
         self._set_detail(f"{_ADVISORY}{notice}\n\n{message}", kind=kind)
 
     def _set_detail(self, text, *, kind):
-        if self.requested_status is not None and kind != "requested":
-            self.requested_status.clear()
+        self._detail_epoch = object()
+        if kind != "requested":
+            self._retained_request = None
+            self._clear_requested_original()
+            if self.requested_status is not None:
+                self.requested_status.clear()
         self._detail_kind = kind
         self.app._write(self.detail, text)
 
@@ -323,6 +353,81 @@ class DecisionPage:
         lines.extend(f"{name}：{'已接读取入口；尚未读取' if self._reader_configured(key) else '未接独立来源 · 未核'}"
                      for key, name in _NAMES.items())
         self._write("\n".join(lines))
+
+    def _clear_requested_original(self):
+        self._request_original_binding = None
+        if self.requested_original_button is not None:
+            self.requested_original_button.configure(state="disabled")
+            self.requested_original_button.grid_remove()
+
+    @staticmethod
+    def _paired_original(direction, original):
+        from .workbench_requested_original import RequestedOriginalFence, _RequestedOriginalReader
+
+        return (type(direction) is _HostedRequestedReader and type(original) is _RequestedOriginalReader
+                and type(original.fence) is RequestedOriginalFence and direction.original_fence is original.fence)
+
+    def read_requested_original(self):
+        binding, reader = self._request_original_binding, self.requested_original_reader
+        direction = self.current_request_reader
+        if (binding is None or not self._paired_original(direction, reader) or not self._requested_selected()
+                or not self._window_is(binding[0], binding[1])):
+            return False
+        service, snapshot, expected = binding
+        self._set_detail("主动请求原文：正在核对，旧原文已清除。", kind="requested")
+        marker = self._detail_epoch
+
+        def live():
+            return (self._detail_epoch is marker and self._request_original_binding is binding
+                    and self.requested_original_reader is reader and self.current_request_reader is direction
+                    and self._requested_selected()
+                    and self._window_is(service, snapshot))
+
+        def current():
+            advice = self._request_advice(service, snapshot)
+            return live() and advice is not None and advice.selection == expected
+
+        if not self._check_window_pin(service, snapshot) or not live():
+            return False
+        def receive(text):
+            self._set_detail("主动请求 · 获准的原文行段\n\n" + text, kind="requested")
+
+        if reader.deliver(service, expected, current=current, live=live, receive=receive):
+            return True
+        if live():
+            self._clear_requested_original()
+            self._set_detail("主动请求原文：未核。请重新显式读取当前请求。", kind="requested")
+        return False
+
+    def _requested_selected(self):
+        shelf = self.reason_shelf
+        return shelf is not None and shelf.selected == "requested" and shelf.items.selection() == ("requested",)
+
+    def refresh_requested_selection(self):
+        """Revalidate only the selected identity. Do not restore advice, status or bytes."""
+        previous = self._retained_request if self._requested_selected() else None
+        self.reset()
+        snapshot, service, shelf = self.app.snapshot, self.app.service, self.reason_shelf
+        if (previous is None or snapshot is None or service is not previous[0] or shelf is None
+                or type(self.current_request_reader) is not _HostedRequestedReader):
+            return
+        marker = self._detail_epoch
+        if not self._check_window_pin(service, snapshot):
+            return
+        current = self._request_advice(service, snapshot)
+        if (self._detail_epoch is not marker or not self._window_is(service, snapshot)
+                or shelf.selected is not None or shelf.items.selection() or current is None
+                or current.selection is None):
+            return
+        old, now = previous[1], current.selection
+        if ((old.item_sha, old.basis_sha, old.cut.project_id, old.cut.scope_sha256) !=
+                (now.item_sha, now.basis_sha, now.cut.project_id, now.cut.scope_sha256)
+                or old.cut.generation > now.cut.generation
+                or (old.cut.generation == now.cut.generation and old != now)):
+            return
+        shelf.keep_requested()
+        self._retained_request = service, now
+        self._set_requested_detail(None, "未核")
 
     def _window_is(self, service, snapshot):
         return self.app.service is service and self.app.snapshot is snapshot
@@ -443,6 +548,9 @@ class DecisionPage:
         return None
 
     def _set_requested_detail(self, advice, status):
+        original = self._request_original_binding
+        if original is not None and (advice is None or advice.selection != original[2]):
+            self._clear_requested_original()
         if advice is None:
             message = "主动请求：未核。处理未核；请显式重读当前请求。"
         else:
@@ -451,11 +559,14 @@ class DecisionPage:
 
     def read_current_request(self):
         snapshot, service = self.app.snapshot, self.app.service
+        selected = self._requested_selected()
         self._write("主动请求：读取中 · 尚未核。")
+        marker = self._detail_epoch
         if snapshot is None or service is None or not self._check_window_pin(service, snapshot):
             return False
         advice = self._request_advice(service, snapshot)
-        if not self._window_is(service, snapshot):
+        if (not self._window_is(service, snapshot) or self._detail_epoch is not marker
+                or (selected and not self._requested_selected())):
             return False
         if advice is None:
             if not self._check_window_pin(service, snapshot):
@@ -463,6 +574,13 @@ class DecisionPage:
             self._write("主动请求：未核。处理未核；请单独核对当前宿主。")
             return False
         self._set_requested_detail(advice, "未核")
+        if selected and advice.selection is not None:
+            self._retained_request = service, advice.selection
+            if (self._paired_original(self.current_request_reader, self.requested_original_reader)
+                    and self.requested_original_button is not None):
+                self._request_original_binding = service, snapshot, advice.selection
+                self.requested_original_button.grid()
+                self.requested_original_button.configure(state="normal")
         if self.requested_status is not None:
             self.requested_status.bind(service, snapshot, advice)
         return True
