@@ -14,7 +14,7 @@ import json
 import re
 
 from . import adapters, assembly_plan, board, jlc_adapter as jlc, native_assembly_compare, native_poses, nets, project
-from .native_files import NativeFileIdentity, NativeFileSnapshot
+from .native_files import NativeFile, NativeFileIdentity, NativeFileSnapshot
 
 
 @dataclass(frozen=True)
@@ -450,8 +450,11 @@ def read_saved_pcb_endpoints(snapshot: NativeFileSnapshot) -> dict:
         gap("independent_saved_endpoint_identity_required")
         return dict(result, issues=tuple(issues))
     try:
+        if type(snapshot.pages) is not tuple:
+            raise ValueError
         originals = (snapshot.entry, *snapshot.pages, snapshot.pcb)
-        if (snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
+        if (any(type(row) is not NativeFile or type(row.data) is not bytes for row in originals)
+                or snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
                 or snapshot.pcb.role != "PCB" or any(row.role != "SCHEMATIC" for row in snapshot.pages)
                 or not _matched_file_cut(snapshot, originals)):
             raise ValueError
@@ -613,9 +616,12 @@ def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, 
     if type(snapshot) is not NativeFileSnapshot or type(snapshot.matched_identity) is not NativeFileIdentity:
         reason = "independent_native_identity_required"
     else:
-        files = snapshot.entry, *snapshot.pages, snapshot.pcb
         try:
-            if (snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
+            if type(snapshot.pages) is not tuple:
+                raise ValueError
+            files = snapshot.entry, *snapshot.pages, snapshot.pcb
+            if (any(type(row) is not NativeFile or type(row.data) is not bytes for row in files)
+                    or snapshot.project_name != snapshot.matched_identity.project_name or snapshot.entry.role != "ENTRY"
                     or snapshot.pcb.role != "PCB" or any(row.role != "SCHEMATIC" for row in snapshot.pages)
                     or not _matched_file_cut(snapshot, files)):
                 reason = "native_file_cut_unverified"
