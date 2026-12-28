@@ -1728,10 +1728,11 @@ class Workbench:
         if self.snapshot is None:
             return
         Workbench._clear_fact_cursor(self)
+        read = self.fact_read
         target, snapshot, service = self.query_target.get().strip(), self.snapshot, self.service
 
         def selected():
-            return (self.service is service and self.snapshot is snapshot
+            return (self.service is service and self.snapshot is snapshot and self.fact_read is read
                     and self.query_target.get().strip() == target)
 
         self._write(self.query_result, _unqueried_text(target, snapshot, searching=True))
