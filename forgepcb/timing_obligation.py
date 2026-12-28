@@ -50,6 +50,28 @@ class _ReviewAnchor:
     originals_sha256: str
 
 
+def _subject_matches(sources, review, expected):
+    """Read a registered JSON object, never use the submitted packet as its own original."""
+    try:
+        content = sources[review.source]
+        locator = review.locator
+        if len(content.encode("utf-8")) > 1_048_576 or len(locator) > 1024:
+            return False
+        value = parse(content)
+        if locator.startswith("/"):
+            for part in locator[1:].split("/"):
+                if re.search(r"~(?![01])", part) or type(value) is not dict:
+                    return False
+                value = value[part.replace("~1", "/").replace("~0", "~")]
+        elif type(value) is dict and locator and "/" not in locator:
+            value = value[locator]
+        else:
+            return False
+        return type(value) is dict and canonical(value) == canonical(asdict(expected))
+    except (KeyError, RecursionError, TypeError, UnicodeError, ValueError):
+        return False
+
+
 def _unknown(reason):
     return dict(status="UNKNOWN", reason=reason, formal=None, receipt=None)
 
@@ -281,7 +303,7 @@ def evaluate(workspace, *, expected_pin, anchor_source, delay, cases, traces,
         preference = check_plan.ExecutionPreference(target, "MANUAL", **options[CHECK_ID])
         anchor = _ReviewAnchor(doc["project_id"], doc["revision"], target, doc["originals_sha256"])
         result = _evaluate_bound(logical, catalog, generation=task.generation, preference=preference,
-                                 anchor=anchor, delay=delay, cases=cases, traces=traces,
+                                 anchor=anchor, sources=dict(task.sources), delay=delay, cases=cases, traces=traces,
                                  requirement_review=requirement_review, circuit_reviews=circuit_reviews,
                                  complete=complete, budget=doc["work_limit"])
         workspace.recover(expected=expected_pin)
@@ -290,7 +312,7 @@ def evaluate(workspace, *, expected_pin, anchor_source, delay, cases, traces,
         return _unknown("timing_workspace_binding_unverified")
 
 
-def _evaluate_bound(logical, catalog, *, generation, preference, anchor, delay, cases, traces,
+def _evaluate_bound(logical, catalog, *, generation, preference, anchor, sources, delay, cases, traces,
              requirement_review, circuit_reviews, complete, budget):
     """Evaluate one applicable hard edge-delay activation, without rule exceptions.
 
@@ -344,9 +366,16 @@ def _evaluate_bound(logical, catalog, *, generation, preference, anchor, delay, 
                             complete, required, observed])
         if originals != anchor.originals_sha256:
             return blocked("review_originals_mismatch")
+        if requirement_review is not None and not _subject_matches(sources, requirement_review, delay):
+            return blocked("timing_requirement_original_unverified")
+        # A bad trace cannot be used mechanically. Retain the required case so
+        # it remains a coverage gap, and still assess independently bound peers.
+        unverified = {trace.case.key for trace in traces if trace.case.key in circuit_reviews
+                      and not _subject_matches(sources, circuit_reviews[trace.case.key], trace)}
+        bound_traces = tuple(trace for trace in traces if trace.case.key not in unverified)
         formal = power_timing.verify(
             logical.revision, row["scope"], modes=(row["mode"],), cases=cases,
-            rules=(delay,), traces=traces, complete=complete, budget=budget,
+            rules=(delay,), traces=bound_traces, complete=complete, budget=budget,
             requirement_reviews={} if requirement_review is None else {
                 (delay.mode, delay.id): requirement_review},
             circuit_reviews=circuit_reviews)
@@ -363,4 +392,5 @@ def _evaluate_bound(logical, catalog, *, generation, preference, anchor, delay, 
         native, findings=findings, input_hash=row["input_hash"],
         output_hash=digest([ORIGINALS_FORMAT, asdict(anchor), native.input_hash, native.output_hash,
                             [asdict(finding) for finding in findings]]))
-    return dict(status=receipt.verdict, reason=None, formal=formal, receipt=receipt)
+    reason = "timing_trace_original_unverified" if unverified and receipt.verdict != "FAIL" else None
+    return dict(status=receipt.verdict, reason=reason, formal=formal, receipt=receipt)

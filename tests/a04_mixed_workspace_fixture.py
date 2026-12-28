@@ -103,7 +103,7 @@ class MixedFixture(CircuitCliFixture):
 
     def declare(self, package, target, *, plan, selected, profile):
         """A fixture-side authority: derives pins from authored facts, never report output."""
-        requirement, text = reviewed._original("a03:mixed-requirement", "1", self.manual["requirement_original"])
+        requirement, text = reviewed._original("a03:mixed-requirement", "1", reviewed._requirement_text(self.manual))
         source_locator = f"requirement:{requirement.reference}@{requirement.revision}:requirement_original:{requirement.sha256}"
         early, = [row for row in plan["rules"] if row["validator"] == VALIDATOR]
         early = early | dict(hard=True, interval=dict(lower=1500, upper=None),
@@ -127,7 +127,9 @@ class MixedFixture(CircuitCliFixture):
         anchor, anchor_text = reviewed._original(timing.ANCHOR_REFERENCE, package.generation, canonical(anchor_doc))
         sources = tuple((source, contents) for source, contents in package.sources if source.reference not in
                         (PLAN_REFERENCE, timing.ANCHOR_REFERENCE, requirement.reference))
-        package = replace(package, sources=sources + ((requirement, text), (plan_source, plan_text), (anchor, anchor_text)))
+        sources = tuple(pair for pair in sources if not pair[0].reference.startswith("a02:trace:"))
+        package = replace(package, sources=sources + ((requirement, text), (plan_source, plan_text), (anchor, anchor_text))
+                          + reviewed._registered_capture_sources(self.manual, profile))
         name = f"generation-{plan['generation']}"
         authority = wire(self.controls / (name + "-timing-source.json"), asdict(anchor))
         evidence = wire(self.reports / (name + "-timing.json"), _document(prepared))

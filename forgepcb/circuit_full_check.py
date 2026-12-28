@@ -238,13 +238,13 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
     from .receipts import CheckResult
     from .verification_queue import from_activation
 
-    def held(reason, *, stage=None, marks=()):
+    def held(reason, *, stage=None, marks=(), references=()):
         return dict(state="HOLD", gate="UNKNOWN" if stage is None else stage["gate"],
-                    reason=reason, stage=stage, rc=marks)
+                    reason=reason, stage=stage, rc=marks, _review_rc_references=tuple(references))
 
     if not all((args.local, args.ledger, args.artifacts, args.finding_index, args.finding_control)):
         return held("rc_external_checkpoint_or_originals_missing")
-    from .circuit_current_receipts import ReceiptTarget, VerifierClock, read_current_rc
+    from .circuit_current_receipts import ObservedReceipt, ReceiptTarget, VerifierClock, read_current_rc
     from .circuit_session import _open_ledger, load_local
 
     report, catalog, execution = dispatch_inputs(state)
@@ -275,12 +275,14 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
                              write=False, create=False, allow_missing=False)
     compare_cut = historical.get("trusted_cut")
     results, receipts, current_rc_originals, current_cut = [], [], [], None
+    references = []
     current_rc_complete = True
     for row in rows:
         request = from_activation(design.snapshot(), task.generation, full_input, row, **execution[row["check_id"]])
         target = ReceiptTarget("logical", row["check_id"], row["validator_version"], row["scope"],
                                task.mode, task.generation, request.input_hash, request.binding.roots)
         window, expected_sha = controls.get(row["scope"], (None, None))
+        supplied_window = window
         if window is not None:
             window = _external(window, (args.db, args.origin, args.local, args.ledger, control,
                                         args.timing_evidence, args.timing_authority, args.frontier_seal, args.frontier_owner, args.frontier_store),
@@ -289,8 +291,9 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
                                    args.finding_index.resolve(strict=True), control_path=control,
                                    expected_origin=origin, expected_pin=args.pin, target=target,
                                    validity_file=window, expected_validity_sha256=expected_sha, clock=clock)
-        results.append(dict(scope=target.scope, state=readback["state"], validity=readback["validity"],
-                            reason=readback["reason"], observed_count=len(readback["observed"])))
+        mark = dict(scope=target.scope, state=readback["state"], validity=readback["validity"],
+                    reason=readback["reason"], observed_count=len(readback["observed"]))
+        results.append(mark)
         if readback["state"] != "VERIFIED_CURRENT":
             current_rc_complete = False
             continue
@@ -300,11 +303,21 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
         if compare_cut is not None and cut != _wire_value(compare_cut):
             return held("current_rc_cut_differs_from_finding_history", marks=results)
         current_cut = cut
-        for item in readback["current_receipts"]:
+        originals = readback["current_receipts"]
+        if (compare_cut is not None and originals and readback["validity"] == "ASSERTED"
+                and readback["validity_witness_sha256"] == expected_sha and readback["evaluated_at"] == clock
+                and all(type(item) is ObservedReceipt and item.cut == readback["cut"] and item.target == target
+                        and _SHA256.fullmatch(item.job_id) for item in originals)):
+            references.append((target, supplied_window, window, expected_sha, clock, readback["cut"], originals))
+        for item in originals:
             if item.target != target or type(item.result) is not CheckResult:
                 return held("current_rc_original_binding_mismatch", marks=results)
             receipts.append(item.result)  # duplicates remain visible to the full stage
             current_rc_originals.append(item)
+            if item.result.execution == "ERROR" and item.waveform_sha256 is None:
+                mark.setdefault("execution_errors", []).append(dict(
+                    job_id=item.job_id, reason=item.result.gap, waveform="MISSING",
+                    evidence_sha256=item.evidence_sha256, settlement_sha256=item.settlement_sha256))
 
     timing_receipt = timing.get("receipt")
     manual = None
@@ -323,20 +336,110 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
             manual = _manual_admission(timing, frontier, args.pin)
             if manual is None:
                 stage = rule_inputs.stage_full(design, catalog, receipts=tuple(receipts))
-                return held("current_manual_admission_unverified", stage=stage, marks=results)
+                return held("current_manual_admission_unverified", stage=stage, marks=results, references=references)
         receipts.append(timing_receipt)
     stage = rule_inputs.stage_full(design, catalog, receipts=tuple(receipts))
     if not current_rc_complete or timing_receipt is None:
-        return held("current_original_coverage_incomplete", stage=stage, marks=results)
+        return held("current_original_coverage_incomplete", stage=stage, marks=results, references=references)
     if compare_cut is None:
         return held("finding_history_cut_not_independently_comparable", stage=stage, marks=results)
     if stage["gate"] != "READY" or report["uncovered_required_checks"]:
-        return held("current_full_rule_gate_blocked", stage=stage, marks=results)
+        return held("current_full_rule_gate_blocked", stage=stage, marks=results, references=references)
     if manual is None:
-        return held("current_manual_not_independently_admitted", stage=stage, marks=results)
+        return held("current_manual_not_independently_admitted", stage=stage, marks=results, references=references)
     return dict(state="VERIFIED", gate="READY", reason=None, stage=stage, rc=results,
                 externally_verified_cut=current_cut, manual_admission=manual,
-                _review_rc_originals=tuple(current_rc_originals))
+                _review_rc_originals=tuple(current_rc_originals), _review_rc_references=tuple(references))
+
+
+def _current_reference_jobs(args, workspace, origin, current):
+    """Corroborate a common read-only cut for the displayed reference set."""
+    from .circuit_current_receipts import _control, read_current_rc
+    from .circuit_finding_history import _load_bytes, _MAX_INDEX_BYTES
+    from .circuit_session import _open_ledger, load_local
+
+    retained = current.get("_review_rc_references", ())
+    if not retained:
+        return {}
+    try:
+        control = _external(args.finding_control, (args.db, args.origin, args.local, args.ledger),
+                            (args.finding_index, args.artifacts))
+        ledger, _ = _open_ledger(args.ledger, load_local(args.local).budget,
+                                 write=False, create=False, allow_missing=False)
+        artifacts, index = args.artifacts.resolve(strict=True), args.finding_index.resolve(strict=True)
+        separate_from = (args.db, args.origin, args.local, args.ledger, control, args.timing_evidence,
+                         args.timing_authority, args.frontier_seal, args.frontier_owner, args.frontier_store)
+
+        def stamp(supplied, window):
+            live = _external(supplied, separate_from, (index, artifacts))
+            if live != window:
+                raise ValueError("RC validity source moved")
+            info = live.stat()
+            if not info.st_ino:
+                raise ValueError("RC validity file identity is unavailable")
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        authority = _control(control, origin, ledger)
+        checkpoint = ledger.audit()["checkpoint"]
+        ready = {}
+        for target, supplied, window, sha, clock, cut, originals in retained:
+            try:
+                stamp(supplied, window)
+            except _INPUT_ERRORS:
+                continue
+            checked = read_current_rc(workspace, ledger, artifacts, index, control_path=control,
+                                      expected_origin=origin, expected_pin=args.pin, target=target,
+                                      validity_file=window, expected_validity_sha256=sha, clock=clock)
+            if checked["cut"] != cut or cut.ledger_checkpoint != checkpoint:
+                return {}  # The common cut no longer establishes the earlier rows.
+            if (checked["state"] == "VERIFIED_CURRENT" and checked["validity"] == "ASSERTED"
+                    and checked["validity_witness_sha256"] == sha and checked["evaluated_at"] == clock
+                    and checked["current_receipts"] == originals):
+                ready[target.scope] = (supplied, window, sha, tuple(item.job_id for item in originals))
+
+        # The per-scope reads above are sequential. After all of them, verify
+        # the actual window set again and bracket one common observation with
+        # file identities. A changed window retires only its own scope.
+        stable = {}
+        for scope, (supplied, window, sha, jobs) in ready.items():
+            try:
+                before = stamp(supplied, window)
+                _load_bytes(window, sha, _MAX_INDEX_BYTES)
+                if stamp(supplied, window) == before:
+                    stable[scope] = supplied, window, before, jobs
+            except _INPUT_ERRORS:
+                continue
+        if ledger.audit()["checkpoint"] != checkpoint or _control(control, origin, ledger) != authority:
+            return {}
+        shown = {}
+        for scope, (supplied, window, before, jobs) in stable.items():
+            try:
+                if stamp(supplied, window) == before:
+                    shown[scope] = jobs
+            except _INPUT_ERRORS:
+                continue
+        return shown
+    except _INPUT_ERRORS:
+        return {}
+
+
+def _public_rc(rows, references):
+    visible = []
+    for row in rows:
+        jobs = references.get(row["scope"], ())
+        if "execution_errors" in row:
+            # Both public projections use the same terminal per-scope source set.
+            errors = [error for error in row["execution_errors"] if error["job_id"] in jobs]
+            row = {key: value for key, value in row.items() if key != "execution_errors"}
+            if errors:
+                row["execution_errors"] = errors
+        if not jobs and row["state"] == "VERIFIED_CURRENT":
+            row = row | dict(state="HOLD", validity="UNASSERTED", observed_count=0,
+                             reason="rc_reference_publication_unverified")
+        visible.append(row | dict(
+            execution="NOT_RUN",
+            current_reference=dict(state="DIRECT_REFERENCE" if jobs else "UNKNOWN", source_job_ids=jobs)))
+    return visible
 
 
 def _wire_value(value):
@@ -646,6 +749,7 @@ def _command(args):
                          _composed_cut(args, workspace, origin, parts, current, review=review))
                 if moved is not None:
                     review = _review_status(moved)
+            reference_jobs = _current_reference_jobs(args, workspace, origin, current)
             try:
                 end = workspace.recover(expected=args.pin)
             except WorkspacePinMismatch:
@@ -670,6 +774,7 @@ def _command(args):
     parts["frontier"] = _public_frontier(parts["frontier"])
     parts["timing"] = _without_review_internals(parts["timing"])
     current = _without_review_internals(current)
+    current["rc"] = _public_rc(current["rc"], reference_jobs)
     state = "VERIFIED" if complete else "HOLD"
     return _wire_value(dict(state=state, status=state, verdict="UNKNOWN",
                             reason=reason,

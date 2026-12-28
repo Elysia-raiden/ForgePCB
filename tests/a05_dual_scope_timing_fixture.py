@@ -114,7 +114,7 @@ class A05DualScopeFixture(MixedFixture):
         early = early | dict(hard=True, interval=dict(lower=self.contract["rc_lower_mv"], upper=None),
                              selector=early["selector"] | dict(objects=sorted(self.contract["cases"])))
         requirement, text = reviewed._original("a05:handwritten-timing-requirement", "1",
-                                                self.manual["requirement_original"])
+                                                reviewed._requirement_text(self.manual))
         locator = f"requirement:{requirement.reference}@{requirement.revision}:requirement_original:{requirement.sha256}"
         manual = rules.Rule(self.manual["rule_id"], "1", locator, rules.Selector(objects=(self.manual["object_id"],)),
             ("run",), "logical", timing.METRIC, "us", rules.Interval(self.manual["minimum_us"], None),
@@ -134,7 +134,9 @@ class A05DualScopeFixture(MixedFixture):
             target=asdict(activation), plan_source=asdict(plan_source), originals_sha256=originals_sha, work_limit=100)))
         sources = tuple((source, contents) for source, contents in package.sources if source.reference not in
                         (PLAN_REFERENCE, timing.ANCHOR_REFERENCE, requirement.reference))
-        package = replace(package, sources=sources + ((requirement, text), (plan_source, plan_text), (anchor, anchor_text)))
+        sources = tuple(pair for pair in sources if not pair[0].reference.startswith("a02:trace:"))
+        package = replace(package, sources=sources + ((requirement, text), (plan_source, plan_text), (anchor, anchor_text))
+                          + reviewed._registered_capture_sources(self.manual, profile))
         name = "timing-generation-" + str(plan["generation"])
         packet = wire(self.reports / (name + ".json"), _document(evidence))
         external = Source("a05:independent-edge:" + name, "1", sha256(packet.read_bytes()).hexdigest())

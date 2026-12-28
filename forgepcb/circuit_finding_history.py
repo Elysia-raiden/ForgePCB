@@ -188,8 +188,22 @@ def _original(state, contexts, plans, rows, folder, record):
     generation, version = context.index, context.version
     observed_generation = contexts[record["observed_pin"]].version["task"].generation
     logical = version["inputs"]["logical"]
+    solver = basis["solver"]
+    # This is an already settled, independently observed execution, not a
+    # substitute waveform. The claim, rules and recovered fact closure below
+    # are required even on this diagnostic-only branch.
+    failed_without_waveform = (artifact is None and solver["verified"] is True
+                               and summary["waveform"] is None
+                               and (queue.execution, queue.verdict) == ("ERROR", "UNKNOWN")
+                               and (solver["receipt"]["execution"], solver["receipt"]["verdict"]) == (
+                                   "ERROR", "UNKNOWN")
+                               and queue.gap == solver["receipt"]["gap"]
+                               and queue.gap in ("solver_worker_failed", "solver_worker_unavailable",
+                                                 "solver_timeout")
+                               and not queue.evidence and not queue.findings)
     if (logical.revision != queue.revision or version["task"].generation != claim["task_generation"]
-            or artifact is None or artifact["snapshot_sha256"] != logical.snapshot().fingerprint
+            or (not failed_without_waveform if artifact is None
+                else artifact["snapshot_sha256"] != logical.snapshot().fingerprint)
             or observed_generation < claim["task_generation"]
             or (disposition == "ACCEPTED" and record["observed_pin"] != pin)):
         raise ValueError("unverified claim, acceptance chronology or original Workspace")

@@ -41,30 +41,55 @@ def _original(reference, revision, text):
     return Source(reference, str(revision), sha256(text.encode("utf-8")).hexdigest()), text
 
 
-def _prepare_evidence(declared, logical, activation, profile, requirement, *, withdrawn=False):
-    # Always enumerate the independently frozen checklist, not the trace set.
-    mode = declared["mode"]
-    cases = tuple(timing.Case(mode, key, tuple(sorted(conditions.items())))
-                  for key, conditions in sorted(declared["cases"].items()))
-    delay = timing.Delay(declared["rule_id"], mode,
-                         timing.Event("rail", "rail_stable", *declared["rail_band_mv"], declared["hold_us"]),
-                         timing.Event("reset_n", "rise"), declared["minimum_us"], None,
-                         (("reset_n", False),))
-    req = timing.Review(logical.revision, activation.scope, _sha(asdict(delay)), "requirement",
-                        "synthetic-policy-reader", requirement, "requirement_original",
-                        ("fixture-contract-origin",), True)
-    traces, reviews = [], {}
+def _declared_delay(declared):
+    return timing.Delay(declared["rule_id"], declared["mode"],
+                        timing.Event("rail", "rail_stable", *declared["rail_band_mv"], declared["hold_us"]),
+                        timing.Event("reset_n", "rise"), declared["minimum_us"], None, (("reset_n", False),))
+
+
+def _requirement_text(declared):
+    return _canonical(dict(requirement_original=asdict(_declared_delay(declared)),
+                           prose=declared["requirement_original"]))
+
+
+def _declared_cases(declared):
+    return tuple(timing.Case(declared["mode"], key, tuple(sorted(conditions.items())))
+                 for key, conditions in sorted(declared["cases"].items()))
+
+
+def _registered_traces(declared, profile):
+    # Use the frozen capture, not the review packet or a result.
     observed = declared["profiles"][profile]
-    for case in cases:
+    out = []
+    for case in _declared_cases(declared):
         if case.id not in observed:
             continue
         rail, reset = observed[case.id]
         trace = timing.Trace(case, (("rail", 0), ("reset_n", False)),
                              ((rail, "rail", 1800), (reset, "reset_n", True)), 4000)
-        material, _ = _original("a02:trace:" + case.id, "handwritten-1",
-                                _canonical([case.id, case.conditions, rail, reset]))
+        material = _original("a02:trace:" + case.id, profile,
+                             _canonical(dict(trace=asdict(trace))))
+        out.append((trace, material))
+    return tuple(out)
+
+
+def _registered_capture_sources(declared, profile):
+    return tuple(material for _, material in _registered_traces(declared, profile))
+
+
+def _prepare_evidence(declared, logical, activation, profile, requirement, *, withdrawn=False):
+    # Always enumerate the independently frozen checklist, not the trace set.
+    mode = declared["mode"]
+    cases = _declared_cases(declared)
+    delay = _declared_delay(declared)
+    req = timing.Review(logical.revision, activation.scope, _sha(asdict(delay)), "requirement",
+                        "synthetic-policy-reader", requirement, "requirement_original",
+                        ("fixture-contract-origin",), True)
+    traces, reviews = [], {}
+    for trace, (material, _) in _registered_traces(declared, profile):
+        case = trace.case
         reviews[case.key] = timing.Review(logical.revision, activation.scope, _sha(asdict(trace)),
-                                          "circuit", "synthetic-trace-observer", material, "profiles/" + profile,
+                                          "circuit", "synthetic-trace-observer", material, "/trace",
                                           ("fixture-observation-origin",), True,
                                           withdrawn=withdrawn and case.id == "nominal")
         traces.append(trace)
@@ -119,7 +144,7 @@ class TimingObligationWorkspaceTests(TestCase):
             target = replace(old, revision=revision, circuits=(changed,),
                              stackup=replace(old.stackup, scope=replace(old.stackup.scope, revision=revision)))
             requirement, requirement_text = _original("a02:original-threshold", "handwritten-1",
-                                                        declared["requirement_original"])
+                                                         _requirement_text(declared))
             requirement_ref = (f"requirement:{requirement.reference}@{requirement.revision}:"
                                f"requirement_original:{requirement.sha256}")
             catalog = (rules.Rule(declared["rule_id"], "1", requirement_ref,
@@ -158,7 +183,8 @@ class TimingObligationWorkspaceTests(TestCase):
             elif variant == "different_plan_source":
                 anchor_doc["plan_source"]["sha256"] = "2" * 64
             anchor_source, anchor_text = _original(ANCHOR_REF, task_generation, _canonical(anchor_doc))
-            added = ((plan_source, plan_text), (requirement, requirement_text))
+            added = ((plan_source, plan_text), (requirement, requirement_text)) + _registered_capture_sources(
+                declared, profile)
             if register:
                 added += ((anchor_source, anchor_text),)
             pending = replace(confirmed["task"], generation=task_generation,

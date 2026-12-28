@@ -201,34 +201,43 @@ class A07Replay:
     def read(self):
         return open_circuit_audit_workspace(self.db, self.origin_file)
 
+    def _timing_requirement(self):
+        spec = self.original["manual"]
+        return edge.Delay(spec["rule"], "run", edge.Event("rail", "rail_stable", 1700, 1900, spec["hold_us"]),
+                          edge.Event("reset_n", "rise"), spec["min_us"], None, (("reset_n", False),))
+
+    def _claimed_trace(self, original):
+        return original
+
     def _edge_packet(self, target, activation, profile, requirement):
         manual_spec = self.original["manual"]
-        delay = edge.Delay(manual_spec["rule"], "run", edge.Event("rail", "rail_stable", 1700, 1900,
-                           manual_spec["hold_us"]), edge.Event("reset_n", "rise"), manual_spec["min_us"], None,
-                           (("reset_n", False),))
+        delay = self._timing_requirement()
         cases = tuple(edge.Case("run", key, tuple(sorted(facts.items())))
                       for key, facts in sorted(manual_spec["cases"].items()))
         req = edge.Review(target.revision, activation.scope, delay.fingerprint, "requirement", "independent-spec",
-                          requirement, "/minimum-us", ("a07-authored-rule",), True)
+                                                     requirement, "/delay", ("a07-authored-rule",), True)
         times = manual_spec["profiles"][profile]
-        traces, reviews = [], {}
+        traces, reviews, capture_sources = [], {}, []
         for case in cases:
             if case.id not in times:
                 continue
             sample = times[case.id]
             trace = edge.Trace(case, (("rail", 0), ("reset_n", False)),
                                ((sample[0], "rail", 1800), (sample[1], "reset_n", True)), 4000)
-            basis, _ = source("a07:independent-edge/" + case.id, canonical(sample), revision=profile)
-            reviews[case.key] = edge.Review(target.revision, activation.scope, trace.fingerprint, "circuit",
-                "independent-edge-observer", basis, "/fixture", ("a07-observer-lineage",), True)
-            traces.append(trace)
+            basis, raw = source("a07:independent-edge/" + case.id, canonical(dict(trace=asdict(trace))),
+                                revision=profile)
+            capture_sources.append((basis, raw))
+            claimed = self._claimed_trace(trace)
+            reviews[case.key] = edge.Review(target.revision, activation.scope, claimed.fingerprint, "circuit",
+                "independent-edge-observer", basis, "/trace", ("a07-observer-lineage",), True)
+            traces.append(claimed)
         envelope = dict(format=timing.EVIDENCE_FORMAT, delay=asdict(delay), cases=list(map(asdict, cases)),
             traces=list(map(asdict, traces)), requirement_review=asdict(req),
             circuit_reviews=[[key, asdict(value)] for key, value in sorted(reviews.items())], complete=True)
         original_set = digest([timing.ORIGINALS_FORMAT, target.project_id, target.revision, asdict(activation),
             delay.fingerprint, list(map(asdict, cases)), sorted((trace.case.key, trace.fingerprint) for trace in traces),
             True, asdict(req), [(key, asdict(value)) for key, value in sorted(reviews.items())]])
-        return envelope, original_set
+        return envelope, original_set, tuple(capture_sources)
 
     def approve(self, prior, phase, *, title=None, retain_configuration=False):
         label = phase["label"]
@@ -256,8 +265,8 @@ class A07Replay:
         self.t.assertFalse(set(whitelist) - {"title", "drawing", "circuit/test", "part/test/load",
                                             *("case/test/" + name for name in self.cases)})
         requirement, req_text = source("a07:edge-delay-rule-original",
-            canonical(dict(rule=self.original["manual"]["rule"], minimum_us=self.original["manual"]["min_us"])))
-        requirement_ref = f"requirement:{requirement.reference}@{requirement.revision}:/minimum-us:{requirement.sha256}"
+                         canonical(dict(delay=asdict(self._timing_requirement()))))
+        requirement_ref = f"requirement:{requirement.reference}@{requirement.revision}:/delay:{requirement.sha256}"
         catalog = tuple(sorted((
             rules.Rule(RC_RULE, "1", "a07:independent-voltage-contract", rules.Selector(
                 roles=("circuit_case",), objects=tuple("case/test/" + case for case in self.cases)), ("run",),
@@ -270,7 +279,7 @@ class A07Replay:
         row, = [a for a in compiled["activations"] if a["check_id"] == timing.CHECK_ID]
         activation = check_plan.activation_key(compiled, row, generation=generation + 1)
         profile = phase["timing"]
-        packet, aggregate = self._edge_packet(target, activation, profile, requirement)
+        packet, aggregate, captures = self._edge_packet(target, activation, profile, requirement)
         config = shown["configuration"]
         plan_src, plan = source(PLAN, canonical(dict(
             format="forgepcb.configuration-plan/1", project_id=self.project, domain="logical", mode="run",
@@ -285,7 +294,8 @@ class A07Replay:
             target=asdict(activation), plan_source=asdict(plan_src), originals_sha256=aggregate, work_limit=100)),
             revision=generation)
         inputs = tuple(pair for pair in self.task.sources if pair[0].reference not in
-                       {PLAN, timing.ANCHOR_REFERENCE, requirement.reference})
+                       {PLAN, timing.ANCHOR_REFERENCE, requirement.reference}
+                       and not pair[0].reference.startswith("a07:independent-edge/"))
         requirements = (("edit", "independent case and timing review"),)
         task_rules = tuple(("logical", key) for key in whitelist)
         if retain_configuration:
@@ -294,7 +304,8 @@ class A07Replay:
             requirements += (("configuration", "independently approved next configuration"),)
             task_rules += (("logical", "configuration"),)
         task = replace(self.task, generation=generation, requirements=requirements, rules=task_rules,
-                       sources=inputs + tuple(case_sources) + ((plan_src, plan), (anchor, anchor_text), (requirement, req_text)))
+                       sources=inputs + tuple(case_sources) + captures
+                       + ((plan_src, plan), (anchor, anchor_text), (requirement, req_text)))
         decision = review_text(task, before, target, operation_id=label, requirement_id="edit",
                                rationale="exact authored synthetic change", whitelist=whitelist)
         approval_origin = source("a07:approved-change/" + label, decision, generation)

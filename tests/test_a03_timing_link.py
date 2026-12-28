@@ -66,7 +66,8 @@ class TimingLinkTests(TestCase):
                           revision=logical.revision, domain="logical", target=asdict(target),
                           plan_source=asdict(plan_source), originals_sha256=digest, work_limit=100)
             anchor_source, original_text = original._original(timing.ANCHOR_REFERENCE, generation, canonical(anchor))
-            added = ((anchor_source, original_text),)
+            added = ((anchor_source, original_text),) + original._registered_capture_sources(authored, profile)
+            sources = tuple(pair for pair in sources if not pair[0].reference.startswith("a02:trace:"))
         update = replace(task, generation=generation, sources=sources + ((plan_source, plan_text),) + added)
         authored_task = self.root / f"task-{generation}.json"
         authored_task.write_bytes(canonical(encode(update)).encode("utf-8"))
