@@ -1047,7 +1047,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      verification_report_path: Path | None = None, bom_path: Path | None = None,
                      positions_path: Path | None = None, assembly_bom_path: Path | None = None,
                      assembly_positions_path: Path | None = None,
-                     diagnose_saved_font: bool = False, _keep_check=None) -> NativeFilesReport:
+                     diagnose_saved_font: bool = False, diagnose_multipage_pins: bool = False,
+                     _keep_check=None) -> NativeFilesReport:
     """Fence the explicit native and independently retained auxiliary originals."""
     try:
         retained = _json_input(identity_path, limit=_RECORD_LIMIT)
@@ -1280,7 +1281,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     identity_hashes=tuple((row.relative_path, row.sha256) for row in expected.files),
                     raw=stored["evidence"][3], table_loader=load_tables if (assembly_tables or table_poses) else None,
                     reconcile_tables=assembly_tables, table_poses=table_poses,
-                    saved_pcb_nets=saved_pcb_nets, dual_pin_locations=dual_pin_locations, **scope_inputs)
+                    saved_pcb_nets=saved_pcb_nets, dual_pin_locations=dual_pin_locations,
+                    diagnose_multipage_pins=diagnose_multipage_pins, **scope_inputs)
             if residual is not None:
                 scopes["saved_residual"] = residual
             if embedded_pads or pad_compare:

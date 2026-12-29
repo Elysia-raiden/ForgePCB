@@ -55,7 +55,8 @@ def _binding(evidence, hashes, frame):
 def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None,
             pin_inventory=None, schematic_netlist=None, pcb_netlist=None, assembly_intent=None,
             pose_observation=None, pose_reference=None, verification_report=None, table_loader=None,
-            reconcile_tables=False, table_poses=False, saved_pcb_nets=False, dual_pin_locations=False):
+            reconcile_tables=False, table_poses=False, saved_pcb_nets=False, dual_pin_locations=False,
+            diagnose_multipage_pins=False):
     """Use an externally supplied common scope and optional per-consumer inputs.
 
     Supplemental originals are (explicit source locator, captured bytes). Names
@@ -152,6 +153,10 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
     if errors:
         endpoints = dict(endpoints, unresolved_inputs=errors)
     result = {"geometry": geometry, "endpoints": endpoints}
+    if diagnose_multipage_pins:
+        from . import native_multipage_pins
+
+        result[native_multipage_pins.SLOT] = native_multipage_pins.diagnose(snapshot, net_input)
     if saved_pcb_nets:
         from .native_file_endpoints import compare_saved_pcb_nets
 

@@ -915,7 +915,7 @@ def _selected(required):
 
 
 def inspect(files, *, required, identity_path=None, _keep_check=None,
-            diagnose_saved_font=False, **evidence_paths):
+            diagnose_saved_font=False, diagnose_multipage_pins=False, **evidence_paths):
     """Evaluate only requested domains, retaining the existing exact read fence."""
     from . import native_files
 
@@ -930,6 +930,7 @@ def inspect(files, *, required, identity_path=None, _keep_check=None,
     observed = (native_files.inspect(files, **diagnostic) if identity_path is None
                 else native_files.inspect_retained(files, identity_path=identity_path, **diagnostic,
                                                    _keep_check=_keep_check,
+                                                   diagnose_multipage_pins=diagnose_multipage_pins,
                                                    dual_pin_locations="dual-netlist" in selected,
                                                    saved_pcb_nets="saved-pcb-nets" in selected,
                                                    assembly_tables="assembly-tables" in selected,
@@ -941,7 +942,12 @@ def inspect(files, *, required, identity_path=None, _keep_check=None,
                                                    saved_clearance="saved-clearance" in selected,
                                                    saved_copper_path="saved-copper-path" in selected,
                                                    saved_residual="saved-residual" in selected, **paths))
-    return record(observed, required=selected)
+    result = record(observed, required=selected)
+    if diagnose_multipage_pins:
+        from .native_multipage_pins import attach
+
+        attach(result, observed)
+    return result
 
 
 def record(report, *, required):
