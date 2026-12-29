@@ -82,8 +82,17 @@ def summarize(scope, originals):
                     or set(row) != {"name", "count"}):
                 return None
             counts[name] = row["count"]
-        if Counter(row["errorType"] for row in rows) != Counter(counts):
-            return None
+        labels = Counter(row["errorType"] for row in rows)
+        if labels != Counter(counts):
+            # Some clients report group names and violation types on distinct
+            # axes. Expose only the total, never infer a group assignment.
+            if (sum(counts.values()) != count or not (labels.keys() - counts.keys())
+                    or any(labels[name] > n for name, n in counts.items())
+                    or any(type(label) is not str or not 0 < len(label) <= 256
+                           or label != label.strip() or not label.isprintable() for label in labels)):
+                return None
+            return dict(status="UNVERIFIED", reason="drc_group_membership_unverified",
+                        reported_total_count=count, engineering_approval=False)
         return dict(status="REFERENCE_ONLY", client_state=final["state"], checked_at=final["checkedAt"],
                     total_count=count, groups=counts, document=scope.document, engineering_approval=False)
     except (ValueError, TypeError, KeyError, RecursionError, ArithmeticError):
