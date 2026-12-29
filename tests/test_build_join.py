@@ -393,6 +393,8 @@ class BuildJoinTests(unittest.TestCase):
         baseline = None
         for rename in (False, True):
             self.set_case(rename=rename)
+            # The reopened producer supplies its own exact path for the export seal.
+            self.reopened_ground["fills"][0]["path"] = ["R", 72, 268, 27, 16, 0, 0]
 
             def reader(root, *, fingerprint, observations):
                 self.assertEqual(root, self.out/"project")
@@ -415,7 +417,7 @@ class BuildJoinTests(unittest.TestCase):
                 lines=len(routed[0]), vias=len(routed[1])))
             self.assertEqual(report["ground_geometry"]["touching_ground_pads"], 1)
             self.assertEqual(report["ground_geometry"]["scope"], "single_solid_rectangular_ground")
-            self.assertEqual(report["ground_audit"]["raw"]["status"], "MISMATCH")
+            self.assertEqual(report["ground_audit"]["raw"]["status"], "MATCH")
             self.assertEqual(report["ground_audit"]["equivalence"]["status"], "EQUIVALENT")
             self.assertEqual(self.evidence_reads, 1)
             self.assertEqual(len(report["documents"]), 3)
@@ -439,6 +441,16 @@ class BuildJoinTests(unittest.TestCase):
                 self.assertEqual({line.split("\t")[-1] for line in data.decode("utf16").splitlines()[1:]},
                                  {"uid-01", "uid-b"})
             self.assertEqual(originals, {name: (self.out/name).read_bytes() for name in originals})
+
+    def test_mixed_face_two_pages_refuses_equivalent_nonidentical_fill_before_seal(self):
+        self.set_case()
+        # The default reopened L polygon covers the saved R rectangle but is
+        # not its exact original path. It cannot become a sealed receipt.
+        with self.assertRaisesRegex(ValueError, r"value\.groundGeometry.*raw\.fills\[0\]\.path"):
+            self.run_join()
+        self.assertFalse((self.out / "nets.json").exists())
+        self.assertFalse(self.final.exists())
+        self.assertEqual(self.evidence_reads, 0)
 
     def test_library_first_delivered_bytes_preserve_mixed_join_and_same_version_evidence(self):
         fingerprints, outcomes = [], []
