@@ -5,6 +5,7 @@ revision tokens, the protected set and the private checkpoint database. This
 is a point-in-time check with a single trusted writer, not a filesystem lock.
 """
 from contextlib import closing
+from hashlib import sha256
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -179,6 +180,50 @@ def _translation(scope):
     return scope.before.document == scope.after.document and scope.before.target == scope.after.target
 
 
+def _teardrops(cut, document):
+    from . import native_poses, project_host
+    root = cut.files.entry.parent
+    key = cut.files.pcb.relative_to(root).as_posix()
+    raw = project_host._bytes(root, key, cut.stamps[key])
+    if sha256(raw).hexdigest() != cut.hashes[key]:
+        raise ValueError("板文件不属于当前观察")
+    saved = native_poses._read_saved(raw, document)
+    return {k: r for k, r in saved.board.items() if r.kind == "TEARDROP"}
+
+
+def _same_payload(a, b):
+    # JSON booleans must not compare equal to numeric 0 or 1.
+    if type(a) is bool or type(b) is bool:
+        return a is b
+    if isinstance(a, dict):
+        return (isinstance(b, dict) and a.keys() == b.keys()
+                and all(_same_payload(v, b[k]) for k, v in a.items()))
+    if isinstance(a, list):
+        return (isinstance(b, list) and len(a) == len(b)
+                and all(_same_payload(x, y) for x, y in zip(a, b)))
+    return a == b
+
+
+def _teardrop_delta(cuts, document):
+    old, new = (_teardrops(cut, document) for cut in cuts)
+    issues = []
+    count = 0
+    for key in sorted(old.keys() | new.keys()):
+        a, b = old.get(key), new.get(key)
+        if a and b and _same_payload(a.body, b.body):
+            continue
+        if a is None or a.body is None:
+            change = "tombstone_changed" if b is None or b.body is None else "added"
+        else:
+            change = "removed" if b is None or b.body is None else "changed"
+        count += 1
+        if len(issues) < 8:
+            issues.append(dict(kind="TEARDROP", local_id=key if len(key)<=160 and key.isprintable() else None,
+                               change=change,
+                               before_line=a.line if a else None, after_line=b.line if b else None))
+    return dict(count=count, omitted=count-len(issues), items=issues)
+
+
 def bind_review(host, previous, before, after, current):
     """Bind one combined proof, not two cached views or two separate grants."""
     from . import placement_binding
@@ -218,6 +263,15 @@ def bind_review(host, previous, before, after, current):
             return dict(status=delta["status"]), retained
 
         actions = []
+        if not live():
+            return dict(status="STALE"), None
+        try:
+            changes = _teardrop_delta(cuts, document)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError):
+            return dict(status="UNVERIFIED"), retained
+        if changes["count"]:
+            actions.append("review_teardrop_changes")
+            files["teardrop_changes"] = changes
         if files["protected_changes"]:
             actions.append("review_protected_files")
         if (delta["delta_nm"] != scope.expected_delta_nm
