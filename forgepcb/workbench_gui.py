@@ -577,7 +577,9 @@ class Workbench:
     def __init__(self, root, open_service, *, continuation_reader=None, direction_reader=None,
                  si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None,
                  reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None,
-                 si3_navigation_authorize=None, current_request_status_reader=None, current_request_original_reader=None):
+                 si3_navigation_authorize=None, current_request_status_reader=None, current_request_original_reader=None,
+                 current_request_pin_guard=None):
+        self._current_request_pin_guard = current_request_pin_guard
         self.si3_authorize = si3_authorize
         self.si3_navigation_authorize = si3_navigation_authorize
         self.entry_readers = (
@@ -1172,6 +1174,9 @@ class Workbench:
         return True
 
     def _invalidate_snapshot(self, message, *, rejected_pin=None):
+        guard = getattr(self, "_current_request_pin_guard", None)
+        if guard is not None:
+            guard(None)
         self._remember_draft_basis()
         if rejected_pin is not None:
             self.rejected_pin = rejected_pin
@@ -1295,6 +1300,9 @@ class Workbench:
 
     def _display_snapshot(self, snapshot, draft, *, preserve_draft=False, preserve_pending=False,
                           exact_port=False, retain_requested=False):
+        guard = getattr(self, "_current_request_pin_guard", None)
+        if guard is not None and not guard(snapshot.get("pin")):
+            retain_requested = False
         self._remember_draft_basis()
         keep = preserve_draft and self._draft_has_local_input()
         redraw = not preserve_draft or self.draft != draft or self.dirty_form or self.draft_loaded
@@ -1759,7 +1767,8 @@ class Workbench:
 def launch(*, open_service, initial=None, open_initial=None, continuation_reader=None, direction_reader=None,
            si3_authorize=None, milestone_processing=None, periodic_processing=None, periodic_reader=None,
            reason_shelf=False, anomaly_reader=None, continuation_authorize=None, current_request_reader=None,
-           si3_navigation_authorize=None, current_request_status_reader=None, current_request_original_reader=None):
+           si3_navigation_authorize=None, current_request_status_reader=None, current_request_original_reader=None,
+           current_request_pin_guard=None):
     """Show the local workbench. A normal close returns zero and emits no JSON."""
     try:
         import tkinter as tk
@@ -1776,7 +1785,8 @@ def launch(*, open_service, initial=None, open_initial=None, continuation_reader
                     continuation_authorize=continuation_authorize, current_request_reader=current_request_reader,
                     si3_navigation_authorize=si3_navigation_authorize,
                     current_request_status_reader=current_request_status_reader,
-                    current_request_original_reader=current_request_original_reader)
+                    current_request_original_reader=current_request_original_reader,
+                    current_request_pin_guard=current_request_pin_guard)
     if initial is not None:
         app.open_workspace(*initial, opener=open_initial)
     root.mainloop()

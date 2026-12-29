@@ -132,7 +132,8 @@ def export(args):
         return report | evidence
 
 
-def _workbench(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None):
+def _workbench(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None,
+               requested_source_factory=None):
     from .configuration_service import ConfigurationService
     from .workbench_gui import launch
 
@@ -154,12 +155,42 @@ def _workbench(args, *, si3_authorize=None, anomaly_authorize=None, continuation
         options["anomaly_reader"] = hosted_anomaly_reader(authorize=anomaly_authorize)
     if continuation_authorize is not None:
         options["continuation_authorize"] = continuation_authorize
-    launch(open_service=open_service, initial=initial, open_initial=open_initial, **options)
+    if requested_source_factory is not None and initial is not None and args.pin is not None:
+        from .workbench_requested_entry import attach
+
+        prepared = open_initial(*initial)
+        binding = attach(requested_source_factory, prepared[0], args.pin)
+        used = False
+
+        def take_pinned_initial(db, origin):
+            nonlocal used
+            if used or (db, origin) != initial:
+                if binding is not None:
+                    binding.retire()
+                raise ValueError("已固定的初始工作区被更换")
+            used = True
+            return prepared
+
+        def ordinary_open(db, origin):
+            if binding is not None:
+                binding.retire()
+            return open_service(db, origin)
+
+        if binding is not None:
+            options.update(binding.readers)
+            options["current_request_pin_guard"] = binding.keep_for
+        try:
+            launch(open_service=ordinary_open, initial=initial, open_initial=take_pinned_initial, **options)
+        finally:
+            if binding is not None:
+                binding.retire()
+    else:
+        launch(open_service=open_service, initial=initial, open_initial=open_initial, **options)
     return {"status": "OK"}
 
 
 def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None,
-            feedback_authorize=None):
+            feedback_authorize=None, requested_source_factory=None):
     if args.command == "control":
         from . import control
         return control.build(args,export)
@@ -173,6 +204,8 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         grants = {k: v for k, v in (("si3_authorize", si3_authorize), ("anomaly_authorize", anomaly_authorize),
                                      ("continuation_authorize", continuation_authorize))
                   if v is not None}
+        if requested_source_factory is not None:
+            grants["requested_source_factory"] = requested_source_factory
         return _workbench(args, **grants)
     if args.command == "config":
         from . import configuration_cli
@@ -252,7 +285,7 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
 
 
 def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_authorize=None,
-         feedback_authorize=None):
+         feedback_authorize=None, requested_source_factory=None):
     from . import circuit_cli, configuration_cli
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -441,6 +474,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                   if v is not None}
         if feedback_authorize is not None and args.command == "config" and args.config_action == "facts":
             grants["feedback_authorize"] = feedback_authorize
+        if requested_source_factory is not None and args.command == "workbench":
+            grants["requested_source_factory"] = requested_source_factory
         data = execute(args, **grants)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error,
             sqlite3.Error, subprocess.TimeoutExpired) as exc:
