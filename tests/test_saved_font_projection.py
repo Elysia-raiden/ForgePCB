@@ -27,8 +27,8 @@ FONT = doc("FONT", editVersion="4.1.128")
 PCB = doc("PCB", "board-a")
 
 
-def font(size="2.5", *, name=TEXT, face=FACE, glyph=GLYPH, **head):
-    key = js([name, face, "__SIZE__", 10, 0, 0, 0, 0]).replace('"__SIZE__"', size)
+def font(size="2.5", *, name=TEXT, face=FACE, glyph=GLYPH, suffix=(10, 0, 0, 0, 0), **head):
+    key = js([name, face, "__SIZE__", *suffix]).replace('"__SIZE__"', size)
     return row(dict(type="FONT", id=key, ticket=1) | head, glyph)
 
 
@@ -160,7 +160,7 @@ class SavedFontProjectionTests(unittest.TestCase):
                       target.diagnose_saved_font(bad)["candidate_fault_counts"])
 
     def test_string_style_and_historical_rows_are_not_resolved(self):
-        _, clue = self.run_one(sample(strings=string(reverse=True)))
+        _, clue = self.run_one(sample(strings=string(mirror=True)))
         self.assertEqual(clue["status"], "outside_observed_string_profile")
         known = sample()
         for extra, reason in ((string(), "multiple_string_rows_for_identity"),
@@ -172,6 +172,67 @@ class SavedFontProjectionTests(unittest.TestCase):
                 got, clue = self.run_one(known + extra)
                 self.assertIn(reason, got["candidate_fault_counts"])
                 self.assertEqual(clue["status"], "scope_unverified")
+
+    def test_plain_and_reverse_same_text_family_size_use_distinct_keys(self):
+        inverted = font(suffix=(10, 0, 0, 1, 0))
+        raw = sample(fonts=font() + inverted, strings=string("normal") + string("reverse", reverse=True))
+        got = target.diagnose_saved_font(raw)
+        self.assertEqual(got["association_counts"], {"candidate_only": 2})
+        self.assertEqual([(x["string_line"], x["font_line"]) for x in got["observations"]], [(5, 2), (6, 3)])
+
+    def test_reverse_does_not_borrow_an_opposite_key_in_either_direction(self):
+        inverted = font(suffix=(10, 0, 0, 1, 0))
+        for key, reverse in ((font(), True), (inverted, False)):
+            with self.subTest(reverse=reverse):
+                _, clue = self.run_one(sample(fonts=key, strings=string(reverse=reverse)))
+                self.assertEqual(clue, {"string_line": 4, "status": "different_cached_reverse"})
+
+    def test_same_reverse_key_duplicates_or_near_sizes_are_unresolved(self):
+        rev = (10, 0, 0, 1, 0)
+        for alternative, expected in ((font(suffix=rev), "duplicate_full_key"),
+                                      (font("2.500000000001", suffix=rev), "ambiguous_size_window")):
+            with self.subTest(expected=expected):
+                _, clue = self.run_one(sample(fonts=font()+font(suffix=rev)+alternative,
+                                              strings=string(reverse=True)))
+                self.assertEqual(clue["status"], expected)
+                self.assertEqual(clue["candidate_lines"], [3, 4])
+                self.assertNotIn("font_line", clue)
+
+    def test_unproved_style_profiles_are_bounded_and_do_not_index(self):
+        for suffix in ((8, 0, 0, 1, 0), (10, 1, 0, 1, 0), (10, 0, 1, 1, 0),
+                       (10, 0, 0, 2, 0), (10, 0, 0, 1, 1), (10, 0, 0, 1, -2)):
+            with self.subTest(suffix=suffix):
+                raw = sample(fonts=font(suffix=(10,0,0,1,0))+font(suffix=suffix),
+                             strings=string(reverse=True))
+                got = target.diagnose_saved_font(raw, max_rows=1)
+                self.assertEqual(got["scope"], "unverified")
+                self.assertEqual(got["candidate_fault_counts"], {"unsupported_font_key_profile": 1})
+                self.assertEqual(got["faults"], [{"source":"candidate","line":3,"reason":"unsupported_font_key_profile"}])
+                self.assertEqual(got["association_counts"], {"scope_unverified": 1})
+                self.assertEqual(got["observations"], [])
+                self.assertEqual(got["observation_rows_omitted"], 1)
+
+    def test_reverse_does_not_enable_other_string_styles_or_coerce_types(self):
+        inverted = font(suffix=(10, 0, 0, 1, 0))
+        for changes in ({"reverse": 1}, {"reverse": True, "mirror": True}, {"reverse": True, "bold": True},
+                        {"reverse": True, "italic": True}, {"reverse": True, "expansion": 1}):
+            with self.subTest(changes=changes):
+                _, clue = self.run_one(sample(fonts=inverted, strings=string(**changes)))
+                self.assertEqual(clue, {"string_line": 4, "status": "outside_observed_string_profile"})
+        malformed = sample(fonts=font(suffix=(10, 0, 0, True, 0)), strings=string(reverse=True))
+        got, _ = self.run_one(malformed)
+        self.assertEqual(got["candidate_fault_counts"], {"unsupported_font_key": 1})
+
+    def test_pinned_reference_uses_the_exact_reverse_key_and_payload(self):
+        rev = (10,0,0,1,0)
+        raw = sample(fonts=font(suffix=rev), strings=string(reverse=True))
+        plain = sample(fonts=font(), strings=string())
+        opposite, clue = self.run_one(raw, reference=plain, reference_sha256=pin(plain))
+        self.assertEqual(clue["status"], "key_missing_from_reference")
+        self.assertNotIn("reference_font_line", clue)
+        changed = sample(fonts=font(suffix=rev,glyph=GLYPH | {"width":6}), strings=string(reverse=True))
+        _, clue = self.run_one(raw, reference=changed, reference_sha256=pin(changed))
+        self.assertEqual(clue["status"], "same_key_payload_conflict")
 
     def test_bom_and_crlf_retain_physical_lines(self):
         raw = b"\xef\xbb\xbf" + sample().replace(b"\n", b"\r\n")

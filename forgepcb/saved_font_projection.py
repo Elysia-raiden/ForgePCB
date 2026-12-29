@@ -20,7 +20,6 @@ MAX_REPORT_ROWS = 32  # shared by faults and observations
 _MAX_LOCATORS = 4  # per observation
 _TOLERANCE = Decimal("1e-9")
 _DOMAINS = frozenset(("DEVICE", "FOOTPRINT", "SYMBOL", "FONT", "PCB"))
-_SUFFIX = (10, 0, 0, 0, 0)
 _PIN = re.compile("[0-9a-f]{64}")
 
 
@@ -72,8 +71,14 @@ def _font_key(head):
     key = _json(head["id"])
     if (type(key) is not list or len(key) != 8 or not all(map(_text, key[:2]))
             or not _number(key[2]) or key[2] <= 0
-            or any(type(x) is not int for x in key[3:]) or tuple(key[3:]) != _SUFFIX):
+            or any(type(x) is not int for x in key[3:])):
         raise _Invalid("unsupported_font_key")
+    # TMFont's seventh slot is reverse, independent of the transform.
+    # Only the same zero-expansion, non-bold/non-italic thickness-10 profile
+    # is observed here, with reverse off or on as separate identities.
+    thickness, bold, italic, reverse, expansion = key[3:]
+    if (thickness, bold, italic, expansion) != (10, 0, 0, 0) or reverse not in (0, 1):
+        raise _Invalid("unsupported_font_key_profile")
     return tuple(key)
 
 
@@ -87,12 +92,13 @@ def _font_shape(body):
 
 
 def _string(body):
-    text, family, size = (body.get(k) for k in ("text", "fontFamily", "fontSize"))
+    text, family, size, reverse = (body.get(k) for k in ("text", "fontFamily", "fontSize", "reverse"))
     if (not _text(text) or not _text(family) or not _number(size) or size <= 0
-            or any(body.get(k) is not False for k in ("bold", "italic", "mirror", "reverse"))
+            or any(body.get(k) is not False for k in ("bold", "italic", "mirror"))
+            or type(reverse) is not bool
             or not _number(body.get("expansion")) or body["expansion"] != 0):
         return None
-    return text, family, size
+    return text, family, size, int(reverse)
 
 
 class _Scan:
@@ -212,9 +218,13 @@ def _scan(raw, limit):
 def _indexed(fonts):
     result = defaultdict(list)
     for key, rows in fonts.items():
-        result[key[:2]].append((Decimal(key[2]) * 10, key, rows))
+        result[(key[0], key[1], key[6])].append((Decimal(key[2]) * 10, key, rows))
     return {name: (tuple(point[0] for point in points), points)
             for name, entries in result.items() if (points := sorted(entries))}
+
+
+def _size_window(sizes, requested):
+    return bisect_right(sizes, requested - _TOLERANCE), bisect_left(sizes, requested + _TOLERANCE)
 
 
 def diagnose_saved_font(raw, *, reference=None, reference_sha256=None, max_rows=MAX_REPORT_ROWS):
@@ -265,12 +275,14 @@ def diagnose_saved_font(raw, *, reference=None, reference_sha256=None, max_rows=
             elif query is None:
                 state = "outside_observed_string_profile"
             else:
-                encoded, entries = index.get(query[:2], ((), ()))
-                size = query[2]
-                lo = bisect_right(encoded, size - _TOLERANCE)
-                hi = bisect_left(encoded, size + _TOLERANCE)
+                text, family, size, reverse = query
+                encoded, entries = index.get((text, family, reverse), ((), ()))
+                lo, hi = _size_window(encoded, size)
                 if lo == hi:
-                    state = "different_cached_size" if entries else "key_missing"
+                    other_sizes, _ = index.get((text, family, 1 - reverse), ((), ()))
+                    other_lo, other_hi = _size_window(other_sizes, size)
+                    state = ("different_cached_reverse" if other_lo < other_hi else
+                             "different_cached_size" if entries else "key_missing")
                 elif hi - lo > 1 or len(entries[lo][2]) != 1:
                     state = "ambiguous_size_window" if hi - lo > 1 else "duplicate_full_key"
                     row["candidate_lines"] = []
