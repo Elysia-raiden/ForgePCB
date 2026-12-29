@@ -131,11 +131,15 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
             and "pcb" in geometry["units"] and geometry["units"]["pcb"] != "mil"):
         raise ValueError("仅支持 mil 几何")
     shapes = []
+    first_boolean_pad = None
     for index, part in enumerate(geometry["footprints"]):
         for p in part["pads"]:
             if not two_sided_smd and not _text(p.get("net")):
                 raise ValueError("焊盘网络须为非空白文本")
             x, y = p["boardAt"]
+            # Copper corners no longer retain the type of the pad centre.
+            if first_boolean_pad is None and (type(x) is bool or type(y) is bool):
+                first_boolean_pad = len(shapes)
             pad = Pad(p["net"], x, y, p["width"], p["height"], p["layer"])
             if not two_sided_smd and (type(pad.layer) is not int or pad.layer != 1
                                       or p["hole"] or not (pad.width > 0 and pad.height > 0)
@@ -172,8 +176,12 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
         shapes.append(Copper(v["net"], 3, f"过孔{i}", (v["at"],), v["diameter"]/2))
 
     groups = list(range(len(shapes)))
-    for shape in shapes:
+    for index, shape in enumerate(shapes):
+        if index == first_boolean_pad:
+            raise ValueError("焊盘坐标无效")
         for x, y in shape.vertices:
+            if type(x) is bool or type(y) is bool:
+                raise ValueError(f"{shape.name} 板边净距或坐标异常")
             if not all(map(isfinite, (x,y,shape.radius))) or min(
                     x, y, board["width"]-x, board["height"]-y) < rules.edge+shape.radius:
                 raise ValueError(f"{shape.name} 板边净距或坐标异常")
