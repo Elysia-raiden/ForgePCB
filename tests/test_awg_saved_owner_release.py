@@ -174,8 +174,10 @@ class SavedOwnerReleaseTests(unittest.TestCase):
         fresh = display.select_saved(owner, replace(pin), selected, ac, step)
         self.assertIsNone(display.card(old))
         self.assertEqual(owner.read_count, 0)
-        owner.on_read = lambda: self.assertTrue(display.withdraw(fresh))
+        withdrawals = []
+        owner.on_read = lambda: withdrawals.append(display.withdraw(fresh))
         self.assertIsNone(display.card(fresh))
+        self.assertEqual(withdrawals, [True])
         self.assertEqual(owner.read_count, 1)
 
     def test_legacy_historical_owner_is_not_a_saved_issuer(self):
