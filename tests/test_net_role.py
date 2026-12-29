@@ -20,8 +20,16 @@ class GroundNetRoleTests(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
 
+    def matching_export_case(self):
+        case = self.case
+        case.set_case()
+        # Independent reopened producer's literal raw rectangle. Do not copy
+        # it from the saved rows: either producer must be able to drift alone.
+        case.reopened_ground["fills"][0]["path"] = ["R", 72, 268, 27, 16, 0, 0]
+        return case
+
     @contextmanager
-    def board(self, net, *, other_a="GND", other_b=None, anchored_as=None):
+    def board(self, net, *, other_a="GND", other_b=None, anchored_as=None, world_layer=None):
         """Independent synthetic design, saved/runtime, and calibrated world fixture values."""
         case = self.case
         near = other_b or ("RTN_a" if net == "RTN_A" else "GND_iso")
@@ -36,14 +44,17 @@ class GroundNetRoleTests(unittest.TestCase):
                       for rows in fixture.SAVED_PADS)
         widths = {renamed[name]: width for name, width in fixture.WIDTHS.items()}
         with patch.multiple(fixture, PINS=pinmaps, PAD_ROWS=shape, SAVED_PADS=saved, WIDTHS=widths):
-            case.set_case()
+            self.matching_export_case()
             case.ground_rows[0][2]["netName"] = net
             case.reopened_ground["net"] = net
             case.world_pads = [(uid, pin, renamed[name], *world) for uid, pin, name, *world in fixture.WORLD_PADS]
             metrology = case.metrology_original
 
             def measured(**scope):
-                return project.canonical(json.loads(metrology(**scope)) | {"ground_target": exact}).encode()
+                original = json.loads(metrology(**scope)) | {"ground_target": exact}
+                if world_layer is not None:
+                    original["world_layer"] = world_layer
+                return project.canonical(original).encode()
 
             with patch.object(case, "metrology_original", side_effect=measured):
                 yield case, dict(exact)
@@ -81,8 +92,9 @@ class GroundNetRoleTests(unittest.TestCase):
                 self.assertIn("RTN_a" if net == "RTN_A" else "GND_iso", netnames)
                 self.assertEqual(result["ground_geometry"]["net"], net)
                 self.assertEqual(result["ground_target"], target)
-                self.assertEqual(result["ground_audit"]["raw"]["status"], "MISMATCH")  # actual R versus actual L
+                self.assertEqual(result["ground_audit"]["raw"]["status"], "MATCH")
                 self.assertEqual(result["ground_audit"]["equivalence"]["status"], "EQUIVALENT")
+                self.assertEqual(result["ground_audit"]["physical"]["status"], "PASS")
                 case.tables()
                 self.assertEqual(set(fabrication.assembly(case.out, case.result())),
                                  {"assembly-bom.tsv", "assembly-positions.tsv"})
@@ -91,7 +103,7 @@ class GroundNetRoleTests(unittest.TestCase):
     def test_only_formal_or_default_target_reaches_actual_dual_script_and_delivery(self):
         for net, deferred in ((None, False), ("RTN_A", False), ("GND_ISO", True)):
             if net is None:
-                self.case.set_case()
+                self.matching_export_case()
             with self.subTest(net=net, deferred=deferred), (
                     self.board(net) if net is not None else nullcontext((self.case, None))) as (case, target):
                 case.design["board"]["outline_notes"] = "retained in design, not script options"
@@ -143,6 +155,38 @@ class GroundNetRoleTests(unittest.TestCase):
                 case.tables()
                 self.assertEqual(set(fabrication.assembly(case.out, case.result())),
                                  {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    def test_equivalent_reopened_polygon_does_not_seal_or_deliver(self):
+        with self.board("RTN_A") as (case, target):
+            reopened_path = fixture.reopened_ground()["fills"][0]["path"]
+            case.reopened_ground["fills"][0]["path"] = reopened_path
+            saved_paths = []
+
+            def observe_export(args):
+                # Read the actual saved board at export ingress, not the producer's in-memory rows.
+                board, = args.project.rglob("*.epcb2")
+                poured = []
+                for line in board.read_bytes().splitlines():
+                    header, body = line.split(b"||", 1)
+                    if json.loads(header)["type"] == "POURED":
+                        poured.append(json.loads(body.removesuffix(b"|")))
+                record, = poured
+                fill, = record["pourFill"]
+                saved_paths.append(fill["path"])
+                return case.export(args)
+
+            with (patch.object(case, "client", wraps=case.client) as client,
+                  patch.object(nets, "seal", wraps=nets.seal) as seal,
+                  patch.object(case, "independent_ground") as physical_reader):
+                with self.assertRaisesRegex(ValueError, r"^导出覆盖 UNKNOWN：value\.groundGeometry：raw\.fills\[0\]\.path："):
+                    case.run_join(escape=None, ground_target=target, export=observe_export)
+            self.assertEqual(client.call_count, 2)  # doctor + actual synthetic reopen
+            seal.assert_not_called()
+            physical_reader.assert_not_called()
+            self.assertEqual(saved_paths, [[["R", 72, 268, 27, 16, 0, 0]]], "written saved R path drifted")
+            self.assertEqual(json.loads(case.producer_payload)["value"]["groundGeometry"]["fills"][0]["path"],
+                             [99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268])
+            self.assertEqual(list(case.out.iterdir()), [])
 
     def test_named_dual_build_rejects_conflicting_or_even_identical_board_declaration(self):
         for deferred in (False, True):
@@ -215,16 +259,34 @@ class GroundNetRoleTests(unittest.TestCase):
                     case.ground_rows[1][2]["pourFill"][0]["path"] = [path]
                     case.reopened_ground["fills"][0]["path"] = path
                     case.world_rectangles["solid"] = [59, 164, 99, 270]
-                with self.assertRaisesRegex(ValueError, {"raw":r"groundGeometry\.net", "saved":"world_layer",
-                                                         "foreign":"异网底面焊盘净距"}[mode]):
+                with self.assertRaisesRegex(ValueError, {
+                    "raw": r"^导出覆盖 UNKNOWN：value\.groundGeometry\.net：",
+                    "saved": r"^导出覆盖 UNKNOWN：value\.groundGeometry：raw\.net：",
+                    "foreign": "异网底面焊盘净距",
+                }[mode]):
                     case.run_join(escape=None, ground_target=target)
                 self.assertFalse(case.final.exists())
+                if mode == "foreign":
+                    self.assertEqual((case.out/"nets.json").read_bytes(), case.original_receipt)
+                else:
+                    self.assertEqual(list(case.out.iterdir()), [])
+
+    def test_wrong_independent_world_layer_is_rejected_after_seal(self):
+        with self.board("GND_ISO", world_layer=1) as (case, target):
+            with self.assertRaises(pour_evidence.UnprovenGround) as refused:
+                case.run_join(escape=None, ground_target=target)
+            audit = refused.exception.report
+            self.assertEqual(audit["raw"]["status"], "MATCH")
+            self.assertEqual(audit["physical"]["location"], "basis.world_layer")
+            self.assertEqual((case.out/"nets.json").read_bytes(), case.original_receipt)
+            self.assertFalse(case.final.exists())
 
     def test_contact_with_other_same_net_pad_is_not_contact_with_selected_anchor(self):
         target = dict(net="RTN_A", object_id="uid-d", pin="1")
         with self.board("RTN_A", other_a="RTN_A", anchored_as=target) as (case, _):
             with self.assertRaisesRegex(ValueError, "独立声明的底面网络端点正面积接触"):
                 case.run_join(escape=None, ground_target=target)
+            self.assertEqual((case.out/"nets.json").read_bytes(), case.original_receipt)
             self.assertFalse(case.final.exists())
 
     def test_pending_resumes_only_with_original_named_role_does_not_restart_edges(self):

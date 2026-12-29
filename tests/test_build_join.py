@@ -84,13 +84,14 @@ def saved_ground():
     ]
 
 
-def reopened_ground():
-    # Independent reopened-client producer. It uses the equivalent closed polygon,
-    # not the disk fixture or the request to populate the geometry.
+def reopened_ground(*, exact_path=False):
+    # Independent producer literals, never read back from saved_ground or the request.
+    # Opt in to the seal-compatible R path only for cases that must pass the seal.
+    path = (["R", 72, 268, 27, 16, 0, 0] if exact_path
+            else [99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268])
     return dict(schema=1, pour_id="native-ground", parent_id="native-ground", net="GND", layer=2,
                 boundary=["R", 22, 428, 556, 406, 0, 0],
-                fills=[dict(id="actual-fill", fill=True, strokeWidth=0,
-                            path=[99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268])])
+                fills=[dict(id="actual-fill", fill=True, strokeWidth=0, path=path)])
 
 
 
@@ -112,7 +113,7 @@ class BuildJoinTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def set_case(self, *, rename=False, library_first=None):
+    def set_case(self, *, rename=False, library_first=None, exact_reopen=False):
         self.out = self.root/str(len(list(self.root.iterdir())))
         self.out.mkdir()
         self.final = self.out/"design.json"
@@ -149,7 +150,7 @@ class BuildJoinTests(unittest.TestCase):
         self.footprint_change = {}
         self.exported = {}
         self.ground_rows = saved_ground()
-        self.reopened_ground = reopened_ground()
+        self.reopened_ground = reopened_ground(exact_path=exact_reopen)
         self.reopen_drift = False
         self.world_rectangles = deepcopy(WORLD_RECTANGLES)
         self.world_pads = list(WORLD_PADS)
@@ -456,7 +457,7 @@ class BuildJoinTests(unittest.TestCase):
         fingerprints, outcomes = [], []
         for library_first in (False, True):
             with self.subTest(library_first=library_first):
-                self.set_case(library_first=library_first)
+                self.set_case(library_first=library_first, exact_reopen=True)
                 report = self.run_join()
                 delivered = self.out/"project"
                 pcb_file = delivered/"b.epcb2"
@@ -494,141 +495,150 @@ class BuildJoinTests(unittest.TestCase):
         self.assertFalse(self.final.exists())
         self.assertFalse((self.out/"nets.json").exists())
 
+    def assert_ground_export_refused(self, build, detail, *, field=None):
+        prefix = "导出覆盖 UNKNOWN：value.groundGeometry"
+        if field is not None:
+            prefix += "." + field
+        with self.assertRaises(ValueError) as rejected:
+            build()
+        self.assertEqual(type(rejected.exception), ValueError)
+        self.assertEqual(str(rejected.exception), f"{prefix}：{detail}")
+        self.assertEqual(self.evidence_reads, 0)
+        self.assertNotIn("observations", self.exported)
+        self.assertIsNone(self.original_receipt)
+        self.assertIsNone(self.checkpoint)
+        for name in ("nets.json", "project", "assembly-bom.tsv", "assembly-positions.tsv"):
+            self.assertFalse((self.out / name).exists(), name)
+        self.assertFalse(self.final.exists())
+        captured = json.loads(self.producer_payload)["value"]
+        self.assertEqual(captured["groundFills"], 1)
+        return captured
+
     def test_ground_counts_are_not_a_saved_or_reopened_geometry_receipt(self):
-        for mode in ("no-saved", "no-result", "old-export", "wrong-export-net", "wrong-export-owner",
-                     "wrong-export-layer", "wrong-saved-layer", "different-fill", "arc",
-                     "offset-boundary", "isolated", "foreign-pad", "extra-poured"):
-            self.set_case(library_first=True)
-            self.assertEqual(len(self.reopened_ground["fills"]), 1)
-            if mode == "no-saved":
-                self.ground_rows = []
-            elif mode == "no-result":
-                self.ground_rows.pop()
-            elif mode == "old-export":
-                self.reopened_ground = None
-            elif mode == "wrong-export-net":
-                self.reopened_ground["net"] = "A"
-            elif mode == "wrong-export-owner":
-                self.reopened_ground["parent_id"] = "other-ground"
-            elif mode == "wrong-export-layer":
-                self.reopened_ground["layer"] = 1
-            elif mode == "wrong-saved-layer":
-                self.ground_rows[0][2]["layerId"] = 1
-            elif mode == "different-fill":
-                self.reopened_ground["fills"][0]["path"] = ["R", 70, 268, 27, 16, 0, 0]
-            elif mode == "offset-boundary":
-                edge = ["R", 20, 428, 556, 406, 0, 0]
-                self.ground_rows[0][2]["path"] = [edge]
-                self.reopened_ground["boundary"] = edge
-                self.world_rectangles["boundary"] = [20, 22, 576, 428]
-            elif mode == "extra-poured":
-                self.ground_rows.append(("POURED", ["POURED", "extra"], {"pourFill": []}))
-            else:
-                shape = {
-                    "arc": [99, 268, "ARC", 90, 72, 252],
-                    "isolated": ["R", 92, 280, 7, 5, 0, 0],
-                    "foreign-pad": ["R", 59, 270, 40, 106, 0, 0],
-                }[mode]
-                self.ground_rows[1][2]["pourFill"][0]["path"] = [shape]
-                self.reopened_ground["fills"][0]["path"] = shape
-                if mode == "isolated":
-                    self.world_rectangles["solid"] = [92, 275, 99, 280]
-                elif mode == "foreign-pad":
-                    self.world_rectangles["solid"] = [59, 164, 99, 270]
-            raw_locations = {
-                "old-export": "reopened.groundGeometry", "wrong-export-net": "raw.net",
-                "wrong-export-owner": "reopened.parent_id", "wrong-export-layer": "raw.layer",
-            }
-            saved_locations = {
-                "no-saved": "saved.POUR", "no-result": "saved.POURED", "extra-poured": "saved.POURED",
-                "wrong-saved-layer": "basis.world_layer", "arc": "saved.POURED",
-            }
-            physical_messages = {"different-fill": "实铺几何不同", "offset-boundary": "独立板框",
-                                 "isolated": "正面积接触", "foreign-pad": "异网底面焊盘"}
+        wrong_fields = {"wrong-export-net": ("net", "A"),
+                        "wrong-export-owner": ("parent_id", "other-ground"),
+                        "wrong-export-layer": ("layer", 1)}
+        preseal = {
+            "no-saved": "saved.POUR：no saved record",
+            "no-result": "saved.POURED：no saved record",
+            "old-export": "请求几何但没有原生观测对象",
+            **dict.fromkeys(wrong_fields, "重开覆铜网、实际层或父归属不符"),
+            "wrong-saved-layer": "saved.layers：保存版未证明所选层为启用的底铜",
+            "different-fill": "raw.fills[0].path：saved/reopened values differ",
+            "extra-poured": "saved.POURED：expected exactly one record",
+        }
+        physical = {
+            "arc": ("saved.POURED", "仅支持单个精确轴对齐的闭合实铺矩形"),
+            "offset-boundary": ("physical", "保存覆铜边界与独立板框及覆铜约束不符"),
+            "isolated": ("physical", "底面实铺没有与已证明的底面 GND 焊盘正面积接触"),
+            "foreign-pad": ("physical", "实际覆铜与异网底面焊盘净距不足"),
+        }
+        for mode in (*preseal, *physical):
             with self.subTest(mode=mode):
-                with self.assertRaises(ValueError) as rejected:
-                    self.run_join(escape=None)
-                self.assertFalse(self.final.exists())
-                receipt = self.out/"nets.json"
-                if not receipt.exists():
-                    # A stricter EXP may reject these four at the original export.
-                    # No equivalent failure is accepted for any physical counterexample.
-                    self.assertIn(mode, raw_locations)
-                    self.assertEqual(self.evidence_reads, 0)
-                    self.assertNotIn("observations", self.exported)
-                    self.assertIsNone(self.original_receipt)
-                    self.assertIsNone(self.checkpoint)
-                    self.assertFalse((self.out/"project").exists())
-                    captured = json.loads(self.producer_payload)["value"]
-                    self.assertEqual(captured["groundFills"], 1)
+                self.set_case(library_first=True, exact_reopen=True)
+                self.assertEqual(len(self.reopened_ground["fills"]), 1)
+                if mode == "no-saved":
+                    self.ground_rows = []
+                elif mode == "no-result":
+                    self.ground_rows.pop()
+                elif mode == "old-export":
+                    self.reopened_ground = None
+                elif mode in wrong_fields:
+                    field, wrong = wrong_fields[mode]
+                    self.reopened_ground[field] = wrong
+                elif mode == "wrong-saved-layer":
+                    self.ground_rows[0][2]["layerId"] = 1
+                elif mode == "different-fill":
+                    self.reopened_ground["fills"][0]["path"] = ["R", 70, 268, 27, 16, 0, 0]
+                elif mode == "offset-boundary":
+                    self.ground_rows[0][2]["path"] = [["R", 20, 428, 556, 406, 0, 0]]
+                    self.reopened_ground["boundary"] = ["R", 20, 428, 556, 406, 0, 0]
+                    self.world_rectangles["boundary"] = [20, 22, 576, 428]
+                elif mode == "extra-poured":
+                    self.ground_rows.append(("POURED", ["POURED", "extra"], {"pourFill": []}))
+                else:
+                    shape = {
+                        "arc": (99, 268, "ARC", 90, 72, 252),
+                        "isolated": ("R", 92, 280, 7, 5, 0, 0),
+                        "foreign-pad": ("R", 59, 270, 40, 106, 0, 0),
+                    }[mode]
+                    self.ground_rows[1][2]["pourFill"][0]["path"] = [list(shape)]
+                    self.reopened_ground["fills"][0]["path"] = list(shape)
+                    if mode == "isolated":
+                        self.world_rectangles["solid"] = [92, 275, 99, 280]
+                    elif mode == "foreign-pad":
+                        self.world_rectangles["solid"] = [59, 164, 99, 270]
+
+                if mode in preseal:
+                    field = wrong_fields[mode][0] if mode in wrong_fields else None
+                    captured = self.assert_ground_export_refused(
+                        lambda: self.run_join(escape=None), preseal[mode], field=field)
                     if mode == "old-export":
                         self.assertNotIn("groundGeometry", captured)
-                        suffix = ""
-                    else:
-                        field, wrong = {"wrong-export-net": ("net","A"),
-                                        "wrong-export-owner": ("parent_id","other-ground"),
-                                        "wrong-export-layer": ("layer",1)}[mode]
-                        self.assertEqual(captured["groundGeometry"][field], wrong)
-                        suffix = rf"\.{field}"
-                    self.assertRegex(str(rejected.exception),
-                                     rf"^导出覆盖 UNKNOWN：value\.groundGeometry{suffix}(?:[：:]|$)")
-                else:
-                    self.assertIsInstance(rejected.exception, pour_evidence.UnprovenGround)
-                    audit = rejected.exception.report
-                    self.assertEqual(audit["physical"]["status"], "UNKNOWN")
-                    observed = self.exported["observations"]
-                    self.assertEqual(receipt.read_bytes(), observed)
-                    self.assertEqual(json.loads(observed)["value"]["groundFills"], 1)
-                    self.assertEqual(project.digest(project.snapshot(self.out/"project")),
-                                     self.exported["fingerprint"])
-                    if mode in raw_locations:
-                        self.assertEqual(audit["raw"]["location"], raw_locations[mode])
-                    elif mode in saved_locations:
-                        self.assertEqual(audit["physical"]["location"], saved_locations[mode])
-                    else:
-                        self.assertRegex(str(rejected.exception), physical_messages[mode])
-                        if mode != "different-fill":
-                            # Real margin/contact/clearance guard, not an earlier raw or receipt error.
-                            self.assertEqual(audit["equivalence"]["status"], "EQUIVALENT")
-                            self.assertEqual(audit["evidence"]["registration"]["status"], "PASS")
-                            self.assertEqual(audit["evidence"]["pad_world"]["status"], "PASS")
+                    elif field is not None:
+                        self.assertEqual(captured["groundGeometry"][field], wrong_fields[mode][1])
+                    elif mode == "different-fill":
+                        self.assertEqual(captured["groundGeometry"]["fills"][0]["path"],
+                                         ["R", 70, 268, 27, 16, 0, 0])
+                    continue
+
+                with self.assertRaises(pour_evidence.UnprovenGround) as rejected:
+                    self.run_join(escape=None)
+                self.assertFalse(self.final.exists())
+                self.assertEqual(self.evidence_reads, 1)
+                audit = rejected.exception.report
+                self.assertEqual(audit["raw"]["status"], "MATCH")
+                location, reason = physical[mode]
+                self.assertEqual((audit["physical"]["status"], audit["physical"]["location"]),
+                                 ("UNKNOWN", location))
+                self.assertIn(reason, audit["physical"]["reason"])
+                observed = self.exported["observations"]
+                self.assertEqual((self.out / "nets.json").read_bytes(), observed)
+                self.assertEqual(observed, self.original_receipt)
+                self.assertEqual(json.loads(observed)["value"]["groundFills"], 1)
+                self.assertEqual(project.digest(project.snapshot(self.out / "project")),
+                                 self.exported["fingerprint"])
+                if mode != "arc":
+                    # Real margin/contact/clearance guard, not an earlier raw or receipt error.
+                    self.assertEqual(audit["equivalence"]["status"], "EQUIVALENT")
+                    self.assertEqual(audit["evidence"]["registration"]["status"], "PASS")
+                    self.assertEqual(audit["evidence"]["pad_world"]["status"], "PASS")
 
     def test_raw_rr_or_rl_without_world_evidence_never_publishes(self):
-        for form, wanted in (("R/L", "MISMATCH"), ("R/R", "MATCH")):
-            with self.subTest(form=form):
-                self.set_case()
-                if form == "R/R":
-                    # Second independent representation, not transformed from disk records.
-                    self.reopened_ground["fills"][0]["path"] = ["R", 72, 268, 27, 16, 0, 0]
-                with self.assertRaises(pour_evidence.UnprovenGround) as rejected:
-                    self.run_join(escape=None, ground_reader=lambda: self.independent_ground(world=False))
-                audit = rejected.exception.report
-                self.assertEqual(audit["raw"]["status"], wanted)
-                self.assertEqual(audit["equivalence"]["status"], "UNKNOWN")
-                self.assertEqual(audit["physical"]["location"], "basis.receipt")
-                self.assertEqual(audit["physical"]["status"], "UNKNOWN")
-                self.assertEqual(self.evidence_reads, 1)
-                self.assertFalse(self.final.exists())
-                self.assertEqual((self.out/"nets.json").read_bytes(), self.original_receipt)
-        self.set_case()
+        with self.subTest(form="R/L"):
+            self.set_case()
+            self.assert_ground_export_refused(
+                lambda: self.run_join(escape=None, ground_reader=lambda: self.independent_ground(world=False)),
+                "raw.fills[0].path：saved/reopened values differ")
+        with self.subTest(form="R/R"):
+            self.set_case(exact_reopen=True)
+            with self.assertRaises(pour_evidence.UnprovenGround) as rejected:
+                self.run_join(escape=None, ground_reader=lambda: self.independent_ground(world=False))
+            audit = rejected.exception.report
+            self.assertEqual(audit["raw"]["status"], "MATCH")
+            self.assertEqual(audit["equivalence"]["status"], "UNKNOWN")
+            self.assertEqual((audit["physical"]["status"], audit["physical"]["location"]),
+                             ("UNKNOWN", "basis.receipt"))
+            self.assertEqual(self.evidence_reads, 1)
+            self.assertFalse(self.final.exists())
+            self.assertEqual((self.out / "nets.json").read_bytes(), self.original_receipt)
+        self.set_case(exact_reopen=True)
         with self.assertRaises(pour_evidence.UnprovenGround) as rejected:
             self.run_join(escape=None, ground_reader=None)
         self.assertEqual(rejected.exception.report["raw"]["location"], "reopened.receipt")
         self.assertFalse(self.final.exists())
-        self.set_case()
-        self.reopened_ground["fills"][0]["path"] = ["R", 72, 268, 27, 16, 0, 0]
+        self.set_case(exact_reopen=True)
         accepted = self.run_join(escape=None)
         self.assertEqual(accepted["ground_audit"]["raw"]["status"], "MATCH")
         self.assertEqual(accepted["ground_audit"]["equivalence"]["status"], "EQUIVALENT")
         self.assertTrue(self.final.is_file())
-
     def test_invalid_world_binding_same_wrong_scale_and_late_drift_do_not_publish(self):
         for mode, location in (("stale", "basis.binding"), ("wrong-board", "basis.binding"),
                                ("self-sourced", "basis.source.sha256"),
                                ("same-wrong-scale", "basis.rectangles_mil.solid"),
                                ("foreign-receipt", "reopened.receipt")):
             with self.subTest(mode=mode):
-                self.set_case()
+                self.set_case(exact_reopen=True)
                 if mode == "stale":
                     self.checkpoint_change = lambda checkpoint: checkpoint.update(fingerprint_after="a"*64)
                 elif mode == "wrong-board":
@@ -654,7 +664,7 @@ class BuildJoinTests(unittest.TestCase):
                     self.assertEqual(audit["equivalence"]["status"], "EQUIVALENT")
                 self.assertFalse(self.final.exists())
                 self.assertEqual((self.out/"nets.json").read_bytes(), self.original_receipt)
-        self.set_case()
+        self.set_case(exact_reopen=True)
 
         def changed_copy_after_evidence():
             proof = self.independent_ground()
@@ -670,10 +680,10 @@ class BuildJoinTests(unittest.TestCase):
 
         # A receipt that genuinely passed on a previous input still expires
         # when the saved document order changes, even though copper did not.
-        self.set_case(library_first=True)
+        self.set_case(library_first=True, exact_reopen=True)
         passed = self.run_join(escape=None)
         old = pour_evidence.GroundEvidence(sha256(self.original_receipt).hexdigest(), self.checkpoint)
-        self.set_case(library_first=False)
+        self.set_case(library_first=False, exact_reopen=True)
 
         def carry_previous_world():
             new = self.independent_ground(world=False)
@@ -687,7 +697,7 @@ class BuildJoinTests(unittest.TestCase):
         self.assertFalse(self.final.exists())
 
     def test_link_cannot_overwrite_existing_contract_while_ground_evidence_is_pending(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         previous = b"pre-existing contract"
         self.final.write_bytes(previous)
         with self.assertRaises(FileExistsError):
@@ -695,7 +705,7 @@ class BuildJoinTests(unittest.TestCase):
         self.assertEqual(self.final.read_bytes(), previous)
         self.assertEqual(self.evidence_reads, 0)
         self.assertFalse((self.out/"nets.json").exists())
-        self.set_case()
+        self.set_case(exact_reopen=True)
 
         def late_target():
             proof = self.independent_ground()
@@ -743,7 +753,7 @@ class BuildJoinTests(unittest.TestCase):
                                 ("different-observation", "basis.binding"),
                                 ("late-metrology", "basis.receipt")):
             with self.subTest(fault=fault):
-                self.set_case()
+                self.set_case(exact_reopen=True)
                 if fault == "incomplete-pads":
                     self.world_pads.pop()
                 pin = self.admit_metrology(pcb_id="foreign-board" if fault == "wrong-board" else "p-b",
@@ -758,16 +768,26 @@ class BuildJoinTests(unittest.TestCase):
                 with self.assertRaises(pour_evidence.UnprovenGround) as error:
                     self.run_join(escape=None, trust=None if fault == "no-admission" else pin)
                 audit = error.exception.report
-                self.assertEqual(audit["raw"]["status"], "MISMATCH")  # original R vs closed L
+                self.assertEqual(audit["raw"]["status"], "MATCH")
                 self.assertEqual(audit["physical"]["location"], location)
                 self.assertEqual(audit["physical"]["status"], "UNKNOWN")
                 self.assertEqual(self.evidence_reads, 1)
                 self.assertEqual(pin.path.read_bytes(), original)
                 self.assertEqual((self.out/"nets.json").read_bytes(), self.original_receipt)
                 self.assertFalse(self.final.exists())
+        with self.subTest(fault=None):
+            self.set_case(exact_reopen=True)
+            pin = self.admit_metrology()
+            original = pin.path.read_bytes()
+            accepted = self.run_join(escape=None, trust=pin)
+            audit = accepted["ground_audit"]
+            self.assertEqual((audit["raw"]["status"], audit["physical"]["status"]), ("MATCH", "PASS"))
+            self.assertEqual(pin.path.read_bytes(), original)
+            self.assertEqual((self.out / "nets.json").read_bytes(), self.original_receipt)
+            self.assertTrue(self.final.is_file())
 
     def test_independent_original_is_fixed_before_callback_and_rechecked_before_publish(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         pin = self.admit_metrology()
         original = pin.path.read_bytes()
         self.assertIsNone(self.original_receipt)
@@ -783,7 +803,7 @@ class BuildJoinTests(unittest.TestCase):
 
         for phase in ("reopen", "publication"):
             with self.subTest(phase=phase):
-                self.set_case()
+                self.set_case(exact_reopen=True)
                 pin = self.admit_metrology()
                 changed = self.metrology_original(editor="different-original")
 
@@ -854,59 +874,70 @@ class BuildJoinTests(unittest.TestCase):
                                                        project.canonical(checkpoint).encode())
 
     def test_deferred_ground_finishes_original_candidate_without_save_or_reroute(self):
-        for rectangle, raw_status in ((True, "MATCH"), (False, "MISMATCH")):
-            self.set_case(library_first=True)
-            with patch.object(grid, "route", wraps=grid.route) as route, patch.object(
+        self.set_case(library_first=True)
+        with patch.object(grid, "route", wraps=grid.route) as route, patch.object(
                     self, "client", wraps=self.client) as client:
-                pending, fill_id = self.prepare_late_fill(reopen_as_rectangle=rectangle)
-            self.assertEqual(route.call_count, 1)
-            self.assertEqual(client.call_count, 2)  # readiness + one independent reopen
-            project_before = project.snapshot(self.out/"project")
-            original = (self.out/"nets.json").read_bytes()
-            self.assertEqual(original, self.original_receipt)
-            early = pour_evidence.audit(self.out/"project", fingerprint=pending.fingerprint, observations=original,
+                pending, fill_id = self.prepare_late_fill()
+        self.assertEqual(route.call_count, 1)
+        self.assertEqual(client.call_count, 2)  # readiness + one independent reopen
+        project_before = project.snapshot(self.out/"project")
+        original = (self.out/"nets.json").read_bytes()
+        self.assertEqual(original, self.original_receipt)
+        early = pour_evidence.audit(self.out/"project", fingerprint=pending.fingerprint, observations=original,
                                          observations_sha256=sha256(self.original_receipt).hexdigest())
-            self.assertEqual((early["raw"]["status"], early["equivalence"]["status"], early["physical"]["status"]),
-                             (raw_status, "UNKNOWN", "UNKNOWN"))
-            pending.report["status"] = "PASS"
-            self.assertEqual(pending.report["status"], "UNKNOWN")
+        self.assertEqual((early["raw"]["status"], early["equivalence"]["status"], early["physical"]["status"]),
+                             ("MATCH", "UNKNOWN", "UNKNOWN"))
+        pending.report["status"] = "PASS"
+        self.assertEqual(pending.report["status"], "UNKNOWN")
 
-            wrong, old_proof = self.late_ground("actual-fill", label="previous")
-            with self.assertRaises(pour_evidence.UnprovenGround) as old:
+        wrong, old_proof = self.late_ground("actual-fill", label="previous")
+        with self.assertRaises(pour_evidence.UnprovenGround) as old:
                 pending.complete(metrology=wrong, ground_evidence=old_proof)
-            self.assertEqual(old.exception.report["physical"]["location"], "basis.rectangles_mil.solid")
-            self.assertFalse(self.final.exists())
+        self.assertEqual(old.exception.report["physical"]["location"], "basis.rectangles_mil.solid")
+        self.assertFalse(self.final.exists())
 
-            metrology, proof = self.late_ground(fill_id)
-            for substitution in (dict(rules=grid.Rules()), dict(design=self.design),
+        metrology, proof = self.late_ground(fill_id)
+        for substitution in (dict(rules=grid.Rules()), dict(design=self.design),
                                  dict(assembly_intent=self.intent), dict(project=self.root)):
                 with self.assertRaises(TypeError):
                     pending.complete(metrology=metrology, ground_evidence=proof, **substitution)
-            # An unrelated caller edit is not a new authority; the originally frozen intent wins.
-            self.intent["variant"] = "different-request"
-            with patch.object(builder, "run") as native, patch.object(cli, "run") as reopen, patch.object(
+        # An unrelated caller edit is not a new authority; the originally frozen intent wins.
+        self.intent["variant"] = "different-request"
+        with patch.object(builder, "run") as native, patch.object(cli, "run") as reopen, patch.object(
                     builder, "generate") as generate, patch.object(grid, "route") as reroute:
                 result = pending.complete(metrology=metrology, ground_evidence=proof)
                 for edge in (native, reopen, generate, reroute):
                     edge.assert_not_called()
-            audit = result["ground_audit"]
-            self.assertEqual((audit["raw"]["status"], audit["equivalence"]["status"], audit["physical"]["status"]),
-                             (raw_status, "EQUIVALENT", "PASS"))
-            self.assertEqual(result["fingerprint"], pending.fingerprint)
-            self.assertEqual(project.snapshot(self.out/"project"), project_before)
-            self.assertEqual((self.out/"nets.json").read_bytes(), original)
-            contract = self.result()
-            self.assertEqual((contract["variant"], contract["assembly"]["variant"]), ("sparse", "sparse"))
-            self.tables()
-            tables = fabrication.assembly(self.out, contract)
-            self.assertEqual(set(tables), {"assembly-bom.tsv", "assembly-positions.tsv"})
-            machine = next(i for i in contract["assembly"]["items"] if i["object_id"] == "uid-b")
-            self.assertEqual((machine["installation"], machine["layer"]), ("machine", "B"))
-            self.final.unlink()
-            with self.assertRaisesRegex(FileExistsError, "已发布"):
+        audit = result["ground_audit"]
+        self.assertEqual((audit["raw"]["status"], audit["equivalence"]["status"], audit["physical"]["status"]),
+                             ("MATCH", "EQUIVALENT", "PASS"))
+        self.assertEqual(result["fingerprint"], pending.fingerprint)
+        self.assertEqual(project.snapshot(self.out/"project"), project_before)
+        self.assertEqual((self.out/"nets.json").read_bytes(), original)
+        contract = self.result()
+        self.assertEqual((contract["variant"], contract["assembly"]["variant"]), ("sparse", "sparse"))
+        self.tables()
+        tables = fabrication.assembly(self.out, contract)
+        self.assertEqual(set(tables), {"assembly-bom.tsv", "assembly-positions.tsv"})
+        machine = next(i for i in contract["assembly"]["items"] if i["object_id"] == "uid-b")
+        self.assertEqual((machine["installation"], machine["layer"]), ("machine", "B"))
+        self.final.unlink()
+        with self.assertRaisesRegex(FileExistsError, "已发布"):
                 pending.complete(metrology=metrology, ground_evidence=proof)
-            self.assertFalse(self.final.exists())
+        self.assertFalse(self.final.exists())
 
+    def test_deferred_ground_refuses_equivalent_nonidentical_fill_before_pending(self):
+        self.set_case(library_first=True)
+        with patch.object(grid, "route", wraps=grid.route) as route, patch.object(
+                self, "client", wraps=self.client) as client:
+            captured = self.assert_ground_export_refused(
+                lambda: self.prepare_late_fill(reopen_as_rectangle=False),
+                "raw.fills[0].path：saved/reopened values differ")
+        self.assertEqual(route.call_count, 1)
+        self.assertEqual(client.call_count, 2)
+        fill, = captured["groundGeometry"]["fills"]
+        self.assertEqual((fill["id"], fill["path"]),
+                         ("assigned-on-save", [99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268]))
     def test_deferred_ground_does_not_admit_candidate_or_late_callback_as_metrology(self):
         self.set_case()
         with patch.object(self, "independent_ground") as callback:
@@ -1032,11 +1063,11 @@ class BuildJoinTests(unittest.TestCase):
                 self.assertFalse(list(self.out.rglob("delivery.json")))
 
     def test_real_search_obeys_corridors_and_through_via_is_necessary(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         self.run_join(escape=None)
         baseline = self.result()["pcb"]["tracks"]
         for reserve in (False, True):
-            self.set_case()
+            self.set_case(exact_reopen=True)
             plan = replace(ESCAPE, endpoints=(replace(ESCAPE.endpoints[0], reserve_via=reserve), *ESCAPE.endpoints[1:]))
             report = self.run_join(escape=(plan,))
             pcb = self.result()["pcb"]
@@ -1047,14 +1078,14 @@ class BuildJoinTests(unittest.TestCase):
             self.assertTrue(all(v["at"] != [200, 160] for v in pcb["vias"]))
             with self.assertRaisesRegex(ValueError, "断路"):
                 clearance.verify(BOARD, self.geodata, pcb["tracks"], [], RULES, two_sided_smd=True)
-        self.set_case()
+        self.set_case(exact_reopen=True)
         with self.assertRaisesRegex(ValueError, "(B|GND).*搜索失败"):
             self.run_join(via_cost=None)
         self.assertFalse(self.final.exists())
 
     def test_real_builder_distinguishes_corridor_from_requested_hole(self):
         for reserve in (False, True):
-            self.set_case()
+            self.set_case(exact_reopen=True)
             # A copper reservation on B is allowed over an unrelated top pad.
             # Only a requested through hole must keep clearance on both faces.
             top = next(part for part in self.geodata["footprints"] if part["native_id"] == "uid-01")
@@ -1104,7 +1135,7 @@ class BuildJoinTests(unittest.TestCase):
             self.assertFalse(self.final.exists())
 
     def test_export_needs_direct_design_reconciliation_not_accumulated_tolerance(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         # Both differences saved ⇄ design and export ⇄ saved are <= .001;
         # the original export is nevertheless outside design tolerance.
         self.saved_change["uid-01"] = dict(x=80.0007)
@@ -1126,12 +1157,12 @@ class BuildJoinTests(unittest.TestCase):
                 part["props"]["Footprint"] = "other"
 
         for mode in ("pin", "net", "uid", "footprint"):
-            self.set_case()
+            self.set_case(exact_reopen=True)
             self.side_changes = dict.fromkeys(("sch", "pcb"), lambda rows: mutate(mode, rows))
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.run_join()
             self.assertFalse(self.final.exists())
-        self.set_case()
+        self.set_case(exact_reopen=True)
         self.footprint_change["uid-b"] = "old-other"
         self.side_changes = dict.fromkeys(("sch", "pcb"), lambda rows: rows["uid-b"]["props"].update(
             Footprint="SMT-bottom"))
@@ -1148,11 +1179,11 @@ class BuildJoinTests(unittest.TestCase):
         self.assertFalse(self.final.exists())
 
     def test_stale_export_resealed_to_new_saved_bytes_still_fails(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         self.run_join()
         previous = json.loads(self.exported["observations"])
         old = self.exported["fingerprint"]
-        self.set_case()
+        self.set_case(exact_reopen=True)
         self.saved_change["uid-b"] = dict(x=210)
 
         def reseal(args):
@@ -1168,12 +1199,12 @@ class BuildJoinTests(unittest.TestCase):
         self.assertFalse(self.final.exists())
 
     def test_fresh_seal_does_not_attest_wrong_saved_pad_net(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         self.run_join(escape=None)
         original_export = json.loads(self.exported["observations"])["value"]
         original_fp = self.exported["fingerprint"]
         for mode in ("renamed-pin", "net", "owner", "deleted", "other-local", "duplicate", "unknown-type"):
-            self.set_case(library_first=True)
+            self.set_case(library_first=True, exact_reopen=True)
             default = self.pad_net
 
             def alter(owner, pin, local, net):
@@ -1209,7 +1240,7 @@ class BuildJoinTests(unittest.TestCase):
     def test_query_and_native_pad_geometry_must_independently_match(self):
         for mode in ("translate-query", "swap-query", "size-query", "native-layer", "native-shape",
                      "native-origin-shift", "native-size"):
-            self.set_case()
+            self.set_case(exact_reopen=True)
             btm = next(part for part in self.geodata["footprints"] if part["native_id"] == "uid-b")
             if mode == "translate-query":
                 for pad in btm["pads"]:
@@ -1253,7 +1284,7 @@ class BuildJoinTests(unittest.TestCase):
                 self.assertFalse(self.final.exists())
 
     def test_saved_candidate_with_via_removed_after_generation_cannot_publish(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         checked = builder.verify_board
         vanished = []
 
@@ -1282,7 +1313,7 @@ class BuildJoinTests(unittest.TestCase):
 
     def test_coordinated_pin_omission_cannot_hide_existing_physical_pad(self):
         for remove_native_map, remove_declared_pad in ((False, False), (True, False), (True, True)):
-            self.set_case()
+            self.set_case(exact_reopen=True)
             uid, pin = "uid-b", "01"
             ref = self.ref[uid]
             designed = next(part for part in self.design["parts"] if part["id"] == ref)
@@ -1304,7 +1335,7 @@ class BuildJoinTests(unittest.TestCase):
             self.assertEqual("observations" in self.exported, remove_declared_pad)
 
     def test_fresh_seal_cannot_hide_native_footprint_short_or_unknown_record(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         self.run_join(escape=None)
         baseline = json.loads(self.exported["observations"])["value"]
         fp = self.exported["fingerprint"]
@@ -1312,7 +1343,7 @@ class BuildJoinTests(unittest.TestCase):
         # 1/A at (-100, -140). Empty netName does not make this layer-2 line nonconductive.
         bridge = dict(layerId=2, netName="", width=12, startX=0, startY=0, endX=-100, endY=-140)
         for kind, row in (("LINE", bridge), ("FILL", bridge), ("EVOLVED_PRIMITIVE", {}), ("META", dict(layerId=2, path=[1, 2]))):
-            self.set_case(library_first=True)
+            self.set_case(library_first=True, exact_reopen=True)
             self.footprint_rows["uid-b"] = [(kind, "extra", row)]
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "封装含未核验图元"):
                 self.run_join(escape=None)
@@ -1324,13 +1355,13 @@ class BuildJoinTests(unittest.TestCase):
             self.assertEqual(evidence["fingerprint"], project.digest(project.snapshot(self.out/"project")))
 
     def test_reused_raw_component_cannot_carry_old_attributes_or_pads_into_assembly(self):
-        self.set_case(library_first=True)
+        self.set_case(library_first=True, exact_reopen=True)
         baseline = self.run_join(escape=None)
         self.assertEqual(baseline["saved_pads"], 8)
         self.assertTrue(self.final.exists())
         for drop_uid, rejected_kind in ((True, "ATTR"), (False, "PAD_NET")):
             with self.subTest(rejected_kind=rejected_kind):
-                self.set_case(library_first=True)
+                self.set_case(library_first=True, exact_reopen=True)
                 uid = "uid-b"
                 owner = "local:"+uid
 
@@ -1384,7 +1415,7 @@ class BuildJoinTests(unittest.TestCase):
         board_net = ("NET", ["NET", "one"], meta | {"specialColor": "#0000aa"})
         for library_first in (True, False):
             with self.subTest(library_first=library_first):
-                self.set_case(library_first=library_first)
+                self.set_case(library_first=library_first, exact_reopen=True)
                 self.pcb_rows = [board_net]
                 report = self.run_join(escape=None)
                 self.assertEqual(report["poses"], dict(status="PASS", parts=4, locked=1))
@@ -1393,7 +1424,7 @@ class BuildJoinTests(unittest.TestCase):
                 baseline_poses = native_poses.read_poses(
                     self.out/"project", fingerprint=report["fingerprint"], observations=baseline)
 
-                self.set_case(library_first=library_first)
+                self.set_case(library_first=library_first, exact_reopen=True)
                 self.pcb_rows = [board_net]
                 self.footprint_rows["uid-b"] = local
                 package = PACKAGES[UIDS.index("uid-b")]
@@ -1414,41 +1445,48 @@ class BuildJoinTests(unittest.TestCase):
                                                          observations=observations), baseline_poses)
 
     def test_fresh_seal_cannot_hide_native_pcb_copper_or_directives(self):
-        self.set_case()
+        self.set_case(exact_reopen=True)
         self.run_join(escape=None)
         baseline = json.loads(self.exported["observations"])["value"]
         fp = self.exported["fingerprint"]
         shape = dict(layerId=2, netName="B", fillStyle="SOLID",
                      path=[60, 160, "L", 200, 160, 200, 60, 60, 60, 60, 160])
-        for kind, row in (("FILL", shape), ("POUR", shape), ("POURED", shape),
-                          ("STRING", dict(layerId=2, x=200, y=60, text="B")),
+        for kind, row in (("FILL", shape), ("STRING", dict(layerId=2, x=200, y=60, text="B")),
+                          ("STRING", dict(layerId=4, x=200, y=60, text="B")),
                           ("CONNECT", dict(relatedIds=["local:uid-b", "local:uid-d"])),
                           ("TRACK_OVERRIDE", {}), ("NET", dict(componentId="local:uid-b", net="A")), ("VIA", None)):
-            self.set_case(library_first=True)
-            if kind == "VIA":
-                self.via_fields = {"ruleName": "unproven-span"}
-            else:
-                self.pcb_rows = [(kind, "extra", row)]
-            with self.subTest(kind=kind):
-                if kind in ("POUR", "POURED"):
-                    with self.assertRaises(pour_evidence.UnprovenGround) as rejected:
-                        self.run_join(escape=None)
-                    raw = rejected.exception.report["raw"]
-                    self.assertEqual((raw["status"], raw["location"]), ("MISMATCH", f"saved.{kind}"))
+            label = {"layer": row["layerId"]} if kind == "STRING" else {}
+            with self.subTest(kind=kind, **label):
+                self.set_case(library_first=True, exact_reopen=True)
+                if kind == "VIA":
+                    self.via_fields = {"ruleName": "unproven-span"}
                 else:
-                    with self.assertRaisesRegex(ValueError, "PCB 含未核验图元或指令"):
-                        self.run_join(escape=None)
-            self.assertFalse(self.final.exists())
-            _, _, evidence = nets.decode(self.exported["observations"])
-            self.assertEqual(json.loads(self.exported["observations"])["value"], baseline)
-            self.assertNotEqual(evidence["fingerprint"], fp)
-            self.assertEqual(evidence["fingerprint"], project.digest(project.snapshot(self.out/"project")))
+                    self.pcb_rows = [(kind, "extra", row)]
+                with self.assertRaisesRegex(ValueError,
+                                            rf"^保存的 PCB 含未核验图元或指令：{kind}(?:（第 \d+ 行）)?$"):
+                    self.run_join(escape=None)
+                self.assertFalse(self.final.exists())
+                observed = self.exported["observations"]
+                self.assertEqual((self.out / "nets.json").read_bytes(), observed)
+                _, _, evidence = nets.decode(observed)
+                self.assertEqual(json.loads(observed)["value"], baseline)
+                self.assertNotEqual(evidence["fingerprint"], fp)
+                self.assertEqual(evidence["fingerprint"], project.digest(project.snapshot(self.out / "project")))
 
+    def test_extra_native_pour_or_poured_refuses_seal(self):
+        shape = dict(layerId=2, netName="B", fillStyle="SOLID",
+                     path=[60, 160, "L", 200, 160, 200, 60, 60, 60, 60, 160])
+        for kind in ("POUR", "POURED"):
+            with self.subTest(kind=kind):
+                self.set_case(library_first=True, exact_reopen=True)
+                self.pcb_rows = [(kind, "extra", shape)]
+                self.assert_ground_export_refused(
+                    lambda: self.run_join(escape=None), f"saved.{kind}：expected exactly one record")
     def test_silk_requires_no_net_and_authority_in_its_own_document(self):
         layer = ("LAYER", ["LAYER", 4], dict(layerId=4, layerType="BOT_SILK", use=True))
         line = ("LINE", "mark", dict(layerId=4, width=12, startX=0, startY=0, endX=-100, endY=-140))
         for mode in ("proven", "no-local-layer", "wrong-layer-role", "net-attached"):
-            self.set_case()
+            self.set_case(exact_reopen=True)
             self.pcb_rows = [layer, line]
             self.footprint_rows["uid-b"] = {
                 "proven": [layer, line],
