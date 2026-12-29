@@ -130,7 +130,44 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
         change(g)
         return emit.encode(g)
 
-    def build(self, wire, deferred, *, enabled=False, review=None):
+    def capture_export(self, *, exact_reopen=False):
+        case = self.case
+        if exact_reopen:
+            case.reopened_ground = mixed.reopened_ground(exact_path=True)
+        written = []
+
+        def observe(args):
+            board, = args.project.rglob("*.epcb2")
+            pages = tuple(args.project.rglob("*.esch2"))
+            self.assertEqual(len(pages), 2)
+            native = {path.relative_to(args.project).as_posix(): path.read_bytes() for path in (*pages, board)}
+            poured = []
+            for line in native[board.relative_to(args.project).as_posix()].splitlines():
+                head, body = line.split(b"||", 1)
+                if json.loads(head)["type"] == "POURED":
+                    poured.append(json.loads(body.removesuffix(b"|")))
+            record, = poured
+            fill, = record["pourFill"]
+            self.assertEqual(fill["path"], [["R", 72, 268, 27, 16, 0, 0]], "written saved R path drifted")
+            written.append(native)
+            return case.export(args)
+
+        return written, observe
+
+    def assert_exact_delivered(self, written):
+        case = self.case
+        actual, = written
+        delivered = case.out / "project"
+        self.assertEqual({name: (delivered / name).read_bytes() for name in actual}, actual)
+        raw = (case.out / "nets.json").read_bytes()
+        self.assertEqual(raw, case.original_receipt)
+        self.assertEqual(json.loads(raw)["value"]["groundGeometry"]["fills"][0]["path"],
+                         ["R", 72, 268, 27, 16, 0, 0])
+        sch, pcb, seal = nets.decode(raw)
+        self.assertEqual(nets.check(sch, pcb)["connectivity"], "PASS")
+        self.assertEqual(seal["fingerprint"], project.digest(project.snapshot(delivered)))
+
+    def build(self, wire, deferred, *, enabled=False, review=None, export=None):
         case = self.case
         args = Namespace(out=case.out, scripts=case.root, format_dir=case.root, node="unused")
         before = deepcopy((case.design, case.circuit, case.intent, case.geodata))
@@ -138,7 +175,7 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
         with patch.object(builder, "run", case.generator), patch.object(cli, "run", case.client):
             try:
                 return builder.build(
-                    args, case.export, case.circuit, case.design, mixed.WIDTHS, mixed.RULES, wire,
+                    args, export or case.export, case.circuit, case.design, mixed.WIDTHS, mixed.RULES, wire,
                     lambda a,b,p: nets.check(a,b), emit_plan=case.plan, assembly_intent=case.intent,
                     escape=None, two_sided_smd=True, ground_trust=meter,
                     ground_evidence_reader=None if deferred else case.independent_ground, defer_ground=deferred,
@@ -171,13 +208,15 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
             for deferred in (False, True):
                 with self.subTest(deferred=deferred):
                     case = self.prepare(rename=deferred)
+                    written, export = self.capture_export(exact_reopen=True)
                     with self.producer(geometry=lambda raw: self.geometry(raw, amend=self.swap),
                                        report=gates.record_report, wire_fn=control.wire, node=True) as proof:
-                        old = self.build(proof[0], deferred)
+                        old = self.build(proof[0], deferred, export=export)
                         if deferred:
                             self.assertNotIn("symbol_source", old.report)
                             m, p = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
                             old = old.complete(metrology=m, ground_evidence=p)
+                    self.assert_exact_delivered(written)
                     self.assertNotIn("symbol_source", old)
                     self.assertEqual(proof[1], ["geometry", "wire", "plan", "report", "pour"])
                     self.assertEqual(proof[2], ["create", "save"])
@@ -194,6 +233,7 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
             for deferred in (False, True):
                 with self.subTest(deferred=deferred):
                     case = self.prepare(rename=deferred, rotate=deferred)
+                    written, export = self.capture_export(exact_reopen=True)
                     review = self.review()
                     if digest is None:
                         digest = review.sha256
@@ -205,7 +245,7 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
 
                     with self.producer(geometry=lambda raw: self.geometry(raw, rotate=deferred, reorder=deferred),
                                        report=gates.record_report, wire_fn=real_wire, node=True) as proof:
-                        result = self.build(proof[0], deferred, enabled=True, review=review)
+                        result = self.build(proof[0], deferred, enabled=True, review=review, export=export)
                         if deferred:
                             self.assertEqual(result.report["status"], "UNKNOWN")
                             pending_proof = result.report["symbol_source"]
@@ -216,6 +256,7 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
                                 result.complete(metrology=m, ground_evidence=p, symbol_review=review)
                             result = result.complete(metrology=m, ground_evidence=p)
                             self.assertEqual(result["symbol_source"], pending_proof)
+                    self.assert_exact_delivered(written)
                     self.assertEqual(proof[1], ["geometry", "wire", "plan", "report", "pour"])
                     self.assertEqual(proof[2], ["create", "save"])
                     proof[3].assert_called_once()
@@ -238,6 +279,40 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
                     case.tables()
                     self.assertEqual(set(fabrication.assembly(case.out, case.result())),
                                      {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    @unittest.skipUnless(gates.NODE, "需要实际 Node 执行合成铺铜边缘")
+    def test_verified_contacts_with_equivalent_reopened_polygon_still_refuse_ground_seal(self):
+        with same_symbol_footprints():
+            for deferred in (False, True):
+                with self.subTest(deferred=deferred):
+                    case = self.prepare(rename=deferred)
+                    review = self.review()
+                    original = review.path.read_bytes()
+                    written, export = self.capture_export()
+                    with (patch.object(symbol_source, "verify", wraps=symbol_source.verify) as contacts,
+                          patch.object(case, "client", wraps=case.client) as client,
+                          patch.object(case, "independent_ground") as physical,
+                          patch.object(nets, "seal", wraps=nets.seal) as seal):
+                        with self.producer(geometry=self.geometry, report=gates.record_report,
+                                           wire_fn=control.wire, node=True) as proof:
+                            with self.assertRaises(ValueError) as stopped:
+                                self.build(proof[0], deferred, enabled=True, review=review, export=export)
+                    self.assertEqual(
+                        str(stopped.exception),
+                        "导出覆盖 UNKNOWN：value.groundGeometry：raw.fills[0].path：saved/reopened values differ")
+                    contacts.assert_called_once()
+                    self.assertEqual(proof[1], ["geometry", "wire", "plan", "report", "pour"])
+                    self.assertEqual(proof[2], ["create", "save"])
+                    self.assertEqual(client.call_count, 2)  # readiness and actual synthetic reopen
+                    self.assertEqual(len(written), 1)
+                    observed = json.loads(case.producer_payload)["value"]["groundGeometry"]["fills"][0]["path"]
+                    self.assertEqual(observed, [99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268])
+                    self.assertEqual(review.path.read_bytes(), original)
+                    seal.assert_not_called()
+                    physical.assert_not_called()
+                    self.assertIsNone(case.original_receipt)
+                    self.assertFalse(case.final.exists())
+                    self.assertEqual(list(case.out.iterdir()), [])
 
     def test_opt_in_is_strict_and_legacy_does_not_open_an_assertion(self):
         with same_symbol_footprints():
@@ -262,9 +337,11 @@ class SymbolSourceTests(gates.GeneratorGateFixture):
                         continue
                     self.reject(enabled=enabled, review=review, pattern="符号来源证据 UNKNOWN")
             self.prepare()
+            written, export = self.capture_export(exact_reopen=True)
             with patch.object(symbol_source, "admit", side_effect=AssertionError("legacy read an assertion")), \
                     self.producer(geometry=self.geometry, wire_fn=control.wire) as proof:
-                self.assertNotIn("symbol_source", self.build(proof[0], False))
+                self.assertNotIn("symbol_source", self.build(proof[0], False, export=export))
+            self.assert_exact_delivered(written)
 
     def test_current_independent_scope_and_status_cannot_be_chosen_by_the_old_artifact(self):
         with same_symbol_footprints():

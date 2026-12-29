@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from forgepcb import builder, control, emit, fabrication, grid, probe
+from forgepcb import builder, control, emit, fabrication, grid, nets, probe, project
 
 if __package__:
     from . import test_build_binding as single
@@ -37,6 +37,9 @@ def replace_raw(old, new):
 
 
 class GeneratorGateFixture(unittest.TestCase):
+    saved_r = ["R", 72, 268, 27, 16, 0, 0]
+    equivalent_l = [99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268]
+
     def setUp(self):
         self.case = mixed.BuildJoinTests()
         self.case.setUp()
@@ -108,6 +111,42 @@ class GeneratorGateFixture(unittest.TestCase):
         materialize.assert_not_called()
         self.assertEqual(effects, [])
         self.assertEqual(list(case.out.iterdir()), [])
+
+    def capture_export(self):
+        case = self.case
+        originals = []
+
+        def export(args):
+            board, = args.project.rglob("*.epcb2")
+            left, right = args.project.rglob("*.esch2")
+            source = {p.relative_to(args.project).as_posix(): p.read_bytes()
+                      for p in (board, left, right)}
+            poured = []
+            for row in source[board.relative_to(args.project).as_posix()].splitlines():
+                head, _, data = row.partition(b"||")
+                if json.loads(head)["type"] == "POURED":
+                    poured.append(json.loads(data.removesuffix(b"|")))
+            record, = poured
+            fill, = record["pourFill"]
+            self.assertEqual(fill["path"], [self.saved_r])
+            originals.append(source)
+            return case.export(args)
+
+        return originals, export
+
+    def delivered_join(self, **options):
+        originals, export = self.capture_export()
+        result = self.case.run_join(export=export, **options)
+        source, = originals
+        root = self.case.out / "project"
+        self.assertEqual({name: (root / name).read_bytes() for name in source}, source)
+        receipt = (self.case.out / "nets.json").read_bytes()
+        self.assertEqual(receipt, self.case.original_receipt)
+        self.assertEqual(json.loads(receipt)["value"]["groundGeometry"]["fills"][0]["path"], self.saved_r)
+        sch, pcb, sealed = nets.decode(receipt)
+        self.assertEqual(nets.check(sch, pcb)["connectivity"], "PASS")
+        self.assertEqual(sealed["fingerprint"], project.digest(project.snapshot(root)))
+        return result
 
 
 class GeneratorGateTests(GeneratorGateFixture):
@@ -190,7 +229,7 @@ class GeneratorGateTests(GeneratorGateFixture):
                     "validate": ["只提示", {"code": "format", "message": "详细提示"}]}
         for deferred in (False, True):
             case = self.case
-            case.set_case(rename=deferred)
+            case.set_case(rename=deferred, exact_reopen=True)
 
             def stdout(raw):
                 # The exact production stdout decoder sees a real UTF-8 BOM from Node.
@@ -206,7 +245,7 @@ class GeneratorGateTests(GeneratorGateFixture):
 
             with self.subTest(deferred=deferred), self.producer(
                     geometry=stdout, report=report, node=True) as (wire, called, effects, route, materialize):
-                result = case.run_join(escape=None, wire=wire, defer_ground=deferred)
+                result = self.delivered_join(escape=None, wire=wire, defer_ground=deferred)
                 if deferred:
                     self.assertFalse(case.final.exists())
                     original, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
@@ -229,6 +268,36 @@ class GeneratorGateTests(GeneratorGateFixture):
             with self.subTest(program=program):
                 self.rejected("geometry", "生成器 geometry 证据 UNKNOWN",
                               geometry=lambda _: probe.run([NODE, "-e", program]))
+
+    @unittest.skipUnless(NODE, "需要 Node 验证实际原生脚本的创建和保存")
+    def test_geometry_equivalent_but_different_reopened_path_never_seals_or_delivers(self):
+        case = self.case
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                # The saved and reopened producers retain their independent R/L literals.
+                case.set_case(rename=deferred)
+                originals, export = self.capture_export()
+                with (self.producer(node=True) as (wire, called, effects, route, materialize),
+                      patch.object(case, "client", wraps=case.client) as client,
+                      patch.object(case, "independent_ground") as physical,
+                      patch.object(nets, "seal", wraps=nets.seal) as seal):
+                    with self.assertRaises(ValueError) as stopped:
+                        case.run_join(escape=None, wire=wire, export=export, defer_ground=deferred)
+                self.assertEqual(str(stopped.exception),
+                                 "导出覆盖 UNKNOWN：value.groundGeometry：raw.fills[0].path：saved/reopened values differ")
+                self.assertEqual(called, ["geometry", "wire", "plan", "report", "pour"])
+                self.assertEqual(effects, ["create", "save"])
+                route.assert_called_once()
+                materialize.assert_called_once()
+                self.assertEqual(client.call_count, 2)
+                self.assertEqual(len(originals), 1)
+                self.assertEqual(json.loads(case.producer_payload)["value"]["groundGeometry"]["fills"][0]["path"],
+                                 self.equivalent_l)
+                physical.assert_not_called()
+                seal.assert_not_called()
+                self.assertIsNone(case.original_receipt)
+                self.assertFalse(case.final.exists())
+                self.assertEqual(list(case.out.iterdir()), [])
 
 
 def record_report(raw, *, amend=lambda report: None, warnings=False):
@@ -267,7 +336,7 @@ class GeneratorGateR2Tests(GeneratorGateFixture):
     def test_record_emitter_report_warnings_are_preserved_in_both_mixed_consumers(self):
         for deferred in (False, True):
             case = self.case
-            case.set_case(rename=deferred)
+            case.set_case(rename=deferred, exact_reopen=True)
             with self.subTest(deferred=deferred), self.producer(
                     geometry=lambda raw: geometry_change(raw, add_schematic),
                     report=lambda raw: record_report(raw, warnings=True), node=bool(NODE)) as proof:
@@ -280,7 +349,7 @@ class GeneratorGateR2Tests(GeneratorGateFixture):
                     self.assertIsNone(geometry["parts"][1]["pins"][0]["sheetAt"])
                     return wire(design, geometry)
 
-                result = case.run_join(escape=None, wire=observe, defer_ground=deferred)
+                result = self.delivered_join(escape=None, wire=observe, defer_ground=deferred)
                 if deferred:
                     self.assertFalse(case.final.exists())
                     self.assertEqual(result.report["status"], "UNKNOWN")
@@ -475,13 +544,13 @@ class GeneratorGateR3Tests(GeneratorGateFixture):
     def test_actual_control_wire_consumes_exact_page_and_pin_inventory_in_both_paths(self):
         for deferred in (False, True):
             case = self.case
-            case.set_case(rename=deferred)
+            case.set_case(rename=deferred, exact_reopen=True)
             self.declare(case)
             with self.subTest(deferred=deferred), self.producer(
                     geometry=lambda raw: self.placed(raw, units=deferred),
                     report=lambda raw: record_report(raw), node=bool(NODE), wire_fn=control.wire) as proof:
                 wire, called, effects, route, materialize = proof
-                result = case.run_join(escape=None, wire=wire, defer_ground=deferred)
+                result = self.delivered_join(escape=None, wire=wire, defer_ground=deferred)
                 if deferred:
                     self.assertFalse(case.final.exists())
                     original, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
@@ -537,7 +606,7 @@ class GeneratorGateR3Tests(GeneratorGateFixture):
 
     def test_implicit_sheet_is_optional_for_a_consumer_without_a_page_claim(self):
         case = self.case
-        case.set_case()
+        case.set_case(exact_reopen=True)
         self.declare(case, explicit=False)
 
         def wire(design, geometry):
@@ -546,7 +615,7 @@ class GeneratorGateR3Tests(GeneratorGateFixture):
             return {}
 
         with self.producer(geometry=lambda raw: self.placed(raw, explicit=False), wire_fn=wire) as proof:
-            self.assertEqual(case.run_join(escape=None, wire=proof[0])["ground_geometry"]["status"], "PASS")
+            self.assertEqual(self.delivered_join(escape=None, wire=proof[0])["ground_geometry"]["status"], "PASS")
         self.assertTrue(case.final.exists())
 
     @staticmethod
@@ -589,7 +658,7 @@ class GeneratorGateR3Tests(GeneratorGateFixture):
     def test_sample_truncation_and_ordered_lint_members_preserve_valid_warnings(self):
         case = self.case
         for deferred in (False, True):
-            case.set_case(rename=deferred)
+            case.set_case(rename=deferred, exact_reopen=True)
 
             def report(raw):
                 def amend(r):
@@ -607,7 +676,7 @@ class GeneratorGateR3Tests(GeneratorGateFixture):
                 return record_report(raw, amend=amend)
 
             with self.subTest(deferred=deferred), self.producer(report=report) as proof:
-                result = case.run_join(escape=None, wire=proof[0], defer_ground=deferred)
+                result = self.delivered_join(escape=None, wire=proof[0], defer_ground=deferred)
                 if deferred:
                     self.assertFalse(case.final.exists())
                     m, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
@@ -778,7 +847,7 @@ class GeneratorGateR4Tests(GeneratorGateFixture):
     def test_node_rotation_quantization_and_row_order_keep_exact_network_per_page_origin(self):
         for deferred in (False, True):
             case = self.case
-            case.set_case(rename=deferred)
+            case.set_case(rename=deferred, exact_reopen=True)
             self.declare(case)
             poses = dict(zip((case.ref[uid] for uid in mixed.UIDS), (
                 [0.0025, -0.0015, 0], [-60.25, -70.375, 33], [400, 200, 90], [1, 2, -90])))
@@ -810,7 +879,7 @@ class GeneratorGateR4Tests(GeneratorGateFixture):
             with self.subTest(deferred=deferred), self.producer(
                     geometry=lambda raw: self.placed(raw, alter=change), report=record_report,
                     wire_fn=control.wire, node=True) as (wire, called, effects, route, materialize):
-                output = case.run_join(escape=None, wire=wire, defer_ground=deferred)
+                output = self.delivered_join(escape=None, wire=wire, defer_ground=deferred)
                 if deferred:
                     self.assertFalse(case.final.exists())
                     measure, receipt = case.late_ground(mixed.WORLD_RECTANGLES["fill_id"])
