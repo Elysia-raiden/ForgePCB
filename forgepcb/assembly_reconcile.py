@@ -6,9 +6,11 @@
 """
 from collections import Counter
 import csv
+from fractions import Fraction
 from hashlib import sha256
 import io
 import json
+import re
 
 from . import assembly_plan, fabrication, nets, placement, project
 from .constraints import scaled_integer
@@ -65,6 +67,23 @@ def _pose_issues(row, expected):
                 or abs(y - expected["y_nm"]) > fabrication._POSITION_TOLERANCE_NM):
             issues.append("position_mismatch")
         return tuple(issues) or ("invalid_pose",)
+
+
+def _catalogue_reviews(rows):
+    """Flag divergent BOM declarations, not a proven supplier or design error."""
+    by_number = {}
+    for ref, row in rows.items():
+        number = row.get("Supplier Part")
+        if not number or number != number.strip() or not number.isprintable():
+            continue
+        value = row["Value"]
+        match = re.fullmatch(r"([0-9]{1,9}(?:\.[0-9]{1,6})?) ?(k?Ω)", value)
+        if match:
+            value = Fraction(match[1]) * (1000 if match[2] == "kΩ" else 1)
+        by_number.setdefault((row.get("Supplier", ""), number), {})[ref] = value
+    return tuple(dict(reason="shared_supplier_part_different_values",
+                      table="bom.tsv", designators=tuple(sorted(group)))
+                 for _, group in sorted(by_number.items()) if len(set(group.values())) > 1)
 
 
 def reconcile(design, tables, *, expected_fingerprint, report, expected_report_sha256):
@@ -189,5 +208,10 @@ def reconcile(design, tables, *, expected_fingerprint, report, expected_report_s
     unverified = {"missing_table_binding", "missing_table", "invalid_table_input"}
     status = ("MATCH" if not issues else "UNKNOWN" if all(i["reason"] in unverified for i in issues)
               else "MISMATCH")
-    return _report(status, expected_fingerprint, variant=variant, issues=issues, tables=coverage,
-                   exclusions=exclusions)
+    result = _report(status, expected_fingerprint, variant=variant, issues=issues, tables=coverage,
+                     exclusions=exclusions)
+    if status == "MATCH":
+        reviews = _catalogue_reviews(parsed["bom.tsv"])
+        if reviews:
+            result["procurement_reviews"] = reviews
+    return result
