@@ -135,7 +135,7 @@ def _project(state, doc, config, required, scopes, conflicts):
     task, logical = state.task, state.inputs["logical"]
     view, catalog, compiled, controls = _target_inputs(task, logical, doc, config, required, scopes, conflicts)
     checks = config["checks"]
-    projected = plans._project(view, catalog, compiled, task.generation, checks, controls)
+    projected = plans._project(logical, view, catalog, compiled, task.generation, checks, controls)
     _require(not projected["uncovered_required_checks"] and projected["gate"] == "BLOCKED",
              "target_obligations_unverified")
     return dict(generation=task.generation, revision=logical.revision, logical_sha256=input_digest(logical),

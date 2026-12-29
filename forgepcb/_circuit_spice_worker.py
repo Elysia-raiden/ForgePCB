@@ -6,6 +6,20 @@ import runpy
 import sys
 
 VERSION = "ngspice-rc-midpulse-v1"
+MAX_PERIOD_US = 1_000_000
+MAX_DURATION_US = 10_000_000
+PERIOD_LIMIT = "rc_solver_period_out_of_range"
+DURATION_LIMIT = "rc_solver_duration_out_of_range"
+TIMING_LIMITS = frozenset((PERIOD_LIMIT, DURATION_LIMIT))
+
+
+def timing_limit(period, cycles):
+    """The two upper bounds for a typed, otherwise well-formed RC case."""
+    if period > MAX_PERIOD_US:
+        return PERIOD_LIMIT
+    if period * cycles > MAX_DURATION_US:
+        return DURATION_LIMIT
+    return ""
 
 
 def _integer(value, low, high):
@@ -20,9 +34,9 @@ def deck(packet):
     period, high, cycles, step = (packet[k] for k in ("period", "high", "cycles", "step"))
     if (not _integer(n, 2, 64) or not _integer(probe, 1, n-1) or type(initial) is not list
             or len(initial) != n or initial[0] != 0 or not all(_integer(x, 0, 6000) for x in initial)
-            or not _integer(period, 4, 1_000_000) or not _integer(high, 1, period-1)
+            or not _integer(period, 4, MAX_PERIOD_US) or not _integer(high, 1, period-1)
             or not _integer(cycles, 5, 100) or not _integer(step, 1, period//4)
-            or period*cycles > 10_000_000):
+            or timing_limit(period, cycles)):
         raise ValueError("invalid sampling or nodes")
     if type(packet["parts"]) is not list or not 1 <= len(packet["parts"]) <= 64:
         raise ValueError("invalid parts")

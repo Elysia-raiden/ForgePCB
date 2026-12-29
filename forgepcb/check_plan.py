@@ -82,7 +82,8 @@ def _selection(preferences, triggered):
 
 
 def project(view, catalog, *, expected_catalog_hash, generation, preferences=(), triggered=(),
-            budget=DispatchBudget(), exceptions=(), receipts=None, _minimum_first=frozenset()):
+            budget=DispatchBudget(), exceptions=(), receipts=None, _minimum_first=frozenset(),
+            _execution_waits=None):
     """receipts=None 投影 PRECHECK；显式 CheckResult 元组使用 STAGE_FULL。
 
     expected_catalog_hash 由可信规则来源独立给出（含实际例外），不是客户端
@@ -104,6 +105,10 @@ def project(view, catalog, *, expected_catalog_hash, generation, preferences=(),
     if (type(_minimum_first) is not frozenset or not _minimum_first <= rows.keys()
             or any(not rows[key]["hard"] for key in _minimum_first)):
         raise ValueError("最低检查必须精确绑定本代必检项")
+    waits = {} if _execution_waits is None else _execution_waits
+    if (type(waits) is not dict or not waits.keys() <= rows.keys()
+            or any(not _text(reason) for reason in waits.values())):
+        raise ValueError("执行待办必须精确绑定本代检查项")
     stage_gaps = {(gap["check_id"], gap["scope"]): gap["reason"] for gap in compiled.get("gaps", ())}
     # stage_full 不为可选项出缺口。沿用同版、同键、同输入的唯一性边界；
     # 结论的时效和覆盖仍交给 stage_full 使用的公共回执判据。
@@ -178,6 +183,8 @@ def project(view, catalog, *, expected_catalog_hash, generation, preferences=(),
             reason = "missing_estimate"
         elif estimate > preference.budget_micros:
             reason = "over_per_check_budget"
+        elif target in waits:
+            reason = waits[target]
         elif len(auto) + len(manual) >= budget.max_calls:
             reason = "over_call_budget"
         elif estimated + estimate > budget.max_cost_micros:

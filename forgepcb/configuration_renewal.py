@@ -147,7 +147,7 @@ def _compare(state, basis, changes, minimum_text, plan_text):
     view, catalog, new_compiled, controls = transition._target_inputs(
         task, proposed, doc, config, required, scopes, conflicts)
     _require(not conflicts, "rules_unverified")
-    projected = plans._project(view, catalog, new_compiled, task.generation, config["checks"], controls)
+    projected = plans._project(proposed, view, catalog, new_compiled, task.generation, config["checks"], controls)
     before, after = _summary(current, compiled), _summary(projected, new_compiled)
     _require(before["required"] == after["required"], "obligations_changed")
     return dict(parent_pin=state["pin"], changes=[

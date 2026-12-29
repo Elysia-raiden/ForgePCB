@@ -6,6 +6,7 @@ A projected candidate is not a job, a receipt, a reservation, or dispatch author
 from dataclasses import asdict
 
 from . import check_plan, circuit_evidence, configuration_rebinding as rebinding, rule_inputs, rules
+from ._circuit_spice_worker import timing_limit
 from .configuration_workflow import (
     EXECUTIONS, POLICY_REFERENCE, _basis, _keys, _pin, _policy, _source_index, _strict_object, _text,
 )
@@ -120,7 +121,7 @@ def dispatch_inputs(state):
         compiled = rules.precheck(view, catalog)
         if compiled["catalog_hash"] != original["catalog_sha256"]:
             return unknown("planning_catalog_mismatch")
-        projection = _project(view, catalog, compiled, task.generation, checks, controls)
+        projection = _project(logical, view, catalog, compiled, task.generation, checks, controls)
     except (AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError):
         return unknown("planning_inputs_unverified")
 
@@ -147,17 +148,33 @@ def _controls(original, checks):
     return options, budget, original["catalog_sha256"]
 
 
-def _project(view, catalog, compiled, generation, checks, controls, *, _minimum_first=frozenset()):
+def rc_timing_wait(row, cases):
+    """Currently configured R09a uses the built-in RC timing contract only."""
+    if (row["domain"], row["check_id"], row["validator_version"]) != (
+            _DOMAIN, circuit_evidence.CHECK_ID, circuit_evidence.VERSION):
+        return ""
+    root = row["object_id"]
+    if any(key.startswith("case/") and key != root for key in row["required_inputs"]):
+        return ""  # Leave legacy dispatch rejection for unsupported multi-case handoff roots.
+    case = cases.get(root)
+    return timing_limit(case.period_us, case.cycles) if case and case.mode == row["mode"] else ""
+
+
+def _project(logical, view, catalog, compiled, generation, checks, controls, *, _minimum_first=frozenset()):
     """Read-only projection shared by separately bound drafts and confirmed inputs."""
     options, budget, catalog_hash = controls
-    preferences = tuple(check_plan.ExecutionPreference(
-        check_plan.activation_key(compiled, row, generation=generation),
-        checks[row["check_id"]]["execution"], **options[row["check_id"]])
-        for row in compiled["activations"])
+    cases = {"case/" + case.scope: case for case in logical.cases}
+    preferences, waits = [], {}
+    for row in compiled["activations"]:
+        target = check_plan.activation_key(compiled, row, generation=generation)
+        execution = checks[row["check_id"]]["execution"]
+        preferences.append(check_plan.ExecutionPreference(target, execution, **options[row["check_id"]]))
+        if execution == "AUTO" and (reason := rc_timing_wait(row, cases)):
+            waits[target] = reason
     # Neither source attests runtime evidence or manual triggers.
     plan = check_plan.project(view, catalog, expected_catalog_hash=catalog_hash,
-                              generation=generation, preferences=preferences, budget=budget,
-                              receipts=(), _minimum_first=_minimum_first)
+                              generation=generation, preferences=tuple(preferences), budget=budget,
+                              receipts=(), _minimum_first=_minimum_first, _execution_waits=waits)
 
     def rows(section):
         return [dict(item, target=asdict(item["target"])) for item in plan[section]]

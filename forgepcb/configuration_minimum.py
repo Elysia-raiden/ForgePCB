@@ -80,7 +80,7 @@ def preview_plan(task, logical, draft, *, expected_minimum: Source):
     if controls is None:
         return report | dict(reason="planning_controls_invalid")
     try:
-        projection = plans._project(view, catalog, compiled, task.generation, checks, controls)
+        projection = plans._project(logical, view, catalog, compiled, task.generation, checks, controls)
     except _INVALID:
         return report | dict(reason="planning_inputs_unverified")
     return report | dict(status="PREVIEWED", projection=projection, reason=None)

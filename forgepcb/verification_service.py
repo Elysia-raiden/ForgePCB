@@ -19,6 +19,7 @@ from secrets import token_hex
 import sqlite3
 
 from . import circuit_evidence, rule_inputs
+from ._circuit_spice_worker import TIMING_LIMITS
 from .context_budget import _hex, _label
 from .context_ledger import ClaimPool, ClaimRefused, Ledger
 from .events import EventLog
@@ -326,6 +327,7 @@ class ContinuousVerification:
         self._workspace = workspace
         self._configuration = _configuration
         self._configuration_keys = set()
+        self._configuration_waits = {}
         self._configuration_basis = None
         self._staged_basis = None
         self._claim_boundaries = {}
@@ -509,7 +511,8 @@ class ContinuousVerification:
         q = self._queues[domain]
         spec = from_activation(q.snapshot, q.generation, plan, row, **asdict(self._policy(row)))
         epoch, missing = self._runtime(q.snapshot, data, row)
-        spec = replace(spec, runtime_epoch=epoch, runtime_gaps=missing)
+        waits = self._configuration_waits.get(spec.key, ()) if domain == "logical" else ()
+        spec = replace(spec, runtime_epoch=epoch, runtime_gaps=missing, missing=spec.missing + waits)
         prior = q.latest(spec.key)
         if prior and prior.request == spec:
             return prior
@@ -553,11 +556,12 @@ class ContinuousVerification:
 
     def _dispatch_plan(self, state):
         """Rebuild current candidates independently of the live queue and event replay."""
-        from .configuration_verification import dispatch_inputs
+        from .check_plan import activation_key
+        from .configuration_verification import dispatch_inputs, rc_timing_wait
 
         report, catalog, execution = dispatch_inputs(state)
         if report["status"] != "PLANNED":
-            return report, (), {}, None, set()
+            return report, (), {}, None, {}
         try:
             task = state["task"]
             data = state["inputs"]["logical"]
@@ -569,7 +573,8 @@ class ContinuousVerification:
                 raise ValueError("configuration_binding_mismatch")
             policies = {name: Policy(**values) for name, values in execution.items()}
             rows = {(a["check_id"], a["scope"]): a for a in plan["activations"]}
-            selected = set()
+            selected = {}
+            cases = {"case/" + case.scope: case for case in data.cases}
             for candidate in report["auto_candidates"]:
                 if candidate["check_id"] != circuit_evidence.CHECK_ID:
                     continue
@@ -580,16 +585,32 @@ class ContinuousVerification:
                 case_roots = tuple(k for k in request.binding.roots if k.startswith("case/"))
                 if (row["validator_version"] != circuit_evidence.VERSION or row["execution"] != "READY"
                         or case_roots != (row["object_id"],) or request.wait_reason or key in selected
+                        or rc_timing_wait(row, cases)
                         or candidate["input_hash"] != request.input_hash
                         or tuple(candidate["roots"]) != request.binding.roots
                         or candidate["owner"] != request.owner
                         or candidate["estimate_micros"] != request.estimate_micros):
                     raise ValueError("configuration_candidate_mismatch")
-                selected.add(key)
+                selected[key] = ""
+            # A timing exclusion is an ambiguity witness, never a dispatch candidate.
+            # Rebind it independently to the current design, rule activation and AUTO policy.
+            for item in report["exclusions"]:
+                reason = item["reason"]
+                if reason not in TIMING_LIMITS:
+                    continue
+                target = item["target"]
+                key = target["check_id"], target["scope"]
+                row = rows[key]
+                if (key in selected or row["applicability"] != "APPLICABLE" or row["execution"] != "READY"
+                        or state["configuration_confirmation"]["configuration"]["checks"][key[0]]["execution"] != "AUTO"
+                        or target != asdict(activation_key(plan, row, generation=task.generation))
+                        or reason != rc_timing_wait(row, cases)):
+                    raise ValueError("configuration_wait_binding_mismatch")
+                selected[key] = reason
         except (AttributeError, KeyError, TypeError, ValueError):
             unavailable = report | dict(status="UNKNOWN", gate="BLOCKED", reason="dispatch_binding_unverified",
                                         auto_candidates=[], manual_candidates=[])
-            return unavailable, (), {}, None, set()
+            return unavailable, (), {}, None, {}
         return report, catalog, policies, plan, selected
 
     def _reference_basis(self, state, versions, report, selected):
@@ -644,7 +665,9 @@ class ContinuousVerification:
                 q.refresh_generation(q.generation + 1, scene_ref=scene)
             self._dirty = False
 
-        report, self._rules, self._policies, plan, selected = self._dispatch_plan(state)
+        report, self._rules, self._policies, plan, planned = self._dispatch_plan(state)
+        selected = set(planned)
+        self._configuration_waits = {key: (reason,) for key, reason in planned.items() if reason}
         if can_reuse:
             prior_basis = self._reference_basis(state, versions, report, selected)
         else:

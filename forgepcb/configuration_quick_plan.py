@@ -39,7 +39,7 @@ def _summary(state, limit):
     options, cap, catalog_hash = controls
     if limit.max_calls > cap.max_calls or limit.max_cost_micros > cap.max_cost_micros:
         raise transition._Gap("registered_budget_exceeded")
-    trial = plans._project(view, catalog, compiled, 2, state["configuration"]["checks"],
+    trial = plans._project(state["inputs"]["logical"], view, catalog, compiled, 2, state["configuration"]["checks"],
                            (options, limit, catalog_hash), _minimum_first=keys)
     unchanged = ("gate", "compiler_status", "obligations", "coverage_gaps", "manual_pending",
                  "uncovered_required_checks", "issues")
