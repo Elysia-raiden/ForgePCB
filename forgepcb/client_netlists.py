@@ -68,12 +68,41 @@ class Capture:
     originals: tuple[bytes, ...]
 
 
+def _same_board(profile, scope):
+    """Validate declared parent links as a chain, not by display name or page order."""
+    pcb = profile["pcbs"][scope.document]
+    sheet = profile["sheets"][scope.page]
+    if type(pcb) is not dict or type(sheet) is not dict:
+        return False
+    if (pcb.get("uuid", scope.document) != scope.document
+            or sheet.get("uuid", scope.page) != scope.page):
+        return False
+    # Older minimal indexes declare only a PCB and page. Keep their literal
+    # document check, but never fall back to it for a partial parent graph.
+    if not ("boards" in profile or "schematics" in profile
+            or "board" in pcb or "schematic_uuid" in sheet):
+        return True
+    board = pcb.get("board")
+    schematic = sheet.get("schematic_uuid")
+    boards = profile.get("boards")
+    parents = profile.get("schematics")
+    return (nf._label(board) and nf._label(schematic)
+            and type(boards) is dict and type(boards.get(board)) is dict
+            and type(parents) is dict and type(parents.get(schematic)) is dict
+            and boards[board].get("uuid", board) == board
+            and parents[schematic].get("uuid", schematic) == schematic
+            and parents[schematic].get("board") == board)
+
+
 def matches_documents(scope, entry_name, entry_bytes, documents):
     """Require unambiguous primary documents, not unique embedded libraries."""
     try:
         entry = nf.NativeFile(entry_name, "ENTRY", None, sha256(entry_bytes).hexdigest(), entry_bytes)
         _, declared = nf._profile(entry)
         if declared != {("PCB", scope.document), ("SCHEMATIC", scope.page)}:
+            return False
+        profile = nf.jlc_adapter._object(nf.jlc_adapter.artifact(entry_bytes, location=entry_name).text())["profile"]
+        if not _same_board(profile, scope):
             return False
         primary = {scope.document: "PCB", scope.page: "SCH_PAGE"}
         for kind, ident, *_ in saved_symbol_pins._sections(documents, primary):
