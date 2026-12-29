@@ -13,6 +13,7 @@ import stat
 
 from . import _device_preserve, jlc_adapter, project, sch_scope
 from .pcb_preflight import _ident, _is_link, _read
+from .source_checks import Source
 
 
 IDENTITY_FORMAT = "forgepcb.native-files-identity/1"
@@ -30,6 +31,8 @@ _ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, ArithmeticE
 _STRUCTURE_GAPS = {"duplicate_document_uuid", "multiple_primary_documents"}
 _EMBEDDED_LIBRARY_TYPES = frozenset(("DEVICE", "FOOTPRINT", "SYMBOL"))
 _PRIMARY_DOCUMENT_TYPES = frozenset(("SCH_PAGE", "PCB"))
+# DEVICE selection and other document roles have separate trust contracts.
+_RETAINABLE_LIBRARY_TYPES = frozenset(("SYMBOL", "FOOTPRINT"))
 _UNVERIFIED = ("frame_geometry", "electrical_connectivity", "assembly", "drc", "client_save")
 
 
@@ -66,6 +69,40 @@ class NativeFileIdentity:
         if roles.count("ENTRY") != 1 or roles.count("PCB") != 1 or roles.count("SCHEMATIC") < 1 or (
                 len(paths) != len(self.files) or len(ids) != len(self.files)):
             raise ValueError("invalid retained identity scope")
+
+
+@dataclass(frozen=True)
+class EmbeddedLibraryOccurrence:
+    """Independent registration of the declaration present at one source line."""
+
+    carrier: ExpectedNativeFile
+    line: int
+    source: Source
+
+
+@dataclass(frozen=True)
+class RetainedEmbeddedLibrary:
+    """One authority's independently retained original, not a cut-derived digest."""
+
+    document_type: str
+    document_id: str
+    source: Source
+    original: bytes = field(repr=False)
+    occurrences: tuple[EmbeddedLibraryOccurrence, ...]
+
+
+@dataclass(frozen=True)
+class EmbeddedLibraryAuthority:
+    """Trusted local owner evidence scoped to the exact independently pinned cut.
+
+    This is not a JSON/host grant. Matching file, role and original verifies an
+    existing issuer's association; the inspector never issues an association.
+    """
+
+    identity: NativeFileIdentity
+    declarations: tuple[RetainedEmbeddedLibrary, ...]
+    root_entity: tuple[int, ...]
+    carrier_entities: tuple[tuple[str, tuple[int, ...]], ...]
 
 
 @dataclass(frozen=True)
@@ -614,7 +651,55 @@ def _append_device_references(gaps, pages, doc_groups):
     return shown, summary
 
 
-def _inspect_captured(rows, identity):
+def _retained_library_groups(authority, identity, name, files, groups, section):
+    """Match complete occurrence sets before changing a structural verdict."""
+    if (type(authority) is not EmbeddedLibraryAuthority or type(identity) is not NativeFileIdentity
+            or authority.identity != identity or identity.project_name != name
+            or set(identity.files) != set(files) or type(authority.declarations) is not tuple
+            or len(authority.declarations) > _RECORD_LIMIT
+            or any(type(row) is not RetainedEmbeddedLibrary or not _label(row.document_id)
+                   for row in authority.declarations)):
+        return set()
+    ids = Counter(row.document_id for row in authority.declarations)
+    carriers = {row.relative_path: row for row in files}
+    verified, retained_total = set(), 0
+    for row in authority.declarations:
+        if type(row.original) is bytes:
+            retained_total += len(row.original)
+            if retained_total > _SET_LIMIT:
+                return set()
+        headers = groups.get(row.document_id, ())
+        if (ids[row.document_id] != 1 or type(row.document_type) is not str
+                or row.document_type not in _RETAINABLE_LIBRARY_TYPES
+                or type(row.source) is not Source or type(row.original) is not bytes
+                or not 0 < len(row.original) <= _FILE_LIMIT
+                or sha256(row.original).hexdigest() != row.source.sha256
+                or not 2 <= len(headers) <= len(files) - 1
+                or type(row.occurrences) is not tuple or len(row.occurrences) != len(headers)):
+            continue
+        origins = tuple(map(_origin, headers))
+        if (len({origin.file for origin in origins}) != len(origins)
+                or any(origin.document_type != row.document_type for origin in origins)):
+            continue
+        supplied = set()
+        for occurrence in row.occurrences:
+            if (type(occurrence) is not EmbeddedLibraryOccurrence
+                    or type(occurrence.carrier) is not ExpectedNativeFile
+                    or not _valid_expected(occurrence.carrier)
+                    or occurrence.carrier.role not in ("PCB", "SCHEMATIC")
+                    or carriers.get(occurrence.carrier.relative_path) != occurrence.carrier
+                    or type(occurrence.line) is not int or occurrence.line < 1
+                    or type(occurrence.source) is not Source or occurrence.source != row.source):
+                break
+            supplied.add((occurrence.carrier.relative_path, occurrence.line))
+        else:
+            if (supplied == {(origin.file, origin.line) for origin in origins}
+                    and all(section(origin) == row.original for origin in origins)):
+                verified.add(row.document_id)
+    return verified
+
+
+def _inspect_captured(rows, identity, *, library_authority=None):
     entry = next(row for row in rows if row.role == "ENTRY")
     name, declared = _profile(entry)
     observed, headers, structural = set(), {}, True
@@ -623,6 +708,7 @@ def _inspect_captured(rows, identity):
     duplicate_kinds, embedded_bytes = Counter(), {}
     doc_groups, complete_files, section_cache = {}, {}, {}
     reference_pages = []
+    pending_library_pairs = []
 
     def section(origin):
         if origin.file not in section_cache:
@@ -631,6 +717,7 @@ def _inspect_captured(rows, identity):
         return section_cache[origin.file].get(origin.line)
 
     def duplicate(first, second, *, next_step="select_matching_declared_document"):
+        nonlocal structural
         gap = _document_conflict("duplicate_document_uuid", first, second, next_step=next_step)
         kind = gap.conflict_kind
         duplicate_kinds[kind] += 1
@@ -640,6 +727,10 @@ def _inspect_captured(rows, identity):
             relation = "NOT_COMPARED" if a is None or b is None else "IDENTICAL" if a == b else "DIFFERENT"
             embedded_bytes.setdefault(gap.sources[0].document_type, Counter())[relation] += 1
             gap = replace(gap, section_byte_relation=relation)
+            if type(library_authority) is EmbeddedLibraryAuthority:
+                pending_library_pairs.append(gap)
+                return
+        structural = False
         diagnostic(gap)
 
     def diagnostic(gap):
@@ -699,7 +790,6 @@ def _inspect_captured(rows, identity):
         for doc_id, (kind, where) in seen_headers.items():
             current = kind, doc_id, where
             if doc_id in headers:
-                structural = False
                 duplicate(headers[doc_id], current)
             else:
                 headers[doc_id] = current
@@ -721,6 +811,17 @@ def _inspect_captured(rows, identity):
         section = "pcbs" if role == "PCB" else "sheets"
         diagnostic(NativeFilesGap("missing_declared_document", entry.relative_path + "#/profile/" + section,
                                   uid, "select_missing_declared_file", severity="BLOCKING"))
+    observed_files = tuple(ExpectedNativeFile(row.relative_path, row.role, row.document_id, row.sha256)
+                           for row in parsed)
+    verified_libraries = _retained_library_groups(
+        library_authority, identity, name, observed_files, doc_groups, section) if pending_library_pairs else set()
+    for gap in pending_library_pairs:
+        if gap.object_id in verified_libraries:
+            diagnostic(replace(gap, reason="retained_shared_library_declaration", severity="ADVISORY",
+                               next_step="retain_separate_domain_evidence"))
+        else:
+            structural = False
+            diagnostic(gap)
     # Keep known paired blockers ahead of single-sided consequences and
     # ordinary parser notices, including when the earlier file filled the cap.
     gaps = (conflicts + blockers + advisory)[:_GAP_LIMIT]
@@ -728,8 +829,7 @@ def _inspect_captured(rows, identity):
     # This remains a diagnostic on structural HOLD. When the caller supplied
     # a pinned set, do not additionally present current references from a
     # different cut. No pinned identity is created or accepted here.
-    if identity is None or (identity.project_name == name and set(identity.files) == {
-            ExpectedNativeFile(row.relative_path, row.role, row.document_id, row.sha256) for row in parsed}):
+    if identity is None or (identity.project_name == name and set(identity.files) == set(observed_files)):
         gaps, hidden_references = _append_device_references(gaps, reference_pages, doc_groups)
     duplicate_document_counts = None
     if duplicate_kinds:
@@ -740,7 +840,8 @@ def _inspect_captured(rows, identity):
                 group_counts[kind] += 1
                 first_by_kind.setdefault(kind, tuple(map(asdict, sources)))
         duplicate_document_counts = dict(
-            total=total, omitted=total - sum(gap.reason == "duplicate_document_uuid" for gap in gaps),
+            total=total, omitted=total - sum(gap.reason in (
+                "duplicate_document_uuid", "retained_shared_library_declaration") for gap in gaps),
             by_kind=dict(duplicate_kinds), groups_by_kind=dict(group_counts), first_by_kind=first_by_kind,
             embedded_by_type={domain: dict(total=counts.total(), identical=counts["IDENTICAL"],
                                           different=counts["DIFFERENT"], not_compared=counts["NOT_COMPARED"])
@@ -756,18 +857,17 @@ def _inspect_captured(rows, identity):
     if identity is not None:
         bound = "UNVERIFIED"
         if structural:
-            observed_files = {ExpectedNativeFile(row.relative_path, row.role, row.document_id, row.sha256)
-                              for row in parsed}
             retained_files = set(identity.files)
-            if identity.project_name != name or retained_files != observed_files:
+            observed_set = set(observed_files)
+            if identity.project_name != name or retained_files != observed_set:
                 bound, state = "MISMATCH", "HOLD"
                 if identity.project_name != name:
                     gaps.append(NativeFilesGap("retained_project_name_mismatch", entry.relative_path, None,
                                                "select_independently_retained_project"))
-                for row in sorted(retained_files - observed_files, key=lambda row: row.relative_path):
+                for row in sorted(retained_files - observed_set, key=lambda row: row.relative_path):
                     gaps.append(NativeFilesGap("retained_file_mismatch", row.relative_path, row.document_id,
                                                "select_independently_retained_version"))
-                for row in sorted(observed_files - retained_files, key=lambda row: row.relative_path):
+                for row in sorted(observed_set - retained_files, key=lambda row: row.relative_path):
                     if not any(item.relative_path == row.relative_path for item in retained_files):
                         gaps.append(NativeFilesGap("unexpected_retained_path", row.relative_path, row.document_id,
                                                    "select_independently_retained_version"))
@@ -811,7 +911,18 @@ def _capture_native(files, *, exclude=frozenset()):
     return root, stamps, tuple(rows)
 
 
-def _inspect(files, *, expected=None, _project=None, _observe_capture=None):
+def _current_library_scope(authority, stamps):
+    """A byte-identical new root or carrier needs its own authority."""
+    if type(authority) is not EmbeddedLibraryAuthority:
+        return None
+    root_entity = next(iter(stamps.values()))[0]
+    carriers = tuple(sorted((name, stamp[2]) for name, stamp in stamps.items()))
+    if authority.root_entity == root_entity and authority.carrier_entities == carriers:
+        return authority
+    return None
+
+
+def _inspect(files, *, expected=None, library_authority=None, _project=None, _observe_capture=None):
     """Capture one explicit stable set and its bounded report."""
     if expected is not None and type(expected) is not NativeFileIdentity:
         return _withheld(True, NativeFilesGap("invalid_retained_identity", None, None,
@@ -821,7 +932,9 @@ def _inspect(files, *, expected=None, _project=None, _observe_capture=None):
         if _observe_capture is not None:
             _observe_capture((root, stamps, rows))
         try:
-            outcome = _inspect_captured(rows, expected)
+            scoped = _current_library_scope(library_authority, stamps)
+            outcome = (_inspect_captured(rows, expected) if scoped is None else
+                       _inspect_captured(rows, expected, library_authority=scoped))
         except _Stop as stopped:
             outcome = _withheld(expected is not None, stopped.gap), None
         report, snapshot = outcome
@@ -842,9 +955,15 @@ def _inspect(files, *, expected=None, _project=None, _observe_capture=None):
         return _withheld(expected is not None, stopped.gap), None
 
 
-def inspect(files: NativeFileSet, *, expected: NativeFileIdentity | None = None) -> NativeFilesReport:
-    """Report exact observed file facts; never include raw bytes or native authority."""
-    return _inspect(files, expected=expected)[0]
+def inspect(files: NativeFileSet, *, expected: NativeFileIdentity | None = None,
+            library_authority: EmbeddedLibraryAuthority | None = None) -> NativeFilesReport:
+    """Observe saved bytes, optionally corroborating a trusted local library registration.
+
+    No authority is inferred from the files. Repeated declarations are not
+    removed, and this report does not select a library, prove electrical
+    identity, or authorize an editor action.
+    """
+    return _inspect(files, expected=expected, library_authority=library_authority)[0]
 
 
 def _aux_source(path, *, limit, suffix):
