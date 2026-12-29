@@ -36,8 +36,10 @@ class A33ControlSavedPagesTests(unittest.TestCase):
         self.assertIs(call.call_args.kwargs["require_wire_sheets"], True)
         self.assertEqual([p.name for p in args.out.iterdir()], ["circuit.json"])
 
-    def session(self, suite, deferred):
+    def session(self, suite, deferred, *, exact_reopen=False):
         case = suite.prepare(rename=deferred, numbered=True)
+        if exact_reopen:
+            case.reopened_ground = edge.reopened_ground(exact_path=True)
         case.plan = replace(case.plan, pages=tuple(replace(p, path=PATHS[p.sheet]) for p in case.plan.pages))
         for page in case.plan.pages:
             for part in page.bindings:
@@ -66,6 +68,18 @@ class A33ControlSavedPagesTests(unittest.TestCase):
 
         return case, synthetic_saved_rows
 
+    def saved_export_files(self, root):
+        board, = root.rglob("*.epcb2")
+        poured = []
+        for line in board.read_bytes().splitlines():
+            head, body = line.split(b"||", 1)
+            if json.loads(head)["type"] == "POURED":
+                poured.append(json.loads(body.removesuffix(b"|")))
+        record, = poured
+        fill, = record["pourFill"]
+        self.assertEqual(fill["path"], [["R", 72, 268, 27, 16, 0, 0]])
+        return {name: (root / name).read_bytes() for name in PATHS.values()}
+
     def run_build(self, case, wire, *, deferred, checker, legacy, export):
         args = Namespace(out=case.out, scripts=case.root, format_dir=case.root, node="unused")
         meter = case.admit_metrology() if not deferred else None
@@ -82,9 +96,13 @@ class A33ControlSavedPagesTests(unittest.TestCase):
         suite = self.fixture()
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
-                case, generate = self.session(suite, deferred)
-                captures = []
+                case, generate = self.session(suite, deferred, exact_reopen=True)
+                captures, written = [], []
                 legacy = Mock(return_value={"existing_callback": "preserved"})
+
+                def export(args):
+                    written.append(self.saved_export_files(args.project))
+                    return case.export(args)
 
                 def checked(root, landings, circuit, geometry, *, native_sha256):
                     self.assertEqual(root.name, "project")
@@ -104,8 +122,18 @@ class A33ControlSavedPagesTests(unittest.TestCase):
                     with suite.producer(geometry=suite.geometry, report=gate.record_report,
                                         node=True, wire_fn=control.wire) as proof:
                         got = self.run_build(case, proof[0], deferred=deferred, checker=checked,
-                                             legacy=legacy, export=case.export)
+                                             legacy=legacy, export=export)
                         report = suite.finish(got, deferred)
+                original_pages, = written
+                delivered = case.out / "project"
+                self.assertEqual(self.saved_export_files(delivered), original_pages)
+                raw = (case.out / "nets.json").read_bytes()
+                self.assertEqual(raw, case.original_receipt)
+                self.assertEqual(json.loads(raw)["value"]["groundGeometry"]["fills"][0]["path"],
+                                 ["R", 72, 268, 27, 16, 0, 0])
+                sch, pcb, seal = nets.decode(raw)
+                self.assertEqual(nets.check(sch, pcb)["connectivity"], "PASS")
+                self.assertEqual(seal["fingerprint"], project.digest(project.snapshot(delivered)))
                 ports = dict(status="PASS", ends=8, nets=3, sheets=2)
                 self.assertEqual(captures, [{"ports": ports}])
                 self.assertEqual(report["saved"]["ports"], ports)
@@ -114,6 +142,51 @@ class A33ControlSavedPagesTests(unittest.TestCase):
                 self.assertEqual(len(legacy.call_args.args), 3)
                 self.assertEqual(legacy.call_count, 1)
                 self.assertEqual(proof[2], ["create", "save"])
+
+    @unittest.skipUnless(gate.NODE, "需要现有合成 API 上的 Node 保存复演")
+    def test_real_saved_landings_with_reopened_equivalent_polygon_refuse_seal(self):
+        suite = self.fixture()
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                case, generate = self.session(suite, deferred)
+                captures, written = [], []
+
+                def checked(root, landings, circuit, geometry, *, native_sha256):
+                    self.assertEqual(project.snapshot(root), native_sha256)
+                    result = control.validate_saved_pages(root, landings, circuit, geometry,
+                                                          native_sha256=native_sha256)
+                    captures.append(result)
+                    return result
+
+                def export(args):
+                    written.append(self.saved_export_files(args.project))
+                    return case.export(args)
+
+                with (patch.object(case, "generator", side_effect=generate),
+                      patch.object(case, "client", wraps=case.client) as client,
+                      patch.object(case, "independent_ground") as physical,
+                      patch.object(nets, "seal", wraps=nets.seal) as seal):
+                    with suite.producer(geometry=suite.geometry, report=gate.record_report,
+                                        node=True, wire_fn=control.wire) as proof:
+                        with self.assertRaises(ValueError) as stopped:
+                            self.run_build(case, proof[0], deferred=deferred, checker=checked,
+                                           legacy=None, export=export)
+                self.assertEqual(str(stopped.exception),
+                                 "导出覆盖 UNKNOWN：value.groundGeometry：raw.fills[0].path：saved/reopened values differ")
+                self.assertEqual(captures, [{"ports": dict(status="PASS", ends=8, nets=3, sheets=2)}])
+                saved, = written
+                self.assertEqual(set(saved), set(PATHS.values()))
+                self.assertEqual(proof[2], ["create", "save"])
+                self.assertEqual(client.call_count, 2)  # readiness and the actual synthetic reopen
+                seal.assert_not_called()
+                physical.assert_not_called()
+                raw = json.loads(case.producer_payload)["value"]
+                self.assertEqual(raw["groundGeometry"]["fills"][0]["path"],
+                                 [99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268])
+                self.assertIsNone(case.original_receipt)
+                self.assertIsNone(case.checkpoint)
+                self.assertFalse(case.final.exists())
+                self.assertEqual(list(case.out.iterdir()), [])
 
     @unittest.skipUnless(gate.NODE, "需要现有合成 API 上的 Node 保存复演")
     def test_real_saved_line_gap_and_post_check_change_never_reach_export(self):
