@@ -11,11 +11,36 @@ def decode(data):
     return json.loads(data, parse_float=Decimal, object_pairs_hook=unique_object)
 
 
+def _identifier_decimal(value):
+    # Preserve the numeric type used by consumers (e.g. integral layer IDs
+    # are not fractional tokens) while resolving exact Decimal ticket keys.
+    # Strip coefficient zeroes without rounding or expanding huge exponents.
+    sign, digits, exp = value.as_tuple()
+    end = len(digits)
+    while end and digits[end - 1] == 0:
+        end -= 1
+    if not end:
+        return "0.0"
+    token = format(Decimal((sign, digits[:end], exp + len(digits) - end)), "G")
+    return token if "." in token or "E" in token else token + ".0"
+
+
+def _identifier_json(value):
+    if type(value) is Decimal:
+        return _identifier_decimal(value)
+    if type(value) is list:
+        return "[" + ",".join(map(_identifier_json, value)) + "]"
+    if type(value) is dict:
+        return "{" + ",".join(_identifier_json(k) + ":" + _identifier_json(v)
+                              for k, v in value.items()) + "}"
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def normalized(key):
     if not isinstance(key, str) or not key:
         raise ValueError("非法对象标识")
     if key.startswith("["):
-        return json.dumps(decode(key), ensure_ascii=False, separators=(",", ":"))
+        return _identifier_json(decode(key))
     return key
 
 
