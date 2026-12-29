@@ -2,15 +2,78 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import combinations
-from math import hypot, isfinite
+from math import hypot, isfinite, ulp
+from fractions import Fraction
+from decimal import Context, Decimal, localcontext
+from functools import cached_property
 from typing import NamedTuple
 
 
+def _half_extent(value):
+    half = value / 2
+    if half * 2 != value:
+        raise ValueError("铜尺寸无法准确折半")
+    return half
+
+
 def point_distance(p, a, b):
+    # Choose the same origin for both traversal directions.
+    if (a[0], a[1]) > (b[0], b[1]):
+        a, b = b, a
     x, y = p[0]-a[0], p[1]-a[1]
     dx, dy = b[0]-a[0], b[1]-a[1]
-    t = max(0, min(1, (x*dx+y*dy)/(dx*dx+dy*dy))) if dx or dy else 0
-    return hypot(x-dx*t, y-dy*t)
+    dot = x*dx + y*dy
+    if dot <= 0:
+        return hypot(x, y)
+    if dot >= dx*dx + dy*dy:
+        return hypot(p[0]-b[0], p[1]-b[1])
+    return abs(x*dy-y*dx) / hypot(dx, dy)
+
+
+def _squared(p, a, b):
+    x, y = p[0]-a[0], p[1]-a[1]
+    dx, dy = b[0]-a[0], b[1]-a[1]
+    dot = x*dx + y*dy
+    length2 = dx*dx + dy*dy
+    if dot <= 0:
+        return x*x + y*y
+    if dot >= length2:
+        return (x-dx)**2 + (y-dy)**2
+    return (x*dy - y*dx)**2 / length2
+
+
+def _centre_squared(left, right):
+    if left.contains(right.vertices[0]) or right.contains(left.vertices[0]):
+        return 0
+    best = None
+    for a, b in left.exact_edges:
+        for c, d in right.exact_edges:
+            if cross(a,b,c)*cross(a,b,d) < 0 and cross(c,d,a)*cross(c,d,b) < 0:
+                return 0
+            value = min(_squared(a,c,d), _squared(b,c,d), _squared(c,a,b), _squared(d,a,b))
+            best = value if best is None else min(best, value)
+    return best
+
+
+def _measure(left, right, limit):
+    """Use the approximate gap only when safely away from the boundary."""
+    if left.normal_scale and right.normal_scale:
+        gap = left.gap(right)
+        if abs(gap-limit) > 32 * max(left.precision, right.precision, ulp(limit)):
+            return gap, (gap > limit) - (gap < limit)
+    centre = _centre_squared(left, right)
+    radius = Fraction(left.radius) + Fraction(right.radius)
+    threshold = (radius + Fraction(limit)) ** 2
+    if centre == threshold:
+        return float(limit), 0
+    # Rationalise sqrt(centre) - radius before rounding the reported gap.
+    # Only the signed, exact squared comparison determines acceptance.
+    with localcontext(Context(prec=40)):
+        def dec(q):
+            return Decimal(q.numerator) / Decimal(q.denominator)
+        denominator = dec(centre).sqrt() + dec(radius)
+        gap = float(dec(centre - radius**2) / denominator) if denominator else 0.0
+    return gap, 1 if centre > threshold else -1
 
 
 def cross(a, b, p):
@@ -41,11 +104,26 @@ class Copper:
             return list(zip(self.vertices, self.vertices[1:]+self.vertices[:1]))
         return [(self.vertices[0], self.vertices[-1])]
 
+    @cached_property
+    def normal_scale(self):
+        # Intersections multiply two determinants. Keep fourth powers in range.
+        return all(not x or 2.0**-180 <= abs(x) <= 2.0**180
+                   for point in self.vertices for x in point)
+
+    @cached_property
+    def precision(self):
+        return max(ulp(self.radius), *(ulp(x) for point in self.vertices for x in point))
+
+    @cached_property
+    def exact_edges(self):
+        return tuple((tuple(map(Fraction, a)), tuple(map(Fraction, b))) for a, b in self.edges())
+
     def gap(self, other):
         if self.contains(other.vertices[0]) or other.contains(self.vertices[0]):
             return -self.radius-other.radius
+        large, small = sorted((self.radius, other.radius), reverse=True)
         return min(distance(a,b,c,d) for a,b in self.edges()
-                   for c,d in other.edges()) - self.radius-other.radius
+                   for c,d in other.edges()) - large - small
 
 
 class Pad(NamedTuple):
@@ -58,7 +136,7 @@ class Pad(NamedTuple):
     layer: int = 1
 
     def copper(self, name):
-        x, y, w, h = self.x, self.y, self.width/2, self.height/2
+        x, y, w, h = self.x, self.y, _half_extent(self.width), _half_extent(self.height)
         return Copper(self.net, self.layer, name,
                       ((x-w,y-h), (x+w,y-h), (x+w,y+h), (x-w,y+h)), 0)
 
@@ -163,7 +241,7 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
             raise ValueError("线段尺寸或层错误")
         if tuple(a) == tuple(b) or t["layer"] not in (1, 2) or not t["width"] > 0:
             raise ValueError("线段尺寸或层错误")
-        shapes.append(Copper(t["net"], t["layer"], f"走线{i}", (a, b), t["width"]/2))
+        shapes.append(Copper(t["net"], t["layer"], f"走线{i}", (a, b), _half_extent(t["width"])))
     for i, v in enumerate(vias):
         if not two_sided_smd and not _text(v.get("net")):
             raise ValueError("过孔网络须为非空白文本")
@@ -173,7 +251,7 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
             raise ValueError("仅支持标准贯通孔")
         if v["diameter"] != rules.diameter or v["drill"] != rules.drill:
             raise ValueError("过孔规格错误")
-        shapes.append(Copper(v["net"], 3, f"过孔{i}", (v["at"],), v["diameter"]/2))
+        shapes.append(Copper(v["net"], 3, f"过孔{i}", (v["at"],), _half_extent(v["diameter"])))
 
     groups = list(range(len(shapes)))
     for index, shape in enumerate(shapes):
@@ -190,13 +268,13 @@ def verify(board, geometry, tracks, vias, rules, *, two_sided_smd=False):
         a, b = shapes[i], shapes[j]
         if not a.layer & b.layer:
             continue
-        gap = a.gap(b)
         # 即便同网也不允许孔落焊盘或孔间距不足；两个独立焊盘不能重叠。
         if a.net != b.net or (len(a.vertices) != 2 and len(b.vertices) != 2):
-            if gap < rules.clearance or ((two_sided_smd or rules.clearance == 0) and gap == 0):
+            gap, comparison = _measure(a, b, rules.clearance)
+            if comparison < 0 or (rules.clearance == 0 and comparison == 0):
                 raise ValueError(f"{a.name}/{b.name} 净距不足：{gap:.4f} mil")
             closest = gap if closest is None else min(closest, gap)
-        elif gap < 0 and groups[i] != groups[j]:
+        elif groups[i] != groups[j] and _measure(a, b, 0)[1] < 0:
             old, new = groups[j], groups[i]
             groups = [new if k == old else k for k in groups]
     for net in sorted({s.net for s in shapes}):
