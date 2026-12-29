@@ -1,5 +1,6 @@
 """Explicit REQUESTED observations use true P05 and actual host originals."""
 from unittest import TestCase
+from unittest.mock import patch
 
 from forgepcb.configuration_service import ConfigurationService
 from forgepcb.workbench_decisions import hosted_requested_direction_reader
@@ -92,11 +93,24 @@ class A17RequestedWorkbenchTkTests(TestCase):
         self.assertIn("主动请求处理：未核", first_text)
         self.assertEqual(scene.snapshot(), saved)
 
+        old_pin = app.snapshot["pin"]
         scene.sample.confirmation("a17-workbench-unrelated", **{"power.timing": "DISABLED"})
         scene.observations.clear()
-        app.refresh()
-        select()
-        self.assertEqual(scene.observations, [])
+        decision = app.decision_view
+        # A refresh revalidates the old selection once. Merely selecting the
+        # row again is not an explicit read and must not consult the owner.
+        with patch.object(decision, "_request_advice", wraps=decision._request_advice) as recheck:
+            app.refresh()
+            self.window.update()
+            self.assertNotEqual(app.snapshot["pin"], old_pin)
+            recheck.assert_called_once()
+            self.assertNotIn("requested", shelf.items.selection())
+            self.assertNotIn("新请求已核", detail.get("1.0", "end-1c"))
+            observations = tuple(scene.observations)
+            self.assertTrue(observations)
+            select()
+            recheck.assert_called_once()
+            self.assertEqual(tuple(scene.observations), observations)
         self.assertIn("主动请求：未核", read())
         current = scene.issue(name, source, first)
         scene.permit(name, source, current)
