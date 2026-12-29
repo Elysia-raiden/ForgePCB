@@ -168,6 +168,22 @@ def _local_net(row):
         raise ValueError("封装 NET 显示颜色无效")
 
 
+def _local_physical_layer(row):
+    """Validate a footprint-local record, never a PCB stackup input."""
+    body = row.body
+    if (body is None or body.keys() - _LAYER_PHYS_FIELDS
+            or _LAYER_PHYS_FIELDS - {"layerId"} - body.keys()
+            or type(body["isKeepIsland"]) is not bool or type(body["zIndex"]) is not int):
+        raise ValueError("封装局部物理层字段不完整或不明确")
+    if type(board.decode(row.key)) is not list or _layer_number(row.key, "LAYER_PHYS", body) <= 0:
+        raise ValueError("封装局部物理层标识无效")
+    if body["material"] not in (None, ""):
+        _text(body["material"])
+    for key in ("thickness", "permittivity", "lossTangent"):
+        if body[key] is not None and _number(body[key]) < 0:
+            raise ValueError("封装局部物理层数值无效")
+
+
 def _check_library(domain, live, display, footprint_nets):
     if domain not in _LIBRARY_DOCS:
         return
@@ -244,8 +260,13 @@ def _read_saved(raw, pcb_id, *, strict_layer_keys=False):
                     # COMPONENT 键，也不能把另一行的票据或文件位置当作归属证据。
                     component_deletions.add(key)
             if domain in _LIBRARY_DOCS:
+                # 保留键不依赖同键物理层是否在场；删除行也必须在票据折叠前校验。
+                if domain == "FOOTPRINT" and kind != "LAYER_PHYS" and key.startswith('["LAYER_PHYS",'):
+                    raise ValueError("封装局部物理层键由其他类型占用")
                 if domain == "FOOTPRINT" and kind == "NET":
                     _local_net(row)
+                elif domain == "FOOTPRINT" and kind == "LAYER_PHYS":
+                    _local_physical_layer(row)
                 elif kind in _BOARD_ONLY or (domain == "DEVICE" and kind != "META"):
                     raise ValueError(f"{domain} 嵌入库文档含不支持的记录：{kind}")
                 if domain == "SYMBOL":
