@@ -49,12 +49,43 @@ def _issue(state, reason, slot, *, location=None, original=None):
                 object_ref=original.get("designator"), next_step=next_step)
 
 
+_PROCUREMENT_LIMIT = 4
+_PROCUREMENT_REASON = "shared_supplier_part_different_values"
+
+
+def _procurement_reviews(rows):
+    """Return advisory locations only; keep both group and member lists bounded."""
+    if type(rows) is not tuple:
+        return None
+    items, total = [], 0
+    for row in rows:
+        if (type(row) is not dict or row.get("reason") != _PROCUREMENT_REASON
+                or row.get("table") != "bom.tsv"):
+            continue
+        refs = row.get("designators")
+        if (type(refs) is not tuple or len(refs) < 2 or any(
+                not _label(ref) or len(ref) > 180 for ref in refs) or len(set(refs)) != len(refs)):
+            continue
+        total += 1
+        if len(items) < _PROCUREMENT_LIMIT:
+            visible = refs[:_PROCUREMENT_LIMIT]
+            items.append(dict(reason=_PROCUREMENT_REASON, table="bom.tsv", designators=visible,
+                              designators_total=len(refs), designators_omitted=len(refs)-len(visible)))
+    return dict(total=total, omitted=total-len(items), items=tuple(items)) if total else None
+
+
 def _result(state, *, fingerprint=None, issues=(), report=None):
     report = report or {}
-    return dict(state=state, status="UNKNOWN" if state == "UNVERIFIED" else state,
-                scope="caller_retained_assembly_tables_only", fingerprint=fingerprint,
-                issues=tuple(issues), tables=report.get("tables", ()), exclusions=report.get("exclusions", ()),
-                variant=report.get("variant"), authorizes_manufacturing=False)
+    result = dict(state=state, status="UNKNOWN" if state == "UNVERIFIED" else state,
+                  scope="caller_retained_assembly_tables_only", fingerprint=fingerprint,
+                  issues=tuple(issues), tables=report.get("tables", ()), exclusions=report.get("exclusions", ()),
+                  variant=report.get("variant"), authorizes_manufacturing=False)
+    if (state == "MATCH" and report.get("status") == "MATCH" and assembly_reconcile._sha(fingerprint)
+            and fingerprint == report.get("fingerprint")):
+        reviews = _procurement_reviews(report.get("procurement_reviews"))
+        if reviews is not None:
+            result["procurement_reviews"] = reviews
+    return result
 
 
 def _report_gate(snapshot, report):

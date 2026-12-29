@@ -329,6 +329,10 @@ def _assembly_tables(report):
     outcome = consumers.get("assembly_tables", {})
     scope["tables"] = _table_coverage(outcome)
     if outcome.get("state") == "MATCH":
+        # This bounded hint is separate from strict issues and the summary.
+        reviews = outcome.get("procurement_reviews")
+        if reviews and report.observed_fingerprint is not None and outcome.get("fingerprint") == report.observed_fingerprint:
+            scope["procurement_reviews"] = reviews
         return dict(scope, **_result("MATCH"))
     capture_gaps = outcome.get("capture_input_gaps", {})
     issues = _table_capture_issues(capture_gaps)
