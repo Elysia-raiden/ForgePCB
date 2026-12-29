@@ -78,8 +78,16 @@ def ground_geometry(value, count, *, target=None, sides=None):
     """核对已请求的 v1 底面目标网原始读回；原样保留所有轮廓与弧，不作实铜裁决。"""
     target = ground_role.parse(target) if target is not None else None
     if target is not None:
-        _require(sides is not None, "value.groundGeometry.net", "缺少目标的同版双网表")
-        ground_role.check_netlists(sides, target)
+        try:
+            stream = iter(sides)
+        except TypeError:
+            stream = iter(())
+        missing = object()
+        for _ in range(2):
+            side = next(stream, missing)
+            _require(side is not missing, "value.groundGeometry.net", "缺少目标的同版双网表")
+            ground_role.check_netlists((side,), target)
+        _require(next(stream, missing) is missing, "value.groundGeometry.net", "目标只接受同版双网表")
     expected_net = ground_role.net_name(target)
     loc = "value.groundGeometry"
     result = value.get("groundGeometry")
