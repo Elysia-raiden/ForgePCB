@@ -250,6 +250,13 @@ def read_bound_pages(paths, *, root, bindings, expected_sha256=None):
     this proves page binding at this read, not an externally retained revision
     or a true editor reopen. The caller may reuse immutable rows for geometry.
     """
+    pages, _ = _capture_bound_pages(paths, root=root, bindings=bindings,
+                                    expected_sha256=expected_sha256, retain=None)
+    return pages
+
+
+def _capture_bound_pages(paths, *, root, bindings, expected_sha256, retain):
+    retained = None
     declared = _bindings(bindings)
     names = {b.path for b in declared}
     if expected_sha256 is not None:
@@ -289,6 +296,8 @@ def read_bound_pages(paths, *, root, bindings, expected_sha256=None):
                 raise ValueError(f"{b.path} 原件摘要与留存版本不符")
             try:
                 result.append(_page(b, raw, declared))
+                if b.path == retain:
+                    retained = raw
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
                 raise ValueError(f"{b.path} 无法核对已保存页面：{error}") from None
         for name, path in selected.items():
@@ -299,7 +308,7 @@ def read_bound_pages(paths, *, root, bindings, expected_sha256=None):
     uuids = [p.uuid for p in result if p.uuid is not None]
     if len(set(uuids)) != len(uuids):
         raise ValueError("实际保存页原生 UUID 重复")
-    return tuple(result)
+    return tuple(result), retained
 
 
 def verify_bound_pages(pages, endpoints):
