@@ -225,6 +225,7 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
                  for name in ("evidence", "pin_inventory", "schematic_netlist", "pcb_netlist", "assembly_intent",
                               "pose_observation", "pose_reference")}
         identity_path = None if args.identity is None else args.identity[0]
+        diagnostic = {"diagnose_saved_font": True} if getattr(args, "diagnose_saved_font", False) else {}
         if getattr(args, "require", None):
             for name in ("verification_report", "bom", "positions", "assembly_bom", "assembly_positions",
                          "board_outline", "clearance_rules", "copper_terminals", "residual_relation",
@@ -234,9 +235,9 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
                 paths["parent_files"] = native_files.NativeFileSet(args.parent_entry[0], tuple(args.parent_page),
                                                                  args.parent_pcb[0])
             from . import native_file_strict
-            return native_file_strict.inspect(files, required=args.require, identity_path=identity_path, **paths)
-        report = (native_files.inspect(files) if identity_path is None else
-                  native_files.inspect_retained(files, identity_path=identity_path, **paths))
+            return native_file_strict.inspect(files, required=args.require, identity_path=identity_path, **paths, **diagnostic)
+        report = (native_files.inspect(files, **diagnostic) if identity_path is None else
+                  native_files.inspect_retained(files, identity_path=identity_path, **paths, **diagnostic))
         return report.record()
     if args.command == "fabrication":
         from . import fabrication
@@ -353,6 +354,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                    help="仅 saved-residual 使用的独立父子关系原件；摘要由 --evidence 提供")
     n.add_argument("--residual-intent", action="append", type=Path,
                    help="仅 saved-residual 使用的独立两版端点及保留意图；摘要由 --evidence 提供")
+    n.add_argument("--diagnose-saved-font", action="store_true",
+                   help="仅诊断已选 PCB 保存字节的 FONT/STRING 候选键，不作为校验通过依据")
     from .native_file_strict import DOMAINS
     n.add_argument("--require", action="append", choices=DOMAINS,
                    help="只核指定域，可重复：dual-netlist 比对两份独立网表；saved-endpoints 核已存端点与独立网表。"

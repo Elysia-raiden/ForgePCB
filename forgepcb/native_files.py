@@ -240,6 +240,7 @@ class NativeFilesReport:
     native_gap_counts: NativeGapCounts | None = None
     duplicate_document_counts: dict | None = None
     hidden_device_references: NativeHiddenDeviceReferences | None = None
+    saved_font_diagnostic: dict | None = None
 
     def record(self):
         output = asdict(self)
@@ -251,6 +252,8 @@ class NativeFilesReport:
             output.pop("duplicate_document_counts")
         if self.hidden_device_references is None:
             output.pop("hidden_device_references")
+        if self.saved_font_diagnostic is None:
+            output.pop("saved_font_diagnostic")
         output["gaps"] = tuple(gap.record() for gap in self.gaps)
         return output
 
@@ -922,7 +925,8 @@ def _current_library_scope(authority, stamps):
     return None
 
 
-def _inspect(files, *, expected=None, library_authority=None, _project=None, _observe_capture=None):
+def _inspect(files, *, expected=None, library_authority=None, _project=None, _observe_capture=None,
+             diagnose_saved_font=False):
     """Capture one explicit stable set and its bounded report."""
     if expected is not None and type(expected) is not NativeFileIdentity:
         return _withheld(True, NativeFilesGap("invalid_retained_identity", None, None,
@@ -944,6 +948,13 @@ def _inspect(files, *, expected=None, library_authority=None, _project=None, _ob
                 report = replace(report, supported_domains=(*report.supported_domains, "frame_geometry_projection"),
                                  gaps=tuple(gap for gap in report.gaps if gap.reason != "frame_geometry_unverified"))
             outcome = replace(report, consumers=consumers), snapshot
+        if diagnose_saved_font:
+            from .saved_font_projection import diagnose_saved_font as diagnose
+            # Diagnostic only, on the already selected PCB bytes. Attach no result
+            # unless the original closing fence below (and retained fence, if any) succeeds.
+            pcb = next(row for row in rows if row.role == "PCB")
+            diagnostic = dict(input="saved_pcb", file=pcb.relative_path, **diagnose(pcb.data, max_rows=8))
+            outcome = replace(outcome[0], saved_font_diagnostic=diagnostic), snapshot
         for row in rows:
             key = row.relative_path
             if _selected_bytes(root, key, stamps[key], limit=_FILE_LIMIT) != row.data:
@@ -956,14 +967,16 @@ def _inspect(files, *, expected=None, library_authority=None, _project=None, _ob
 
 
 def inspect(files: NativeFileSet, *, expected: NativeFileIdentity | None = None,
-            library_authority: EmbeddedLibraryAuthority | None = None) -> NativeFilesReport:
+            library_authority: EmbeddedLibraryAuthority | None = None,
+            diagnose_saved_font: bool = False) -> NativeFilesReport:
     """Observe saved bytes, optionally corroborating a trusted local library registration.
 
     No authority is inferred from the files. Repeated declarations are not
     removed, and this report does not select a library, prove electrical
     identity, or authorize an editor action.
     """
-    return _inspect(files, expected=expected, library_authority=library_authority)[0]
+    return _inspect(files, expected=expected, library_authority=library_authority,
+                    diagnose_saved_font=diagnose_saved_font)[0]
 
 
 def _aux_source(path, *, limit, suffix):
@@ -1026,7 +1039,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      verification_report_path: Path | None = None, bom_path: Path | None = None,
                      positions_path: Path | None = None, assembly_bom_path: Path | None = None,
                      assembly_positions_path: Path | None = None,
-                     _keep_check=None) -> NativeFilesReport:
+                     diagnose_saved_font: bool = False, _keep_check=None) -> NativeFilesReport:
     """Fence the explicit native and independently retained auxiliary originals."""
     try:
         retained = _json_input(identity_path, limit=_RECORD_LIMIT)
@@ -1050,7 +1063,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
     if (evidence_path is None and not any(evidence_slots.values()) and
             not (assembly_tables or table_poses or saved_pcb_nets or pads_requested or layer_thickness
                  or clearance_inputs or saved_clearance or saved_copper_path or saved_residual)):
-        report, _ = _inspect(files, expected=expected, _observe_capture=current_captures.append)
+        report, _ = _inspect(files, expected=expected, _observe_capture=current_captures.append,
+                             diagnose_saved_font=diagnose_saved_font)
     else:
         unavailable = []
         if evidence_path is None:
@@ -1334,7 +1348,8 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
             return scopes
 
         report, _ = _inspect(files, expected=expected, _project=bounded_projection,
-                             _observe_capture=current_captures.append)
+                             _observe_capture=current_captures.append,
+                             diagnose_saved_font=diagnose_saved_font)
     try:
         if not _still_current(retained):
             raise ValueError
