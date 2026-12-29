@@ -832,7 +832,8 @@ def _inspect_captured(rows, identity, *, library_authority=None):
     # This remains a diagnostic on structural HOLD. When the caller supplied
     # a pinned set, do not additionally present current references from a
     # different cut. No pinned identity is created or accepted here.
-    if identity is None or (identity.project_name == name and set(identity.files) == set(observed_files)):
+    same_cut = identity is None or (identity.project_name == name and set(identity.files) == set(observed_files))
+    if same_cut:
         gaps, hidden_references = _append_device_references(gaps, reference_pages, doc_groups)
     duplicate_document_counts = None
     if duplicate_kinds:
@@ -849,6 +850,13 @@ def _inspect_captured(rows, identity, *, library_authority=None):
             embedded_by_type={domain: dict(total=counts.total(), identical=counts["IDENTICAL"],
                                           different=counts["DIFFERENT"], not_compared=counts["NOT_COMPARED"])
                               for domain, counts in sorted(embedded_bytes.items())})
+        blob_group = doc_groups.get("BLOB", ())
+        if same_cut and len(blob_group) >= 2 and all(domain == "BLOB" for domain, _, _ in blob_group):
+            origins = tuple(_origin(row) for row in blob_group)
+            if len({r.file for r in origins}) >= 2:
+                from .saved_blob_diagnostic import diagnose
+                duplicate_document_counts["blob_resources"] = diagnose(
+                    tuple((r.file, r.line, r.document_type) for r in origins), complete_files)
     native_gap_counts = None
     if (total := blocking_total + advisory_total) > len(gaps):
         native_gap_counts = NativeGapCounts(total, total - len(gaps), blocking_total,
