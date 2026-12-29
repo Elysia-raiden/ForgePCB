@@ -318,13 +318,20 @@ class KnownSchematicPaths(unittest.TestCase):
     def test_real_control_scope_rejects_borrowed_managed_device_before_copy_in_both_modes(self):
         self.check_real_control_scope(borrow_managed=True)
 
-    def check_real_control_scope(self, *, borrow_managed):
+    @unittest.skipUnless(gate.NODE, "需要 Node 验证实际原生脚本的创建/保存")
+    def test_real_control_scope_with_equivalent_reopened_polygon_refuses_seal(self):
+        self.check_real_control_scope(borrow_managed=False, reopened_polygon=True)
+
+    def check_real_control_scope(self, *, borrow_managed, reopened_polygon=False):
         h35 = wire_scope.WireScopeTests()
         h35.setUp()
         self.addCleanup(h35.doCleanups)
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
                 case = h35.prepare(rename=deferred, numbered=True)
+                if not borrow_managed and not reopened_polygon:
+                    h35.use_exact_reopen()
+                written, export = h35.capture_native_export()
                 props = {b.ref: (p.sheet, b.uid) for p in case.plan.pages for b in p.bindings}
                 input_plan = replace(case.plan, pages=tuple(replace(p, path=PATHS[p.sheet] if deferred else None)
                                                            for p in case.plan.pages))
@@ -401,12 +408,18 @@ class KnownSchematicPaths(unittest.TestCase):
                                       self.assertRaisesRegex(ValueError,
                                           r"DEVICE 保全 UNKNOWN.*受管 UUID device:uid-1 应属页 s-a\.esch2"
                                           r".*实际冲突宿主 s-a\.esch2.*实例 explicit-local")):
-                                    h35.build(proof[0], deferred=deferred, required=True)
+                                    h35.build(proof[0], deferred=deferred, required=True, export=export)
                                 copy.assert_not_called()
                                 client.assert_not_called()
+                            elif reopened_polygon:
+                                h35.assert_polygon_refused(
+                                    lambda: h35.build(proof[0], deferred=deferred, required=True, export=export),
+                                    written)
                             else:
-                                report = h35.finish(h35.build(proof[0], deferred=deferred, required=True), deferred)
+                                report = h35.finish(
+                                    h35.build(proof[0], deferred=deferred, required=True, export=export), deferred)
                 if borrow_managed:
+                    self.assertEqual(written, [])
                     self.assertEqual(proof[1], ["geometry", "wire", "plan", "report"])
                     self.assertEqual(proof[2], [])
                     self.assertEqual(len(stage_proof), 1)
@@ -417,6 +430,9 @@ class KnownSchematicPaths(unittest.TestCase):
                 self.assertEqual(proof[2], ["create", "save"])
                 self.assertEqual(len(stage_proof), 1)
                 self.assertEqual(*stage_proof[0])
+                if reopened_polygon:
+                    continue
+                h35.assert_delivered_export(written)
                 self.assertEqual(report["ground_geometry"]["status"], "PASS")
                 output = case.out/"project"
                 endpoints = {(props[case.ref[uid]][0], 180+100*i, 200+10*j): (net, f"{case.ref[uid]}.{pin}")

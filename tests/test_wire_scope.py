@@ -1,12 +1,13 @@
 """Explicit page requirements at the actual builder and the control consumer."""
 from argparse import Namespace
 from dataclasses import replace
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from forgepcb import __main__ as cli
-from forgepcb import builder, control, fabrication, nets
+from forgepcb import builder, control, fabrication, nets, project
 
 if __package__:
     from . import test_build_join as mixed
@@ -38,7 +39,64 @@ class WireScopeTests(gates.GeneratorGateFixture):
     def geometry(self, raw, *, sheet=True, split=False, alter=lambda g: None):
         return gates.GeneratorGateR3Tests.placed(self, raw, explicit=sheet, units=split, alter=alter)
 
-    def build(self, wire, *, deferred=False, required=_OMITTED, review=None):
+    def use_exact_reopen(self):
+        self.case.reopened_ground = mixed.reopened_ground(exact_path=True)
+
+    def capture_native_export(self):
+        case = self.case
+        written = []
+
+        def observe(args):
+            board, = args.project.rglob("*.epcb2")
+            pages = tuple(args.project.rglob("*.esch2"))
+            self.assertEqual(len(pages), 2)
+            actual = {path.relative_to(args.project).as_posix(): path.read_bytes() for path in (*pages, board)}
+            poured = []
+            for line in actual[board.relative_to(args.project).as_posix()].splitlines():
+                head, body = line.split(b"||", 1)
+                if json.loads(head)["type"] == "POURED":
+                    poured.append(json.loads(body.removesuffix(b"|")))
+            record, = poured
+            fill, = record["pourFill"]
+            self.assertEqual(fill["path"], [["R", 72, 268, 27, 16, 0, 0]], "written saved R path drifted")
+            written.append(actual)
+            return case.export(args)
+
+        return written, observe
+
+    def assert_delivered_export(self, written):
+        case = self.case
+        original, = written
+        root = case.out / "project"
+        self.assertEqual({name: (root / name).read_bytes() for name in original}, original)
+        raw = (case.out / "nets.json").read_bytes()
+        self.assertEqual(raw, case.original_receipt)
+        self.assertEqual(json.loads(raw)["value"]["groundGeometry"]["fills"][0]["path"],
+                         ["R", 72, 268, 27, 16, 0, 0])
+        sch, pcb, seal = nets.decode(raw)
+        self.assertEqual(nets.check(sch, pcb)["connectivity"], "PASS")
+        self.assertEqual(seal["fingerprint"], project.digest(project.snapshot(root)))
+
+    def assert_polygon_refused(self, build, written):
+        case = self.case
+        with (patch.object(case, "client", wraps=case.client) as client,
+              patch.object(case, "independent_ground") as physical,
+              patch.object(nets, "seal", wraps=nets.seal) as seal):
+            with self.assertRaises(ValueError) as stopped:
+                build()
+        self.assertEqual(str(stopped.exception),
+                         "导出覆盖 UNKNOWN：value.groundGeometry：raw.fills[0].path：saved/reopened values differ")
+        self.assertEqual(client.call_count, 2)  # readiness plus the real synthetic reopen
+        seal.assert_not_called()
+        physical.assert_not_called()
+        self.assertEqual(len(written), 1)  # captured from actual source bytes
+        reopened = json.loads(case.producer_payload)["value"]["groundGeometry"]["fills"][0]["path"]
+        self.assertEqual(reopened, [99, 268, "L", 72, 268, 72, 252, 99, 252, 99, 268])
+        self.assertIsNone(case.original_receipt)
+        self.assertFalse(case.final.exists())
+        self.assertEqual(list(case.out.iterdir()), [])
+
+    def build(self, wire, *, deferred=False, required=_OMITTED, review=None, export=None):
         case = self.case
         args = Namespace(out=case.out, scripts=case.root, format_dir=case.root, node="unused")
         options = dict(verify_symbol_source=True, symbol_review=review) if review is not None else {}
@@ -47,17 +105,19 @@ class WireScopeTests(gates.GeneratorGateFixture):
         meter = case.admit_metrology() if not deferred else None
         with patch.object(builder, "run", case.generator), patch.object(cli, "run", case.client):
             return builder.build(
-                args, case.export, case.circuit, case.design, mixed.WIDTHS, mixed.RULES, wire,
+                args, export or case.export, case.circuit, case.design, mixed.WIDTHS, mixed.RULES, wire,
                 lambda sch, pcb, _: nets.check(sch, pcb), emit_plan=case.plan, assembly_intent=case.intent,
                 escape=None, two_sided_smd=True, ground_trust=meter,
                 ground_evidence_reader=None if deferred else case.independent_ground, defer_ground=deferred,
                 **options)
 
     def reject(self, pattern, *, geometry=None, stage=("geometry",), deferred=False, required=True, review=None):
-        with self.producer(geometry=self.geometry if geometry is None else geometry, report=gates.record_report,
-                           node=bool(gates.NODE), wire_fn=control.wire) as proof:
-            with self.assertRaisesRegex(ValueError, pattern) as stopped:
-                self.build(proof[0], deferred=deferred, required=required, review=review)
+        with patch.object(self.case, "export", wraps=self.case.export) as export:
+            with self.producer(geometry=self.geometry if geometry is None else geometry, report=gates.record_report,
+                               node=bool(gates.NODE), wire_fn=control.wire) as proof:
+                with self.assertRaisesRegex(ValueError, pattern) as stopped:
+                    self.build(proof[0], deferred=deferred, required=required, review=review)
+        export.assert_not_called()
         self.assertNotIn("SENSITIVE_RAW_MARKER", str(stopped.exception))
         self.assertEqual(tuple(proof[1]), stage)
         self.assertEqual(proof[2], [])
@@ -82,6 +142,8 @@ class WireScopeTests(gates.GeneratorGateFixture):
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
                 case = self.prepare(rename=deferred)
+                self.use_exact_reopen()
+                written, export = self.capture_native_export()
 
                 def compact_wire(design, observed):
                     tips = [(part["ref"], pin["num"], pin["sheetAt"]) for part in observed["parts"]
@@ -91,7 +153,8 @@ class WireScopeTests(gates.GeneratorGateFixture):
                     return design["sch"]
 
                 with self.producer(geometry=raw, report=gates.record_report, node=True, wire_fn=compact_wire) as proof:
-                    report = self.finish(self.build(proof[0], deferred=deferred), deferred)
+                    report = self.finish(self.build(proof[0], deferred=deferred, export=export), deferred)
+                self.assert_delivered_export(written)
                 self.assertEqual(proof[1], ["geometry", "wire", "plan", "report", "pour"])
                 self.assertEqual(proof[2], ["create", "save"])
                 self.assertEqual(report["ground_geometry"]["status"], "PASS")
@@ -105,6 +168,8 @@ class WireScopeTests(gates.GeneratorGateFixture):
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
                 case = self.prepare(rename=deferred, numbered=deferred)
+                self.use_exact_reopen()
+                written, export = self.capture_native_export()
                 independent = {b.ref: (p.sheet, b.uid) for p in case.plan.pages for b in p.bindings}
 
                 def geometry(raw):
@@ -117,7 +182,8 @@ class WireScopeTests(gates.GeneratorGateFixture):
 
                 with self.producer(geometry=geometry, report=gates.record_report,
                                    node=True, wire_fn=control.wire) as proof:
-                    self.finish(self.build(proof[0], deferred=deferred, required=True), deferred)
+                    self.finish(self.build(proof[0], deferred=deferred, required=True, export=export), deferred)
+                self.assert_delivered_export(written)
                 self.assertEqual(proof[1], ["geometry", "wire", "plan", "report", "pour"])
                 self.assertEqual(proof[2], ["create", "save"])
                 self.assertNotIn("require_wire_sheets", proof[3].call_args.kwargs)
@@ -132,6 +198,19 @@ class WireScopeTests(gates.GeneratorGateFixture):
                 case.tables()
                 self.assertEqual(set(fabrication.assembly(case.out, actual)),
                                  {"assembly-bom.tsv", "assembly-positions.tsv"})
+
+    @unittest.skipUnless(gates.NODE, "需要 Node 验证真实脚本触发计数")
+    def test_valid_cross_page_wire_with_equivalent_reopened_polygon_refuses_seal(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                self.prepare(rename=deferred, numbered=True)
+                written, export = self.capture_native_export()
+                with self.producer(geometry=self.geometry, report=gates.record_report,
+                                   node=True, wire_fn=control.wire) as proof:
+                    self.assert_polygon_refused(
+                        lambda: self.build(proof[0], deferred=deferred, required=True, export=export), written)
+                self.assertEqual(proof[1], ["geometry", "wire", "plan", "report", "pour"])
+                self.assertEqual(proof[2], ["create", "save"])
 
     def test_incomplete_independent_scope_and_bad_options_stop_before_geometry(self):
         for deferred in (False, True):
@@ -224,9 +303,13 @@ class WireScopeTests(gates.GeneratorGateFixture):
                         return fixture.geometry(raw, reorder=False, amend=amend)
 
                     if label == "both-pass":
+                        self.use_exact_reopen()
+                        written, export = self.capture_native_export()
                         with self.producer(geometry=geometry, report=gates.record_report,
                                            node=True, wire_fn=control.wire) as proof:
-                            report = self.finish(self.build(proof[0], deferred=True, required=True, review=review), True)
+                            report = self.finish(self.build(proof[0], deferred=True, required=True,
+                                                            review=review, export=export), True)
+                        self.assert_delivered_export(written)
                         self.assertEqual(report["symbol_source"]["status"], "PASS")
                         self.assertEqual(proof[2], ["create", "save"])
                     else:
