@@ -43,6 +43,17 @@ class A23NativeFilesStrictTests(TestCase):
             evidence["netlists"][side] = scene._ref(path, previous_source)
             scene.evidence.write_bytes(previous._json(evidence))
 
+    def amend_operand(self, idx, edit):
+        scene = self.scene
+        file = scene.netlists[idx]
+        raw = json.loads(file.read_bytes())
+        edit(raw["components"])
+        file.write_bytes(previous._json(raw))
+        evidence = json.loads(scene.evidence.read_bytes())
+        role = ("schematic", "pcb")[idx]
+        evidence["netlists"][role]["sha256"] = scene._ref(file, role)["sha256"]
+        scene.evidence.write_bytes(previous._json(evidence))
+
     @staticmethod
     def domains(body):
         return {row["domain"]: row for row in body["strict"]["domains"]}
@@ -68,8 +79,10 @@ class A23NativeFilesStrictTests(TestCase):
         self.assertEqual((issue["input"], issue["file"], issue["pin"], issue["object_id"]),
                          ("dual_netlist_pair", None, "1", None))
         self.assertEqual(issue["pair"], {
-            "schematic": {"file": "schematic_netlist/schematic.json", "net": "$only-changed-net"},
-            "pcb": {"file": "pcb_netlist/pcb.json", "net": "$3"},
+            "schematic": {"file": "schematic_netlist/schematic.json", "net": "$only-changed-net",
+                          "location": "/components/sch-symbol/pinInfoMap/1/net"},
+            "pcb": {"file": "pcb_netlist/pcb.json", "net": "$3",
+                    "location": "/components/board-instance/pinInfoMap/1/net"},
         })
 
     def test_entire_literal_net_rename_keeps_both_retained_sources_without_inventing_a_pin(self):
@@ -109,8 +122,10 @@ class A23NativeFilesStrictTests(TestCase):
         self.assertEqual((pin["file"], pin["object_ref"], pin["object_id"], pin["pin"]),
                          (None, "β-417", None, "1"))
         self.assertEqual(pin["pair"], {
-            "schematic": {"file": "schematic_netlist/schematic.json", "net": "$3"},
-            "pcb": {"file": "pcb_netlist/pcb.json", "net": "$only-changed-net"},
+            "schematic": {"file": "schematic_netlist/schematic.json", "net": "$3",
+                          "location": "/components/sch-symbol/pinInfoMap/1/net"},
+            "pcb": {"file": "pcb_netlist/pcb.json", "net": "$only-changed-net",
+                    "location": "/components/board-instance/pinInfoMap/1/net"},
         })
         self.assertEqual((actual["reason"], actual["object_id"], actual["pin"]),
                          ("pcb_pad_net_mismatch", previous.UID, "1"))
@@ -118,6 +133,104 @@ class A23NativeFilesStrictTests(TestCase):
         summary = output["strict"]["summary"]
         self.assertEqual((summary["total"], summary["omitted"], summary["first"]["domain"]),
                          (2, 0, "saved-endpoints"))
+
+    def test_pin_locations_use_each_real_key_and_escape_each_segment(self):
+        physical = "0/1~"
+
+        def edit(old, actual, value):
+            def operation(parts):
+                part = parts[actual] = parts.pop(old)
+                pin = part["pinInfoMap"].pop("01")
+                pin.update(number=physical, net=value)
+                part["pinInfoMap"][physical] = pin
+            return operation
+
+        for case in (("GND", ""), ("", "GND")):
+            with self.subTest(nets=case):
+                self.amend_operand(0, edit("sch-symbol", "from/sch~1", case[0]))
+                self.amend_operand(1, edit("board-instance", "to~pcb/1", case[1]))
+                code, output = self.run_cli("dual-netlist")
+                issue, = self.domains(output)["dual-netlist"]["issues"]
+                self.assertEqual((code, issue["pin"]), (1, physical))
+                self.assertEqual(issue["pair"]["schematic"],
+                    {"file": "schematic_netlist/schematic.json", "net": case[0],
+                     "location": "/components/from~1sch~01/pinInfoMap/0~11~0/net"})
+                self.assertEqual(issue["pair"]["pcb"],
+                    {"file": "pcb_netlist/pcb.json", "net": case[1],
+                     "location": "/components/to~0pcb~11/pinInfoMap/0~11~0/net"})
+                # Restore raw keys and test shape before reversing the net operands.
+                for idx, alias, original in ((0, "from/sch~1", "sch-symbol"),
+                                             (1, "to~pcb/1", "board-instance")):
+                    def restore(parts):
+                        part = parts[original] = parts.pop(alias)
+                        part["pinInfoMap"]["01"] = part["pinInfoMap"].pop(physical) | {"number": "01"}
+                    self.amend_operand(idx, restore)
+
+    def test_pin_locations_withhold_absent_duplicate_and_unprintable_operands(self):
+        self.replace_netlist(0, pin="01", value="")
+        self.amend_operand(1, lambda parts: parts["board-instance"]["pinInfoMap"].pop("01"))
+        code, output = self.run_cli("dual-netlist")
+        issue, = self.domains(output)["dual-netlist"]["issues"]
+        self.assertEqual((code, issue["pair"]["schematic"]["net"], issue["pair"]["pcb"]["net"]),
+                         (1, "", None))
+        self.assertIn("location", issue["pair"]["schematic"])
+        self.assertNotIn("location", issue["pair"]["pcb"])
+        self.amend_operand(0, lambda parts: parts.update({"ambiguous/sch": parts["sch-symbol"]}))
+        code, output = self.run_cli("dual-netlist")
+        lane = self.domains(output)["dual-netlist"]
+        self.assertEqual((code, lane["state"], lane["issues"][0]["reason"]),
+                         (1, "UNVERIFIED", "invalid_netlist_original"))
+        self.assertNotIn("pair", lane["issues"][0])
+        self.amend_operand(0, lambda parts: parts.pop("ambiguous/sch"))
+        self.amend_operand(0, lambda parts: parts.update({"hidden​key": parts.pop("sch-symbol")}))
+        code, output = self.run_cli("dual-netlist")
+        issue, = self.domains(output)["dual-netlist"]["issues"]
+        self.assertEqual(code, 1)
+        self.assertTrue(all("location" not in operand for operand in issue["pair"].values()))
+
+    def test_pin_location_uses_no_extra_reads_and_default_report_does_not_include_it(self):
+        self.replace_netlist(1, pin="01", value="")
+        _, ordinary = self.run_cli()
+        self.assertNotIn("pin_locations", ordinary["consumers"]["endpoints"]["dual_netlist"])
+        self.assertNotIn("pin_locations", json.dumps(ordinary))
+        scene = self.scene
+        entry, pcb, first, second = scene.entries
+        files = native_files.NativeFileSet(entry, (first, second), pcb)
+        with patch.object(native_files, "_json_input", wraps=native_files._json_input) as reads:
+            report = native_file_strict.inspect(files, required=("dual-netlist",),
+                identity_path=scene.identity, evidence_path=scene.evidence,
+                schematic_netlist_path=scene.netlists[0], pcb_netlist_path=scene.netlists[1],
+                pin_inventory_path=scene.pins, assembly_intent_path=scene.intent)
+        self.assertCountEqual([call.args[0] for call in reads.call_args_list],
+                              [scene.identity, scene.evidence, *scene.netlists])
+        issue, = self.domains(report)["dual-netlist"]["issues"]
+        self.assertIn("location", issue["pair"]["pcb"])
+
+    def test_pin_locations_do_not_borrow_cross_role_keys_or_shared_sources(self):
+        self.replace_netlist(1, pin="01", value="")
+
+        def decoy(key):
+            return lambda parts: parts.update({key: {
+                "props": {"Unique ID": "unrelated", "Designator": "unrelated"},
+                "pinInfoMap": {"01": {"number": "01", "net": "$3"}},
+            }})
+
+        self.amend_operand(0, decoy("board-instance"))
+        self.amend_operand(1, decoy("sch-symbol"))
+        code, output = self.run_cli("dual-netlist")
+        issue, = self.domains(output)["dual-netlist"]["issues"]
+        self.assertEqual((code, issue["pair"]["schematic"]["location"], issue["pair"]["pcb"]["location"]),
+                         (1, "/components/sch-symbol/pinInfoMap/01/net",
+                          "/components/board-instance/pinInfoMap/01/net"))
+        f = self.scene.evidence
+        evidence = json.loads(f.read_bytes())
+        evidence["netlists"]["pcb"]["source_id"] = evidence["netlists"]["schematic"]["source_id"]
+        f.write_bytes(previous._json(evidence))
+        code, output = self.run_cli("dual-netlist")
+        lane = self.domains(output)["dual-netlist"]
+        self.assertEqual((code, lane["state"], lane["issues"][0]["reason"]),
+                         (1, "UNVERIFIED", "netlist_sources_not_distinct"))
+        self.assertNotIn("pair", lane["issues"][0])
 
     def test_stale_raw_netlist_and_absent_pair_support_neither_strict_domain(self):
         self.replace_netlist(1, preserve_evidence=True)

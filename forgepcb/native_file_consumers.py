@@ -55,7 +55,7 @@ def _binding(evidence, hashes, frame):
 def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None,
             pin_inventory=None, schematic_netlist=None, pcb_netlist=None, assembly_intent=None,
             pose_observation=None, pose_reference=None, verification_report=None, table_loader=None,
-            reconcile_tables=False, table_poses=False, saved_pcb_nets=False):
+            reconcile_tables=False, table_poses=False, saved_pcb_nets=False, dual_pin_locations=False):
     """Use an externally supplied common scope and optional per-consumer inputs.
 
     Supplemental originals are (explicit source locator, captured bytes). Names
@@ -146,7 +146,7 @@ def project(snapshot, *, native_fingerprint, identity, identity_hashes, raw=None
             assembly_gap = "assembly_intent_input_unverified"
 
     endpoints = inspect(snapshot, pin_inventory=pin_input, netlists=net_input,
-                        assembly_intent=assembly_input)
+                        assembly_intent=assembly_input, dual_pin_locations=dual_pin_locations)
     errors = {name: code for name, code in (("pin_inventory", pin_gap), ("netlists", net_gap),
                                            ("assembly_intent", assembly_gap)) if code is not None}
     if errors:

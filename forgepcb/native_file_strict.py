@@ -123,7 +123,7 @@ def _dual_netlist(report):
         if kind not in _KIND:
             continue
         reason, role = _KIND[kind]
-        for detail in sample:
+        for index, detail in enumerate(sample):
             reference = detail if kind in {"removed", "added"} else (
                 detail[1] if kind == "ref_rename" else detail[0] if kind == "pin" else None)
             issue = _issue("MISMATCH", reason, input=role, file=_source_file(dual, role),
@@ -131,6 +131,10 @@ def _dual_netlist(report):
                            next_step="compare_two_retained_netlists")
             if kind in {"pin", "net_rename"}:
                 issue["pair"] = _pair(dual, *detail[-2:])
+                if kind == "pin" and index < len(dual.get("pin_locations", ())):
+                    for side, where in dual["pin_locations"][index].items():
+                        if issue["pair"][side]["file"] is not None:
+                            issue["pair"][side]["location"] = where
             elif kind == "ref_rename":
                 # This comparator exposes literal refs from its two inputs,
                 # not their native record keys. Do not recover UID by ref.
@@ -926,6 +930,7 @@ def inspect(files, *, required, identity_path=None, _keep_check=None,
     observed = (native_files.inspect(files, **diagnostic) if identity_path is None
                 else native_files.inspect_retained(files, identity_path=identity_path, **diagnostic,
                                                    _keep_check=_keep_check,
+                                                   dual_pin_locations="dual-netlist" in selected,
                                                    saved_pcb_nets="saved-pcb-nets" in selected,
                                                    assembly_tables="assembly-tables" in selected,
                                                    table_poses="saved-position-tables" in selected,

@@ -332,7 +332,36 @@ def _saved_pcb_net_diagnostic(snapshot, endpoint, link, source, original, parts)
                 issues=tuple(issues))
 
 
-def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators):
+def _dual_pin_locations(report, left, right):
+    """Bounded locations of sampled, already-proven operands in each original."""
+    samples = report.get("sample", {}).get("pin", ())
+    ids = report.get("sample_object_ids", {}).get("pin", ())
+    if not samples or len(samples) != len(ids):
+        return ()
+    sides = tuple((role, {part["props"]["Unique ID"]: (key, part)
+                          for key, part in raw["components"].items()})
+                  for role, raw in (("schematic", left), ("pcb", right)))
+    locations = []
+    for (_, number, schematic, pcb), uid in zip(samples, ids, strict=True):
+        row = {}
+        if _located_label(number) is not None:
+            for (role, parts), value in zip(sides, (schematic, pcb), strict=True):
+                if uid not in parts or value is None:
+                    continue
+                key, part = parts[uid]
+                pin = part["pinInfoMap"].get(number)
+                if pin is None or (pin["number"], pin["net"]) != (number, value):
+                    continue
+                if _located_label(key) is not None:
+                    where = _located_label(_pointer("components", key, "pinInfoMap", number, "net"),
+                                           limit=230)
+                    if where is not None:
+                        row[role] = where
+        locations.append(row)
+    return tuple(locations)
+
+
+def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators, dual_pin_locations=False):
     if supplied is None:
         return dict(state="UNVERIFIED", reason="independent_dual_netlists_missing")
     if type(supplied) is not IndependentNetlists:
@@ -371,6 +400,8 @@ def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators):
                                      sha256=x.expected_sha256) for x in (a, b)),
                   revision=identity.revision, native_fingerprint=snapshot.observed_fingerprint,
                   report=report, native_link=link)
+    if dual_pin_locations:
+        result["pin_locations"] = _dual_pin_locations(report, left, right)
     diagnostic = _saved_pcb_net_diagnostic(snapshot, endpoint, link, b, right, pcb)
     if diagnostic is not None:
         result["saved_pcb_net_diagnostic"] = diagnostic
@@ -606,7 +637,8 @@ def compare_saved_pcb_nets(snapshot, source):
                 issues=issues)
 
 
-def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, assembly_intent=None):
+def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, assembly_intent=None,
+            dual_pin_locations=False):
     """Consume separately retained input explicitly; never infer a new source or open a file."""
     fixed_gaps = dict(footprint_pad_geometry="embedded_footprint_pad_readback_not_available",
                       schematic_pin_connectivity="static_projection_uses_pcb_pad_net_not_schematic_pin_graph",
@@ -636,7 +668,8 @@ def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, 
     metadata, located_designators = {}, {}
     native = _native_endpoints(snapshot, files, pin_inventory, metadata if assembly_intent is not None else None,
                                located_designators=located_designators)
-    dual = _dual_netlists(snapshot, files, netlists, native, located_designators=located_designators)
+    dual = _dual_netlists(snapshot, files, netlists, native, located_designators=located_designators,
+                         dual_pin_locations=dual_pin_locations)
     intent, comparison = _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory, metadata,
                                           netlists=netlists)
     return dict(native_endpoints=native, dual_netlist=dual, unverified=fixed_gaps,

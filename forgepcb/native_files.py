@@ -1028,7 +1028,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                      assembly_intent_path: Path | None = None, pose_observation_path: Path | None = None,
                      pose_reference_path: Path | None = None, assembly_tables: bool = False,
                      table_poses: bool = False, embedded_pads: bool = False,
-                     saved_pcb_nets: bool = False,
+                     saved_pcb_nets: bool = False, dual_pin_locations: bool = False,
                      pad_compare: tuple[str, ...] = (), crosscheck_pads: bool = False,
                      layer_thickness: bool = False, clearance_inputs: bool = False, saved_clearance: bool = False,
                      board_outline_path: Path | None = None, clearance_rules_path: Path | None = None,
@@ -1272,7 +1272,7 @@ def inspect_retained(files: NativeFileSet, *, identity_path: Path,
                     identity_hashes=tuple((row.relative_path, row.sha256) for row in expected.files),
                     raw=stored["evidence"][3], table_loader=load_tables if (assembly_tables or table_poses) else None,
                     reconcile_tables=assembly_tables, table_poses=table_poses,
-                    saved_pcb_nets=saved_pcb_nets, **scope_inputs)
+                    saved_pcb_nets=saved_pcb_nets, dual_pin_locations=dual_pin_locations, **scope_inputs)
             if residual is not None:
                 scopes["saved_residual"] = residual
             if embedded_pads or pad_compare:
