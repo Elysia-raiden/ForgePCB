@@ -636,7 +636,7 @@ class LogicalHost:
     def __init__(self, db, origin, pin, *, feedback_authorize=None, renewal_authorize=None,
                  fragment_authorize=None, port_review_authorize=None, port_location_observe=None,
                  port_candidate_authorize=None, confirmation_readback_authorize=None,
-                 receipt_session=None):
+                 receipt_session=None, si3_authorize=None):
         from .configuration_service import ConfigurationService
 
         if not isinstance(pin, str) or len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
@@ -649,6 +649,7 @@ class LogicalHost:
         self._port_review_authorize = port_review_authorize
         self._port_location_observe = port_location_observe
         self._port_candidate_authorize = port_candidate_authorize
+        self._si3_authorize = si3_authorize
         self._receipt_session = receipt_session
         self._confirmation_readback_authorize = confirmation_readback_authorize
         from .logical_candidate_review import DisclosureGate
@@ -1064,6 +1065,40 @@ class LogicalHost:
             return self._fragment_sources(msg["target"])
         return self._read_fragment(msg["target"], msg["source_id"], msg["first_line"], msg["last_line"],
                                    delivery=delivery)
+
+    def read_si3(self, observation_id, target):
+        """Local typed read only. An observation cannot grant, select files or issue jobs."""
+        from .logical_si3_results import CheckScope, ResultsView
+        from .workbench_si3 import read_exact
+
+        with self._candidate_review_position.hold(disclose=True):
+            key, service, pin = self.key, self.service, self.pin
+            owner = self._si3_authorize
+
+            def current():
+                return (not self.closed and self.key == key and self.service is service
+                        and self.pin == pin and self._si3_authorize is owner)
+
+            if (type(observation_id) is not str or not key or key != observation_id
+                    or not current()):
+                return ResultsView("STALE", "logical_observation_changed")
+            if type(target) is not CheckScope:
+                return ResultsView("HOLD", "exact_check_scope_and_mode_required")
+            if not callable(owner):
+                return ResultsView("UNVERIFIED", "si3_authority_unavailable")
+
+            def authorized(workspace):
+                access = owner(workspace) if current() else None
+                return access if current() else None
+
+            try:
+                snapshot = service.show(expected_pin=pin)
+                answer = read_exact(service, snapshot, authorize=authorized, target=target)
+            except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                return ResultsView("UNVERIFIED", "si3_evidence_unverified")
+            if not current():
+                return ResultsView("STALE", "logical_observation_changed")
+            return answer
 
     def request(self, msg):
         with self._candidate_review_position.hold():
