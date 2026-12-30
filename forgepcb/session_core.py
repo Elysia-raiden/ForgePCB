@@ -147,7 +147,7 @@ class Authority:
                 return None
             grant = object()
             self._grants[grant] = (expires, (link, cut, operator))
-            return grant, _OwnerWatch(self, grant, initial)
+            return grant, _OwnerWatch(self, grant, initial, scope)
 
     def issue_write(self, intent, *, ttl=30):
         if type(intent) is not Intent or type(intent.target) is not str or type(intent.action) is not str:

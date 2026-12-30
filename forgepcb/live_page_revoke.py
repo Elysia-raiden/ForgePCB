@@ -79,20 +79,63 @@ class VetoState:
 
 class _OwnerWatch:
     """Internal to the issuer; a grant cannot be rebound by the consumer."""
-    def __init__(self, authority, grant, initial):
+    def __init__(self, authority, grant, initial, scope):
         self._mutex = Lock()
         self._authority = authority
         self._grant = grant
         self._state = initial
+        self._scope = scope
+        self._pending = None
+
+    def request(self):
+        """Only one in-flight read; a lost reply must be reported via observe(None)."""
+        from secrets import token_hex
+        with self._mutex:
+            if self._pending is not None or self._state.outcome is not Outcome.NO_OBSERVED_CHANGE:
+                return None
+            with self._authority._lock:
+                if self._authority._active(self._grant) is None:
+                    return None
+            self._pending = token_hex(16)
+            return self._pending
+
+    def receive(self, link, session, raw):
+        """Consume one actual owner-pipe response. Any correlation gap revokes."""
+        from .live_page_sample import from_capture
+        with self._mutex:
+            nonce = self._pending
+            pin = self._state.baseline.pin
+            if type(nonce) is not str or link is not pin.link:
+                self._pending = None
+                return self._apply(None)
+            # Reserve the request without blocking timeout/EOF behind frame parsing.
+            parsing = self._pending = object()
+        try:
+            sample = from_capture(raw, expected=self._scope, session=session, capture_id=nonce)
+        except (ValueError, TypeError, RecursionError):
+            sample = None
+        with self._mutex:
+            if self._pending is not parsing:
+                return self._apply(None)
+            self._pending = None
+            if sample is None:
+                return self._apply(None)
+            return self._apply(CheckedRead(pin, self._state.last_ordinal + 1, sample))
 
     def observe(self, checked_read):
-        """Pass None for a missed or unverifiable read; there is no reset."""
+        """Trusted adapter only. Do not substitute a sample for a pending pipe response."""
         with self._mutex:
-            prior = self._state
-            if prior is None:
-                return Outcome.MISSING_SAMPLE
-            moved = prior.apply(checked_read)
-            if prior.outcome is Outcome.NO_OBSERVED_CHANGE and moved.outcome is not prior.outcome:
-                self._authority.revoke(self._grant)
-            self._state = moved
-            return moved.outcome
+            if self._pending is not None:
+                self._pending = None
+                checked_read = None
+            return self._apply(checked_read)
+
+    def _apply(self, checked_read):
+        prior = self._state
+        if prior is None:
+            return Outcome.MISSING_SAMPLE
+        moved = prior.apply(checked_read)
+        if prior.outcome is Outcome.NO_OBSERVED_CHANGE and moved.outcome is not prior.outcome:
+            self._authority.revoke(self._grant)
+        self._state = moved
+        return moved.outcome
