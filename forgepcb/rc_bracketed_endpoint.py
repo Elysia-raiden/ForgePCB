@@ -16,6 +16,10 @@ class RCSelection:
     capacitor_uid: str
     input_uid: str
     midpoint: str
+    # Legacy selections describe the post-edit AWG target. For other revisions
+    # supply independently specified SI values, never inferred from the capture.
+    expected_resistance_ohm: Decimal = Decimal("6800")
+    expected_capacitance_f: Decimal = Decimal("1e-6")
 
 
 AWG_OFFSET_U13_5 = RCSelection('gge1363', 'gge1364', 'gge1383', '$5N2829')
@@ -344,6 +348,8 @@ def _nominal(text, unit, expected):
     exponent = {"p": -12, "n": -9, "u": -6, "µ": -6, "μ": -6, "m": -3,
                 "": 0, "k": 3, "M": 6}[match[2]]
     value = Decimal(match[1] + 'e' + str(exponent))
+    _need(type(expected) is Decimal and expected.is_finite() and expected > 0,
+          'INVALID_EXPECTED_COMPONENT_QUANTITY')
     _need(value == expected, 'UNEXPECTED_COMPONENT_QUANTITY')
     return float(value)
 
@@ -461,8 +467,8 @@ def _review(held, registration, files, artifacts, journal, selection):
             raise _Missing('SAVED_SCH_REFERENCE_PIN_UNVERIFIED') from None
         saved_reference_legs[ref] = dict(uid=pcb['Unique ID'],pin='1',pcb=saved_pcb_legs[ref],
             schematic=_saved_reference_leg(ss,pr,out_rows,contact,reference_net,expected_contacts))
-    resistance = _nominal(outputs[r_ref]['saved_literal'], 'Ω', Decimal('6800'))
-    capacitance = _nominal(outputs[c_ref]['saved_literal'], 'F', Decimal('1e-6'))
+    resistance = _nominal(outputs[r_ref]['saved_literal'], 'Ω', selection.expected_resistance_ohm)
+    capacitance = _nominal(outputs[c_ref]['saved_literal'], 'F', selection.expected_capacitance_f)
     actual = rc_measure.measure(rc_measure.IdealRC(resistance,capacitance,None,'unverified'))
     _need((actual.status,actual.nominal_tau_s,actual.nominal_fc_hz) == ('MISSING_EVIDENCE',None,None)
           and not actual.ac.intersections and not actual.step.intersections,'ACTUAL_RC_EVIDENCE_GATE_INCONSISTENT')
