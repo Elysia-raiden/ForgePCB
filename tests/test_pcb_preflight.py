@@ -97,7 +97,7 @@ class PCBPreflightTests(unittest.TestCase):
         for library_first in (True, False):
             with self.subTest(library_first=library_first):
                 case = self.case
-                case.set_case(library_first=library_first, rename=not library_first)
+                case.set_case(library_first=library_first, rename=not library_first, exact_reopen=True)
                 generate = case.generator
                 before_copy = []
                 phases = []

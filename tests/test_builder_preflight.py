@@ -113,7 +113,7 @@ class BuilderPCBPreflightTests(unittest.TestCase):
     def test_immediate_and_deferred_both_retain_reopen_world_and_assembly_checks(self):
         for defer in (False, True):
             with self.subTest(defer=defer):
-                self.case.set_case(library_first=not defer, rename=defer)
+                self.case.set_case(library_first=not defer, rename=defer, exact_reopen=True)
                 with self.pipeline(enabled=True) as (calls, checked), patch.object(
                         build_routing, "verify_saved", wraps=build_routing.verify_saved) as saved_gate:
                     if defer:
@@ -213,7 +213,7 @@ class BuilderPCBPreflightTests(unittest.TestCase):
                 self.no_delivery()
 
     def test_legitimate_rendered_silk_is_checked_in_the_bytes_passed_to_the_client(self):
-        self.case.set_case(library_first=True)
+        self.case.set_case(library_first=True, exact_reopen=True)
 
         def silk(board, instances, props):
             board.extend((native.record("LAYER", ["LAYER", 4], dict(layerId=4, layerType="BOT_SILK", use=True)),
@@ -262,7 +262,7 @@ class BuilderPCBPreflightTests(unittest.TestCase):
         self.no_delivery()
 
     def test_original_saved_postcheck_still_rejects_change_after_two_positive_preflights(self):
-        self.case.set_case(library_first=True)
+        self.case.set_case(library_first=True, exact_reopen=True)
 
         def after_save(path):
             def wrong_net(rows):
@@ -282,7 +282,7 @@ class BuilderPCBPreflightTests(unittest.TestCase):
         self.assertFalse(self.case.final.exists())
 
     def test_default_does_not_infer_option_from_design_and_keeps_existing_pipeline(self):
-        self.case.set_case(library_first=True)
+        self.case.set_case(library_first=True, exact_reopen=True)
         self.case.design["board"]["verify_pcb_preflight"] = True
         with self.pipeline() as (calls, checked):
             result = self.case.run_join(escape=None)
@@ -292,7 +292,7 @@ class BuilderPCBPreflightTests(unittest.TestCase):
         self.assertTrue(self.case.final.exists())
 
     def test_default_counterfactual_unknown_raw_copper_reaches_existing_late_guard(self):
-        self.case.set_case(library_first=True)
+        self.case.set_case(library_first=True, exact_reopen=True)
 
         def insert(stage):
             native.edit(stage/"b.epcb2", "PCB", "p-b", lambda doc: doc.append(native.record(*_EXTRA_COPPER)))

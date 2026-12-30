@@ -57,7 +57,7 @@ class ScopedReferences(TestCase):
 
     def test_declared_second_hop_located_without_selecting_an_instance_library(self):
         scene = self.scene(join.BuildJoinTests)
-        scene.set_case(library_first=True)
+        scene.set_case(library_first=True, exact_reopen=True)
         scene.run_join()  # existing public pure-Python offline double; no vendor EDA
         folder = scene.out/"project"
         originals = tuple(sorted(folder.rglob("*.esch2"))) + tuple(folder.glob("*.epcb2"))

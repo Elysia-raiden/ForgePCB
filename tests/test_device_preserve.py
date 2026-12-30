@@ -527,7 +527,7 @@ class DeviceBuilderTests(unittest.TestCase):
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
                 case = self.case
-                case.set_case(rename=deferred, library_first=True)
+                case.set_case(rename=deferred, library_first=True, exact_reopen=True)
 
                 def adjust(writer):
                     def change(h, d, mh, m):
@@ -634,7 +634,7 @@ class DeviceBuilderTests(unittest.TestCase):
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
                 case = self.case
-                case.set_case(rename=deferred)
+                case.set_case(rename=deferred, exact_reopen=True)
                 ref = case.ref["uid-b"]
 
                 def customize(stage):
@@ -679,7 +679,7 @@ class DeviceBuilderTests(unittest.TestCase):
             for remove in (False, True):
                 with self.subTest(deferred=deferred, remove=remove):
                     case = self.case
-                    case.set_case()
+                    case.set_case(exact_reopen=True)
                     ref = case.ref["uid-b"]
 
                     def customize(stage):
@@ -713,7 +713,7 @@ class DeviceBuilderTests(unittest.TestCase):
             for mode in ("symbol", "opaque"):
                 with self.subTest(deferred=deferred, mode=mode):
                     case = self.case
-                    case.set_case()
+                    case.set_case(exact_reopen=True)
 
                     def add_sample(h,d,mh,m):
                         m["extension"] = {"nested": [True, "original"]}

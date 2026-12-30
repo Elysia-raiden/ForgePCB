@@ -75,7 +75,7 @@ class A31SavedDeviceOwnershipTests(unittest.TestCase):
 
     def _configure(self, *, empty=False, former=False):
         case = self.case
-        case.set_case()
+        case.set_case(exact_reopen=True)
         initial = case.generator
         if empty:
             case.plan = replace(case.plan, pages=(*case.plan.pages, emit.Page("documentation", (), EMPTY_HOST)))
