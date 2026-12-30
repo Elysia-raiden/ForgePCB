@@ -1,7 +1,11 @@
 """One dedicated owner channel per private board host; no public bind operation."""
 from contextlib import suppress
 from socket import socket
-from threading import Event, Thread
+from threading import Event, Lock, Thread
+from copy import deepcopy
+
+from .board_observation import retained_reader
+from .session_core import Authority, OwnerPort
 
 from .board_host import BoardHost
 from .project_host import serve
@@ -57,3 +61,59 @@ def serve_owned(host, source, sink, control):
     finally:
         if not host.closed:
             host.close()
+
+class BoardReadRoot:
+    """Owner-local, single-install registration. No ticket is accepted on stdio.
+
+    The owner supplies the independently pinned observation before issue. The
+    ticket is deliberately *not* the underlying Authority grant. Each read is
+    still checked by retained_reader and the ordinary final delivery gate.
+    """
+    def __init__(self, link, observation):
+        retained_reader(link, observation, lambda *_: None)
+        self._link = link
+        self._observation = deepcopy(observation)
+        self._lock = Lock()
+        self._issued = None
+        self._spent = False
+
+    def __copy__(self):
+        raise TypeError("board registration cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("board registration cannot be copied")
+
+    def issue(self, authority, operator, ttl=30):
+        if type(authority) is not Authority:
+            return None
+        with self._lock:
+            if self._issued is not None:
+                return None
+            grant = authority.issue_read(self._link, self._observation.cut, operator, ttl=ttl)
+            if grant is None:
+                return None
+            ticket = object()
+            self._issued = (ticket, authority, grant, operator)
+            return ticket
+
+    def revoke(self):
+        with self._lock:
+            if self._issued is None:
+                return False
+            self._spent = True
+            _, authority, grant, _ = self._issued
+        return authority.revoke(grant)
+
+    def install(self, ledger, port, ticket, capture):
+        with self._lock:
+            if self._issued is None or self._spent or ticket is not self._issued[0]:
+                raise ValueError("unknown or spent board ticket")
+            _, authority, grant, operator = self._issued
+            self._spent = True
+        try:
+            if type(port) is not OwnerPort or port.authority is not authority:
+                raise ValueError("different board authority")
+            return BoardHost(ledger, port, self._link, self._observation, capture, grant, operator)
+        except BaseException:
+            authority.revoke(grant)
+            raise
