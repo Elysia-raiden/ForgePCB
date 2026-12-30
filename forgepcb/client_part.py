@@ -175,6 +175,29 @@ def _board_reference(board, props, board_props):
     return component_line, found["Device"], _owned_values(values, markers)
 
 
+def _material_review(definition, exported):
+    """Literal warning only: a changed value never confirms a substitute part."""
+    if _value_relation(definition, "Value", exported) != "DIFFERS_FROM_EXPORT":
+        return None
+
+    def relation(key):
+        if key not in exported:
+            return "MISSING"
+        value = exported[key]
+        if value is None:
+            return "NULL"
+        if value == "":
+            return "EMPTY"
+        if not nf._label(value) or not nf._label(definition.get(key)):
+            return "UNVERIFIED"
+        return "SAME_AS_DEFINITION" if definition[key] == value else "DIFFERS_FROM_DEFINITION"
+
+    return dict(state="REVIEW", reason="value_differs_from_device",
+                supplier_part=relation("Supplier Part"),
+                manufacturer_part=relation("Manufacturer Part"),
+                procurement_identity="UNVERIFIED")
+
+
 def _device_references(sections, page, board, props, board_props, origin, links, page_values):
     candidates = [s for s in sections if s[1] == props["Device"]]
     device, = (s for s in candidates if s[2] == page[2])
@@ -200,8 +223,17 @@ def _device_references(sections, page, board, props, board_props, origin, links,
     references = dict(
         page=dict(component_line=origin["component_line"], device_attr_line=links["Device"], device_meta_line=line),
         board=dict(component_line=component, device_attr_line=attr, device_meta_line=other_line))
-    return line, dict(device_references=references, value_sources=dict(
+    details = dict(device_references=references, value_sources=dict(
         page=page_values, board=board_values, effective_value="UNVERIFIED"))
+    reviews = {}
+    for side, definition, exported in (("page", attrs, props),
+                                       ("board", other_meta["attributes"], board_props)):
+        review = _material_review(definition, exported)
+        if review is not None:
+            reviews[side] = review
+    if reviews:
+        details["material_review"] = reviews
+    return line, details
 
 
 def compare(scope, documents, reply, original, uid, props, board_props=None):
