@@ -4,6 +4,7 @@ This path-based reader does not confine a hostile concurrent namespace writer.
 The caller must own the local copy and exclude writers for the entire read.
 It never issues a pin, mutates the copy, or changes the historical session/path.
 """
+from dataclasses import dataclass
 from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
@@ -16,6 +17,18 @@ _JOURNAL = "retained-journal.json"
 _COMPANIONS = frozenset(("retained-contract.json", "source-capture.log"))
 _LIMIT = cut.MAX_SAVED_BYTES
 _TAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+@dataclass(frozen=True, slots=True)
+class _Recovery:
+    """In-process captured bytes and a metadata-only stability witness."""
+    root: Path
+    tree: dict
+    snapshot: tuple
+    files: dict[str, bytes]
+    artifacts: dict[str, bytes]
+    journal: bytes
+    companions: dict[str, bytes]
 
 
 class DiskSourceError(window.WindowMismatch):
@@ -155,15 +168,17 @@ def _read_one(root, name, record, cap, expected_sha, expected_size):
     return raw
 
 
-def review_offline_recovery(root, *, held, registration, artifact_files, companions=(), controlled_offline=False):
-    """Read one independently registered capsule, then invoke the window contract.
+def _recheck(captured):
+    """Check directory/file identities again without reopening any file stream."""
+    try:
+        seen = _inventory(_anchor(captured.root), captured.tree)
+        _require(seen == captured.snapshot, "recovery inventory changed during reading")
+    except OSError:
+        raise DiskSourceError("cannot open the controlled recovery copy") from None
 
-    The caller supplies the trusted window, expected role-to-relative-name
-    mapping beneath artifacts/, and any explicitly stamped metadata companions
-    at the root. saved/ always holds the complete held saved-member set.
-    retained-journal.json is checked against held.journal_sha256. This function
-    does not build authority from the copies of the manifest or capture log.
-    """
+
+def _hold_recovery(root, *, held, artifact_files, companions, controlled_offline):
+    """Capture once for one or more in-process consumers; never return a grant."""
     _require(controlled_offline is True, "controlled exclusive offline recovery copy required")
     _require(type(held) is window.HeldAssemblyWindow and type(artifact_files) is tuple
              and type(held.page_order) is tuple and 0 < len(held.page_order) <= window.PAGE_LIMIT,
@@ -201,10 +216,26 @@ def review_offline_recovery(root, *, held, registration, artifact_files, compani
         root = _anchor(Path(root))
         snapshot = _inventory(root, tree)
         files = {k:_read_one(root,k,snapshot[0][k],*limits) for k,limits in declared.items()}
-        _require(_inventory(_anchor(root), tree) == snapshot, "recovery inventory changed during reading")
     except OSError:
         raise DiskSourceError("cannot open the controlled recovery copy") from None
-    return window.review_single_window(held, registration,
+    captured = _Recovery(root, tree, snapshot,
         files={k:files["saved/"+k] for k in members},
         artifacts={k:files["artifacts/"+v] for k,v in names.items()},
-        journal=files[_JOURNAL])
+        journal=files[_JOURNAL], companions={k:files[k] for k in outside})
+    _recheck(captured)
+    return captured
+
+
+def review_offline_recovery(root, *, held, registration, artifact_files, companions=(), controlled_offline=False):
+    """Read one independently registered capsule, then invoke the window contract.
+
+    The caller supplies the trusted window, expected role-to-relative-name
+    mapping beneath artifacts/, and any explicitly stamped metadata companions
+    at the root. saved/ always holds the complete held saved-member set.
+    retained-journal.json is checked against held.journal_sha256. This function
+    does not build authority from the copies of the manifest or capture log.
+    """
+    captured = _hold_recovery(root, held=held, artifact_files=artifact_files, companions=companions,
+                             controlled_offline=controlled_offline)
+    return window.review_single_window(held, registration, files=captured.files,
+                                         artifacts=captured.artifacts, journal=captured.journal)
