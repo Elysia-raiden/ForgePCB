@@ -1,6 +1,8 @@
 """One dedicated owner channel per private board host; no public bind operation."""
 from contextlib import suppress
 from socket import socket
+from time import monotonic
+from select import select
 from threading import Event, Lock, Thread
 from copy import deepcopy
 
@@ -117,3 +119,30 @@ class BoardReadRoot:
         except BaseException:
             authority.revoke(grant)
             raise
+
+def withdraw_before_change(control, *, timeout=2.0):
+    """Consume the owner's private peer before dispatching a potential change.
+
+    True means this host committed withdrawal, not that a write is permitted.
+    Failure, including an uncertain response after sending, requires stopping
+    dispatch. Closing this peer also signals withdrawal to a surviving watcher.
+    The dedicated socket must have a single owner and no previous traffic.
+    """
+    if type(control) is not socket:
+        return False
+    try:
+        with control:
+            if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+                return False
+            if control.fileno() < 0 or select([control], [], [], 0)[0]:
+                return False
+            deadline = monotonic() + timeout
+            control.settimeout(timeout)
+            control.sendall(b"R")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            control.settimeout(remaining)
+            return control.recv(2) == b"K" and monotonic() <= deadline
+    except (OSError, ValueError):
+        return False
