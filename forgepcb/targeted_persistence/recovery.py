@@ -62,6 +62,12 @@ class ColdObservation:
     separately_recorded: Mapping = field(default_factory=dict)
 
 
+def cold_wire_order(getter_event):
+    """Canonical evidence order shared by the decoder and recovery consumer."""
+    return ("BUNDLE","BEFORE","SCOPE","SESSION","BRIDGE","LIVE_TREE","EXPORT_SCH","RAW_SCH",
+            "EXPORT_PCB","RAW_PCB",getter_event,"BEFORE_CLOSE","CLOSED","AFTER")
+
+
 class Refused(Exception):
     def __init__(self,status,reason,**fields):
         super().__init__(reason)
@@ -322,9 +328,7 @@ def evaluate_recovery(*, pinned_case: HeldRecovery, source_inputs: Mapping, evid
              set(decoded.separately_recorded)<={pin.getter_event} and
              not set(decoded.separately_recorded)&set(decoded.events),"COLD_WIRE_OBSERVATIONS_MISMATCH")
         events=dict(decoded.events)|dict(decoded.separately_recorded)
-        order=("BUNDLE","BEFORE","SCOPE","SESSION","BRIDGE","LIVE_TREE","EXPORT_SCH","RAW_SCH",
-               "EXPORT_PCB","RAW_PCB",pin.getter_event,
-               "BEFORE_CLOSE","CLOSED","AFTER")
+        order=cold_wire_order(pin.getter_event)
         need(word(pin.getter_event) and len(set(order))==len(order) and decoded.order==order,"COLD_WIRE_ORDER_MISMATCH")
         sess=events["SESSION"]["session"]
         used={old,prior_reopen,*pin.prior_sessions}
