@@ -1,11 +1,28 @@
 """Compose two controlled recovery directories with the offline archive contract."""
+from contextlib import ExitStack
+import ctypes as ct
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 
 from . import assembly_cut as cut, assembly_disk_source as disk, assembly_dual_archive as dual
 from . import assembly_window_contract as window, board_netlists
 
 _TRACE = "source-capture.log"
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ = 1
+_OPEN_EXISTING = 3
+_OPEN_REPARSE_POINT = 0x00200000
+
+
+class MemberHoldError(disk.DiskSourceError):
+    """A registered ordinary member could not be held by the offline launcher."""
+
+    def __init__(self, member, error):
+        super().__init__("cannot hold registered recovery member for read sharing only: " + member)
+        self.member = member
+        self.winerror = error
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,15 +63,7 @@ def _hold(operand, artifact_files, controlled_offline):
                                companions=operand.companions, controlled_offline=controlled_offline)
 
 
-def compare_offline_recovery_windows(expected, first, second, *, artifact_files, controlled_offline=False):
-    """Use a single, private capture per window for both assembly validators.
-
-    The sequence pin, two window/board registrations and common role layout
-    are supplied independently, not reconstructed from the recovery folders.
-    Both folders must be local, distinct, controlled and exclusive until this
-    call returns. Metadata fences detect observed drift; they are neither
-    writer exclusion nor authentication of a file's historic producer.
-    """
+def _preflight(expected, first, second, controlled_offline):
     disk._require(controlled_offline is True, "controlled exclusive offline recovery copies required")
     disk._require(type(expected) is dual.HeldArchiveSequence and type(first) is RecoveryWindow and
                   type(second) is RecoveryWindow, "independent sequence and two disk window registrations required")
@@ -67,9 +76,10 @@ def compare_offline_recovery_windows(expected, first, second, *, artifact_files,
                   (first.held.session, second.held.session) == (expected.first_session, expected.second_session) and
                   first.registration.session == first.held.session and second.registration.session == second.held.session,
                   "disk window roles do not match the independently held ordered sessions")
-    physical_roots = _distinct_roots(first.root, second.root)
-    left = _hold(first, artifact_files, controlled_offline)
-    right = _hold(second, artifact_files, controlled_offline)
+    return _distinct_roots(first.root, second.root)
+
+
+def _compare(expected, first, second, left, right, physical_roots):
     disk._require(_distinct_roots(left, right) == physical_roots, "recovery root identity changed during capture")
     trace = left.companions[_TRACE]
     disk._require(trace == right.companions[_TRACE], "recovery windows carry different sequence trace bytes")
@@ -85,3 +95,74 @@ def compare_offline_recovery_windows(expected, first, second, *, artifact_files,
     disk._recheck(left)
     disk._recheck(right)
     return result
+
+
+def compare_offline_recovery_windows(expected, first, second, *, artifact_files, controlled_offline=False):
+    """Compare two caller-exclusive offline copies from private byte captures.
+
+    Metadata fences detect observed drift, not writers or historic provenance.
+    This existing comparison performs no delivery or Win32 member locking.
+    """
+    roots = _preflight(expected, first, second, controlled_offline)
+    left = _hold(first, artifact_files, controlled_offline)
+    right = _hold(second, artifact_files, controlled_offline)
+    return _compare(expected, first, second, left, right, roots)
+
+
+def _lock_member(api, plan, member, stack):
+    import msvcrt
+
+    cap, _, size = plan.declared[member]
+    path, original = disk._member_path(plan.root, member, plan.snapshot[0][member], cap, size)
+    handle = api.CreateFileW(str(path), _GENERIC_READ, _FILE_SHARE_READ, None,
+                             _OPEN_EXISTING, _OPEN_REPARSE_POINT, None)
+    if not handle or handle == ct.c_void_p(-1).value:
+        raise MemberHoldError(member, ct.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        api.CloseHandle(handle)
+        raise
+    try:
+        source = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    stack.enter_context(source)
+    opened = os.fstat(source.fileno())
+    disk._plain(opened, False, member)
+    disk._require(disk._identity(opened) == disk._identity(original) and disk._shape(path.lstat()) == plan.snapshot[0][member],
+                  "recovery member identity changed during hold: " + member)
+    return source
+
+
+def deliver_offline_recovery_windows(expected, first, second, *, artifact_files, sink, controlled_offline=False):
+    """Deliver one offline report to a trusted synchronous text sink on Windows.
+
+    Acquire both directory leases and hold all registered ordinary files with
+    read-only sharing before reading either window. Read the already-held
+    handles once, then keep them and both root leases through write and flush.
+    New directory entries and streams outside the registered default streams
+    are not locked. Neither source authority nor a live grant is issued.
+    """
+    disk._require(os.name == "nt" and callable(getattr(sink, "write", None)) and callable(getattr(sink, "flush", None)),
+                  "Windows and a synchronous archive sink required")
+    from . import board_domain as domain
+
+    roots = _preflight(expected, first, second, controlled_offline)
+    ordered_roots = sorted((Path(first.root), Path(second.root)), key=lambda p: str(p).casefold())
+    with ExitStack() as stack:
+        leases = [stack.enter_context(domain.exclusive_root(path)) for path in ordered_roots]
+        plans = tuple(disk._plan_recovery(a.root, held=a.held, artifact_files=artifact_files,
+                                         companions=a.companions, controlled_offline=controlled_offline)
+                      for a in (first, second))
+        api = domain._kernel()
+        sources = {plan.root: {member: _lock_member(api, plan, member, stack) for member in sorted(plan.declared)}
+                   for plan in sorted(plans, key=lambda p: str(p.root).casefold())}
+        left, right = (disk._read_recovery(plan, sources=sources[plan.root]) for plan in plans)
+        result = _compare(expected, first, second, left, right, roots)
+        disk._require(all(lease.current() for lease in leases), "recovery root lease retired")
+        wire = json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n"
+        disk._require(sink.write(wire) == len(wire), "incomplete archive delivery")
+        sink.flush()
+        return result

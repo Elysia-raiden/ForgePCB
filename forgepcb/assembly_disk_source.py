@@ -31,6 +31,17 @@ class _Recovery:
     companions: dict[str, bytes]
 
 
+@dataclass(frozen=True, slots=True)
+class _RecoveryPlan:
+    root: Path
+    tree: dict
+    snapshot: tuple
+    declared: dict
+    member_names: tuple[str, ...]
+    artifact_names: dict[str, str]
+    companion_names: tuple[str, ...]
+
+
 class DiskSourceError(window.WindowMismatch):
     """The disk copy cannot supply the held archive with exact names and bytes."""
 
@@ -144,28 +155,37 @@ def _inventory(root, tree):
     return files, dirs
 
 
-def _read_one(root, name, record, cap, expected_sha, expected_size):
+def _member_path(root, name, record, cap, expected_size):
     path = root.joinpath(*_parts(name))
     stamp = path.lstat()
     _plain(stamp, False, name)
     _require(_shape(stamp) == record, "recovery file changed before open: " + name)
-    length = stamp.st_size
-    _require(0 < length <= cap and (expected_size is None or length == expected_size),
+    _require(0 < stamp.st_size <= cap and (expected_size is None or stamp.st_size == expected_size),
              "recovery size or byte limit mismatch: " + name)
+    return path, stamp
+
+
+def _read_open_member(source, root, name, record, cap, expected_sha, expected_size):
+    """Consume one ordinary member from its already-open read handle."""
+    path, stamp = _member_path(root, name, record, cap, expected_size)
+    opened = os.fstat(source.fileno())
+    _plain(opened, False, name)
+    # Windows stat and fstat may describe ctime differently even for one inode.
+    _require(_identity(opened) == _identity(stamp) and _shape(path.lstat()) == record and source.tell() == 0,
+             "recovery entry changed during open: " + name)
+    raw = source.read(stamp.st_size + 1)
+    _require(_shape(os.fstat(source.fileno())) == _shape(opened) and _shape(path.lstat()) == record,
+             "recovery entry changed during read: " + name)
+    _require(len(raw) == stamp.st_size and sha256(raw).hexdigest() == expected_sha, "recovery digest mismatch: " + name)
+    return raw
+
+
+def _read_one(root, name, record, cap, expected_sha, expected_size):
+    path, _ = _member_path(root, name, record, cap, expected_size)
     flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(os.open(path, flags), "rb") as source:
-        opened = os.fstat(source.fileno())
-        _plain(opened, False, name)
-        # Windows stat and fstat may describe ctime differently even for one
-        # inode. Compare like APIs for timestamps and both for handle identity.
-        _require(_identity(opened) == _identity(stamp) and _shape(path.lstat()) == record,
-                 "recovery entry changed during open: " + name)
-        raw = source.read(length + 1)
-        _require(_shape(os.fstat(source.fileno())) == _shape(opened) and _shape(path.lstat()) == record,
-                 "recovery entry changed during read: " + name)
-    _require(len(raw) == length and sha256(raw).hexdigest() == expected_sha, "recovery digest mismatch: " + name)
-    return raw
+        return _read_open_member(source, root, name, record, cap, expected_sha, expected_size)
 
 
 def _recheck(captured):
@@ -177,8 +197,8 @@ def _recheck(captured):
         raise DiskSourceError("cannot open the controlled recovery copy") from None
 
 
-def _hold_recovery(root, *, held, artifact_files, companions, controlled_offline):
-    """Capture once for one or more in-process consumers; never return a grant."""
+def _plan_recovery(root, *, held, artifact_files, companions, controlled_offline):
+    """Check the expected layout and directory identities before reading content."""
     _require(controlled_offline is True, "controlled exclusive offline recovery copy required")
     _require(type(held) is window.HeldAssemblyWindow and type(artifact_files) is tuple
              and type(held.page_order) is tuple and 0 < len(held.page_order) <= window.PAGE_LIMIT,
@@ -215,15 +235,33 @@ def _hold_recovery(root, *, held, artifact_files, companions, controlled_offline
     try:
         root = _anchor(Path(root))
         snapshot = _inventory(root, tree)
-        files = {k:_read_one(root,k,snapshot[0][k],*limits) for k,limits in declared.items()}
     except OSError:
         raise DiskSourceError("cannot open the controlled recovery copy") from None
-    captured = _Recovery(root, tree, snapshot,
-        files={k:files["saved/"+k] for k in members},
-        artifacts={k:files["artifacts/"+v] for k,v in names.items()},
-        journal=files[_JOURNAL], companions={k:files[k] for k in outside})
+    return _RecoveryPlan(root, tree, snapshot, declared, tuple(members), names, tuple(outside))
+
+
+def _read_recovery(plan, *, sources=None):
+    """Capture once, optionally from handles the trusted launcher already holds."""
+    try:
+        if sources is None:
+            files = {k:_read_one(plan.root,k,plan.snapshot[0][k],*limits) for k,limits in plan.declared.items()}
+        else:
+            _require(sources.keys()==plan.declared.keys(), "held recovery handles do not cover the plan")
+            files = {k:_read_open_member(sources[k],plan.root,k,plan.snapshot[0][k],*limits)
+                     for k,limits in plan.declared.items()}
+    except OSError:
+        raise DiskSourceError("cannot open the controlled recovery copy") from None
+    captured = _Recovery(plan.root, plan.tree, plan.snapshot,
+        files={k:files["saved/"+k] for k in plan.member_names},
+        artifacts={k:files["artifacts/"+v] for k,v in plan.artifact_names.items()},
+        journal=files[_JOURNAL], companions={k:files[k] for k in plan.companion_names})
     _recheck(captured)
     return captured
+
+
+def _hold_recovery(root, *, held, artifact_files, companions, controlled_offline):
+    return _read_recovery(_plan_recovery(root, held=held, artifact_files=artifact_files,
+                                        companions=companions, controlled_offline=controlled_offline))
 
 
 def review_offline_recovery(root, *, held, registration, artifact_files, companions=(), controlled_offline=False):
