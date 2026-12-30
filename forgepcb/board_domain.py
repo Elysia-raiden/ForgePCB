@@ -99,6 +99,7 @@ class _Lease:
         # SessionCore also calls observe during its final independent read check.
         # These are path identity samples, not a claim of filesystem atomicity.
         host = self._registry.install(ledger, replace(port, observe=observe), ticket, read)
+        host._check_root = still_bound
         self._host = host
         self._cleanup.callback(self._close_host)
         return host

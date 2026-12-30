@@ -31,6 +31,7 @@ class BoardHost:
         self._observation = observation
         self._authority = port.authority
         self._grant = grant
+        self._check_root = None
         self.closed = False
 
     def watch_page(self, scope):
@@ -73,6 +74,10 @@ class BoardHost:
             self.close()
             return {"status": "CLOSED"}
         if message == {"op": "observe"}:
+            # Directory I/O must happen before the final disclosure lock.
+            # A stale root revokes this grant, including any pending notice.
+            if self._check_root is not None and not self._check_root():
+                return {"status": "STALE"}
             delivery.enter_context(self._authority._delivery.hold(disclose=True))
             if not self._core._registered(self._ticket):
                 return {"status": "STALE"}
