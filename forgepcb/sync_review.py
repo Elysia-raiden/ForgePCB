@@ -1,5 +1,5 @@
 """Review a single Value sync using independently registered pre/post exports."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 
 from . import board_netlists, nets
@@ -45,11 +45,89 @@ def _read(export, requested):
     return report["comparison"], sides
 
 
-def review_value_sync(before, after, *, requested, uid, previous, expected, limit=8):
-    """Strict netlist delta only. A clean delta does not establish disk or replay safety."""
+def _held_export(export):
+    if type(export) is not Export:
+        raise ValueError("expected a registered export")
+    if type(export.members) is not dict or len(export.members) > 129:
+        raise ValueError("exact saved members required")
+    return replace(export, members=export.members.copy())
+
+
+def _protected_scope(uids):
+    if (type(uids) is not tuple or not 1 <= len(uids) <= 32
+            or any(type(u) is not str or not 0 < len(u) <= 160 or u.strip() != u or not u.isprintable()
+                   for u in uids) or len(set(uids)) != len(uids)):
+        raise ValueError("explicit unique protected paste UIDs required")
+    return uids
+
+
+def _compose(value, before, after, requested, roster, sides, limit):
+    # The preceding netlist reader has already verified the role-ordered inputs,
+    # their sessions and both full inventories. Use the same retained bytes here.
+    from . import saved_paste_pair
+
+    retained_uids = tuple(u for u in roster if all(u in side["components"] for side in sides))
+    if retained_uids:
+        pin = saved_paste_pair.PairPin(requested, before.registration.inventory,
+                                      after.registration.inventory, retained_uids)
+        paste = saved_paste_pair.compare(pin, before_members=before.members,
+                                        after_members=after.members, limit=limit)
+    else:
+        paste = dict(scope="pinned_saved_explicit_top_paste_contours", members=[],
+                     exact_geometry_comparison=False, causal_link="UNVERIFIED", engineering_approval=False,
+                     authorizes_write=False, authorizes_dispatch=False, authorizes_release=False)
+
+    returned = {row["uid"]: row for row in paste["members"]}
+    observed = []
+    for uid in roster:
+        if uid not in retained_uids:
+            # A saved object alone cannot fill an omitted export-role identity.
+            observed.append(dict(uid=uid, state="UNVERIFIED", reason="protected_uid_not_in_all_export_roles"))
+        elif uid in returned:
+            observed.append(returned[uid])
+        else:
+            observed.append(dict(uid=uid, state="UNVERIFIED", reason=paste.get("reason", "saved_paste_unverified"),
+                                 side=paste.get("side")))
+    counts = {k: sum(row["state"] == k for row in observed) for k in ("MATCH", "CHANGED", "UNVERIFIED")}
+    paste_state = ("CHANGED" if counts["CHANGED"] else "UNVERIFIED" if counts["UNVERIFIED"] else "MATCH")
+    paste_disposition = ("BLOCKED" if paste_state == "CHANGED" else
+                         "WITHHELD" if paste_state == "UNVERIFIED" else "REFERENCE_ONLY")
+    paste = dict(paste, state=paste_state, disposition=paste_disposition, counts=counts, members=observed,
+                 coverage="INCOMPLETE" if counts["UNVERIFIED"] else "COMPLETE", protected_uids=list(roster))
+    blockers = ["literal_export_delta"] if value["status"] == "BLOCKED" else []
+    if paste_state == "CHANGED":
+        blockers.append("selected_saved_paste_changed")
+    if counts["UNVERIFIED"]:
+        blockers.append("selected_saved_paste_unverified")
+
+    def binding(export):
+        source = export.registration
+        return dict(session=export.session, project_id=source.project_id,
+                    schematic_sha256=source.schematic_sha256, pcb_sha256=source.pcb_sha256,
+                    saved_entry_sha256=source.inventory.entry_sha256)
+
+    return dict(status="BLOCKED" if blockers else "REFERENCE_ONLY", blockers=blockers,
+                scope="literal_export_delta_and_selected_saved_paste",
+                value_review=value, paste_review=paste,
+                export_pair=dict(before=binding(before), after=binding(after)),
+                approval_binding="UNVERIFIED", causal_link="UNVERIFIED", disk_protection="UNVERIFIED",
+                unselected_saved_paste="UNVERIFIED", engineering_approval=False, authorizes_write=False,
+                authorizes_dispatch=False, authorizes_release=False)
+
+
+def review_value_sync(before, after, *, requested, uid, previous, expected, limit=8, protected_uids=None):
+    """Review netlist literals, plus saved top-paste only for an explicit UID roster.
+
+    When ``protected_uids`` is omitted, the original literal-only result is
+    preserved. Selection never establishes approval, full disk preservation or
+    causality. An unverified selected aperture is not a preservation result.
+    """
     if (not all(type(v) is str and v.strip() for v in (uid, previous, expected))
             or previous == expected or type(limit) is not int or not 0 <= limit <= 32):
         raise ValueError("invalid Value change")
+    if protected_uids is not None:
+        protected_uids = _protected_scope(protected_uids)
+        before, after = _held_export(before), _held_export(after)
     first, (sch, pcb) = _read(before, requested)
     last, (sch2, pcb2) = _read(after, requested)
     if before.registration.project_id != after.registration.project_id:
@@ -94,10 +172,13 @@ def review_value_sync(before, after, *, requested, uid, previous, expected, limi
                     samples.append(dict(uid=key, field=name, change=kind))
     if count:
         reasons.append("unrequested_properties")
-    return dict(status="BLOCKED" if reasons else "REFERENCE_ONLY", reasons=reasons,
-                scope="literal_export_delta_only",
-                requested_change=dict(uid=uid, previous=previous, expected=expected),
-                approval_binding="UNVERIFIED", causal_link="UNVERIFIED",
-                target_value_matched=matched, unexpected_property_count=count,
-                sample=samples, omitted=count-len(samples), disk_protection="UNVERIFIED",
-                engineering_approval=False, authorizes_write=False, authorizes_release=False)
+    value = dict(status="BLOCKED" if reasons else "REFERENCE_ONLY", reasons=reasons,
+                 scope="literal_export_delta_only",
+                 requested_change=dict(uid=uid, previous=previous, expected=expected),
+                 approval_binding="UNVERIFIED", causal_link="UNVERIFIED",
+                 target_value_matched=matched, unexpected_property_count=count,
+                 sample=samples, omitted=count-len(samples), disk_protection="UNVERIFIED",
+                 engineering_approval=False, authorizes_write=False, authorizes_release=False)
+    if protected_uids is None:
+        return value
+    return _compose(value, before, after, requested, protected_uids, (sch, pcb, sch2, pcb2), limit)
