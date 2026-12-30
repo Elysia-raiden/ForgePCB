@@ -56,6 +56,30 @@ class _Lease:
         self._registry = None
         self._host = None
 
+    def hold_member(self, path):
+        """Pin an owner-selected ordinary member until after host cleanup.
+
+        The installer verifies the opened identity against its selected file.
+        Keep a separate shared-read handle so reads still check path identity.
+        """
+        import msvcrt
+
+        path = Path(path)
+        if (self._registry is not None or not self.current()
+                or not path.is_relative_to(self._path) or ".." in path.parts):
+            raise OSError("invalid member reservation")
+        # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT
+        handle = self._api.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+        if handle == ct.c_void_p(-1).value:
+            raise ct.WinError(ct.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            self._api.CloseHandle(handle)
+            raise
+        self._cleanup.callback(os.close, fd)
+        return os.fstat(fd)
+
     def issue(self, registry, authority, operator, ttl=30):
         """Called synchronously by the installer, before exposing any ticket."""
         from .board_control import BoardReadRoot

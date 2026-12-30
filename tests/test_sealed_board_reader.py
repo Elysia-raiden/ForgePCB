@@ -329,7 +329,11 @@ class SealedBoardReaderTests(TestCase):
             self.assertEqual([x["status"] for x in replies],["REGISTERED","STALE","STALE","CLOSED"])
 
     def test_replacement_with_same_bytes_and_mtime_retires_grant(self):
-        self.assert_observed_drift_revokes(False)
+        # Fault-inject a lost OS guard to exercise the independent identity
+        # check: real Windows sharing normally prevents this replacement.
+        from forgepcb.board_domain import _Lease
+        with patch.object(_Lease, "hold_member", lambda _, path: path.stat()):
+            self.assert_observed_drift_revokes(False)
 
     def test_hardlink_added_during_real_fd_read_retires_grant(self):
         self.assert_observed_drift_revokes(True)

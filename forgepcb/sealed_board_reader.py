@@ -105,6 +105,13 @@ class HeldReader:
                 verify_snapshot()
                 return members
 
+            # Acquire every guard before consuming any bytes or issuing a grant.
+            for name,(size,_) in self._inventory.items():
+                file,before = sample(name,size)
+                opened = lease.hold_member(file)
+                need(before == pinned[name] and _leaf_stamp(opened,size) == before[1],
+                     "held directory member changed at reservation")
+            verify_snapshot()
             read_members()
             def valid():
                 try:
