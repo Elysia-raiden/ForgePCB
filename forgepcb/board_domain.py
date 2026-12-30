@@ -4,6 +4,7 @@ This does not prevent other applications from editing members of the directory.
 No marker file is written into the project. Observe the cut independently.
 """
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 import ctypes as ct
 import os
 from pathlib import Path
@@ -70,7 +71,34 @@ class _Lease:
     def install(self, ledger, port, ticket, capture):
         if self._registry is None or self._host is not None or not self.current():
             raise ValueError("pending board registration required")
-        host = self._registry.install(ledger, port, ticket, capture)
+        from .session_core import OwnerPort
+        if type(port) is not OwnerPort or not callable(capture):
+            raise ValueError("invalid owner reader")
+
+        def still_bound():
+            if self.current():
+                return True
+            self._registry.revoke()
+            return False
+
+        def observe(link):
+            if not still_bound():
+                return None
+            cut = port.observe(link)
+            return cut if still_bound() else None
+
+        def read(link, request):
+            if not still_bound():
+                return None
+            try:
+                result = capture(link, request)
+            finally:
+                valid = still_bound()
+            return result if valid else None
+
+        # SessionCore also calls observe during its final independent read check.
+        # These are path identity samples, not a claim of filesystem atomicity.
+        host = self._registry.install(ledger, replace(port, observe=observe), ticket, read)
         self._host = host
         self._cleanup.callback(self._close_host)
         return host
