@@ -90,7 +90,7 @@ class _OwnerWatch:
     def request(self):
         """Only one in-flight read; a lost reply must be reported via observe(None)."""
         from secrets import token_hex
-        with self._mutex:
+        with self._authority._delivery.hold(), self._mutex:
             if self._pending is not None or self._state.outcome is not Outcome.NO_OBSERVED_CHANGE:
                 return None
             with self._authority._lock:
@@ -102,7 +102,7 @@ class _OwnerWatch:
     def receive(self, link, session, raw):
         """Consume one actual owner-pipe response. Any correlation gap revokes."""
         from .live_page_sample import from_capture
-        with self._mutex:
+        with self._authority._delivery.hold(), self._mutex:
             nonce = self._pending
             pin = self._state.baseline.pin
             if type(nonce) is not str or link is not pin.link:
@@ -114,7 +114,7 @@ class _OwnerWatch:
             sample = from_capture(raw, expected=self._scope, session=session, capture_id=nonce)
         except (ValueError, TypeError, RecursionError):
             sample = None
-        with self._mutex:
+        with self._authority._delivery.hold(), self._mutex:
             if self._pending is not parsing:
                 return self._apply(None)
             self._pending = None
@@ -124,7 +124,7 @@ class _OwnerWatch:
 
     def observe(self, checked_read):
         """Trusted adapter only. Do not substitute a sample for a pending pipe response."""
-        with self._mutex:
+        with self._authority._delivery.hold(), self._mutex:
             if self._pending is not None:
                 self._pending = None
                 checked_read = None

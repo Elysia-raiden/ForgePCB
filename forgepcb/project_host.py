@@ -1171,6 +1171,17 @@ def add_parser(commands):
 
 def serve(host, source, sink):
     """No filesystem or write parameters are accepted on the request channel."""
+    from .board_host import BoardHost
+
+    if type(host) is BoardHost:
+        try:
+            return _serve(host, source, sink, board=True)
+        finally:
+            host.close()
+    return _serve(host, source, sink, board=False)
+
+
+def _serve(host, source, sink, *, board):
     for line in source:
         with ExitStack() as delivery:
             pose = fragment = None
@@ -1179,7 +1190,9 @@ def serve(host, source, sink):
                 if (isinstance(host, ProjectHost) and type(message) is dict
                         and message.get("op") == "endpoint-pose-recheck"):
                     pose = host._endpoint_pose_recheck
-                if (type(host) is LogicalHost and not host.closed and type(message) is dict
+                if board:
+                    result = host.deliver(message, delivery)
+                elif (type(host) is LogicalHost and not host.closed and type(message) is dict
                         and message.get("op") == "operation-receipt"):
                     result = host._receipt(message, delivery)
                 elif (type(host) is LogicalHost and not host.closed and type(message) is dict

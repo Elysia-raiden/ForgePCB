@@ -1,4 +1,5 @@
 """A two-sample owner pipe without revision authority. Never issues a grant."""
+from contextlib import nullcontext
 from hashlib import sha256
 from secrets import token_hex
 from threading import Lock
@@ -22,17 +23,36 @@ class PageObservation:
         self._pending = None
         self._closed = False
         self._last_nonce = None
+        self._veto = None
+
+    def _guard(self):
+        veto = self._veto
+        return nullcontext() if veto is None else veto[0]._delivery.hold()
+
+    def _retire(self):
+        # The owner installs a negative-only binding before either request.
+        if self._veto is not None:
+            authority, grant = self._veto
+            authority.revoke(grant)
+            self._veto = None
+        self._pending = None
+        self._closed = True
 
     def request(self):
-        with self._lock:
+        with self._guard(), self._lock:
             if self._closed or self._pending is not None:
                 return None
             seq = 1 if self._state is None else 2
             # Keep the stream retired if constructing this challenge fails.
             self._closed = True
-            nonce = token_hex(16)
+            try:
+                nonce = token_hex(16)
+            except Exception:
+                self._retire()
+                raise
             if (type(nonce) is not str or len(nonce) != 32 or nonce == self._last_nonce
                     or any(c not in "0123456789abcdef" for c in nonce)):
+                self._retire()
                 return None
             command = dict(seq=seq, nonce=nonce, session=self._scope.session)
             self._last_nonce = nonce
@@ -41,17 +61,15 @@ class PageObservation:
             return command
 
     def close(self):
-        with self._lock:
-            self._pending = None
-            self._closed = True
+        with self._guard(), self._lock:
+            self._retire()
 
     def receive(self, link, header, raw):
         """Consume a complete length-delimited frame, or retire on any mismatch."""
-        with self._lock:
+        with self._guard(), self._lock:
             pending = self._pending
             if self._closed or type(pending) is not tuple or link is not self._pin.link:
-                self._closed = True
-                self._pending = None
+                self._retire()
                 return Outcome.MISSING_SAMPLE
             seq, nonce = pending
             parsing = self._pending = object()
@@ -70,12 +88,13 @@ class PageObservation:
                     read = CheckedRead(self._pin, seq, sample)
         except (LookupError, TypeError, ValueError, RecursionError, OverflowError):
             pass
-        with self._lock:
+        with self._guard(), self._lock:
             if self._pending is not parsing or read is None:
-                self._closed = True
-                self._pending = None
+                self._retire()
                 return Outcome.MISSING_SAMPLE
             self._pending = None
             self._state = VetoState.start(read) if seq == 1 else self._state.apply(read)
             self._closed = seq == 2
+            if self._state.outcome is not Outcome.NO_OBSERVED_CHANGE:
+                self._retire()
             return self._state.outcome

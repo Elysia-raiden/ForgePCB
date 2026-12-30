@@ -60,6 +60,8 @@ class OwnerPort:
 class Authority:
     """In-process owner only. Advancing the observed cut invalidates all grants."""
     def __init__(self):
+        from .logical_candidate_review import DisclosureGate
+        self._delivery = DisclosureGate()
         self._lock = RLock()
         self._cut = None
         self._baseline = None
@@ -68,7 +70,7 @@ class Authority:
         self._grants = {}
 
     def advance(self, cut):
-        with self._lock:
+        with self._delivery.hold(), self._lock:
             self._baseline = None
             self._grants.clear()
             self._cut = None
@@ -160,7 +162,7 @@ class Authority:
     def revoke(self, grant):
         if type(grant) is not object:
             return False
-        with self._lock:
+        with self._delivery.hold(), self._lock:
             return self._grants.pop(grant, None) is not None
 
     def _read(self, b):
@@ -387,7 +389,14 @@ class SessionCore:
                 and self._port.authority._read(b)
                 and guard())
 
-    def take(self, ticket, notice):
+    def _registered(self, ticket):
+        """Local registration check only, under the caller's disclosure gate."""
+        with self._port.authority._lock, self._mutex:
+            b = self._binding
+            return (not self._closed and b is not None and b.ticket is ticket
+                    and b.issued <= self._now() < b.expires and self._port.authority._read(b))
+
+    def take(self, ticket, notice, *, delivery=None):
         """Consume one matching marker with a fresh Cut and independent live permission."""
         started = self._begin(ticket, consume=True)
         if started is None:
@@ -397,6 +406,8 @@ class SessionCore:
         success = False
         try:
             if notice is expected and self._live(b, guard):
+                if delivery is not None:
+                    delivery.enter_context(self._port.authority._delivery.hold(disclose=True))
                 with self._port.authority._lock, self._mutex:
                     if self._commit_allowed(b, guard):
                         success = True
@@ -411,7 +422,7 @@ class SessionCore:
         return None
 
     def retire(self, ticket):
-        with self._mutex:
+        with self._port.authority._delivery.hold(), self._mutex:
             if self._binding is None or self._binding.ticket is not ticket:
                 return False
             self._drop()
@@ -432,19 +443,20 @@ class SessionCore:
         except Exception:
             return WriteResult.UNAPPROVED
         # A cached preflight result cannot consume a grant or retire any read.
-        with self._port.authority._lock, self._mutex:
-            if self._closed or self._writing:
-                return WriteResult.BUSY
-            if type(grant) is not object or self._port.authority._active(grant) != intent:
-                return WriteResult.UNAPPROVED
-            if not self._ledger._use_write(self._owner, grant):
-                return WriteResult.UNAPPROVED
-            self._write_barrier = True
-            self._drop()  # all pending values revoked before an approved write can run
-            if self._turn is not None:
-                return WriteResult.DRAINING  # never queues the side effect; subsequent attempt needs fresh approval
-            turn = self._turn = object()
-            self._writing = True
+        with self._port.authority._delivery.hold():
+            with self._port.authority._lock, self._mutex:
+                if self._closed or self._writing:
+                    return WriteResult.BUSY
+                if type(grant) is not object or self._port.authority._active(grant) != intent:
+                    return WriteResult.UNAPPROVED
+                if not self._ledger._use_write(self._owner, grant):
+                    return WriteResult.UNAPPROVED
+                self._write_barrier = True
+                self._drop()  # all pending values revoked before an approved write can run
+                if self._turn is not None:
+                    return WriteResult.DRAINING  # never queues the side effect; subsequent attempt needs fresh approval
+                turn = self._turn = object()
+                self._writing = True
         try:
             if self._port.allow_write(grant, intent) is not True:
                 return WriteResult.UNAPPROVED
@@ -478,7 +490,7 @@ class SessionCore:
             self._finish(turn)
 
     def close(self):
-        with self._mutex:
+        with self._port.authority._delivery.hold(), self._mutex:
             self._closed = True
             self._drop()
             if self._turn is not None:
