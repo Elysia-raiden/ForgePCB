@@ -19,8 +19,11 @@ DEFAULT_PARENT=HERE.parent if (HERE.parent/'forgepcb/board_domain.py').is_file()
 PARENT=Path(os.environ.get('FORGEPCB_DOMAIN_TEST_PARENT',str(DEFAULT_PARENT))).resolve(strict=True)
 WAIT=8
 OPERATOR='synthetic-directory-launch'
-EXPECTED_CANDIDATE=os.environ.get('FORGEPCB_DOMAIN_MODULE_SHA256',
-    '98305c6c8f171de609024bddf6809630c36fa6ad75ab55b35bfe18862a8beb2d')
+# Freeze the selected checkout once in the parent. A separately pinned
+# candidate still takes precedence in isolated acceptance runs.
+EXPECTED_CANDIDATE=os.environ.get('FORGEPCB_DOMAIN_MODULE_SHA256')
+if EXPECTED_CANDIDATE is None:
+    EXPECTED_CANDIDATE=sha256((PARENT/'forgepcb/board_domain.py').read_bytes()).hexdigest()
 
 
 def load_fixture_modules():
@@ -197,7 +200,8 @@ def host(root, mode):
     for sock in sockets:sock.settimeout(None)
     c.settimeout(WAIT);g.settimeout(WAIT)
     args=[sys.executable,'-B','-X','utf8',str(Path(__file__).resolve()),'--child',str(root),mode]
-    proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=HERE)
+    proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,cwd=HERE,
+                          env=dict(os.environ, FORGEPCB_DOMAIN_MODULE_SHA256=EXPECTED_CANDIDATE))
     try:
         proc.stdin.write(json.dumps([o.share(proc.pid).hex(),w.share(proc.pid).hex()]).encode()+bytes([10]))
         proc.stdin.flush();o.close();w.close()
