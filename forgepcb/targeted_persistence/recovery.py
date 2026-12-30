@@ -44,6 +44,17 @@ class Evidence:
     cold_summary: bytes | None
     cold_wire: bytes | None
     cold_result: bytes | None
+    cold_stdin_manifest: bytes | None = None
+
+
+@dataclass(frozen=True)
+class HeldR3Path:
+    """Independently held initial request and exact raw CLI/packet provenance."""
+    expected_path: str
+    open_argv: tuple[str,...]
+    stdin_manifest_sha256: str
+    open_stdout_sha256: str
+    close_stdout_sha256: str
 
 
 @dataclass(frozen=True)
@@ -188,9 +199,65 @@ def registered_entry(plan, members, entry):
     matching={member for member in members
               if opened.parts[-len(PurePosixPath(member).parts):]==PurePosixPath(member).parts}
     need(matching=={entry} and plan.get("entry",entry)==entry,"UNBOUND_COLD_ENTRY_MEMBER")
+    return runtime
 
 
-def scope_get(doc,held_target,plan,session,pre_pcb,field):
+def _r3_receipts(prepare,saved,result,packet,pin,path_pin,pre_idx):
+    expected=path_pin.expected_path
+    request=path_pin.open_argv
+    shape=PurePosixPath(expected) if word(expected) else None
+    need(shape is not None and shape.is_absolute() and not expected.startswith("//") and
+         shape.as_posix()==expected and "\\" not in expected and ".." not in shape.parts and
+         type(request) is tuple and request==("open","--path",expected,"--headless","false","--mode","offline") and
+         prepare["expected_open"]==packet["open_argv"]==list(request),"R3_HELD_OPEN_REQUEST_MISMATCH")
+    want={"project/"+k:v for k,v in pre_idx.items()}
+    packed=inventory(packet["entries"])
+    probe=packed.pop("probe.py",None)
+    need(set(want)==set(packed) and packed==want and probe is not None and
+         probe[0]==prepare["probe_sha256"]==result["probe_sha256"] and
+         inventory(prepare["expected_entries"])==inventory(packet["entries"]) and
+         digest(packet["stdin_sha256"]) and packet["stdin_sha256"]==result["stdin_sha256"] and
+         result["exact_stdin_manifest_reproduced"] is True,"R3_STDIN_MANIFEST_MISMATCH")
+    need(prepare["restoration_sha256"]==result["restoration_sha256"]==pin.restored_witness_sha256 and
+         prepare["nonce"]==pin.cold_nonce and result["wire_sha256"]==saved["raw_sha256"]==pin.cold_wire_sha256 and
+         result["status"]=="INDEPENDENT_OFFLINE_PATH_AND_RECOVERY_MATCH" and
+         result["started_editor_in_verifier"] is False,
+         "COLD_CLONE_LINEAGE_MISMATCH")
+
+
+def _matching_props(doc,uid):
+    components=doc.get("components")
+    if not isinstance(uid,str) or not uid or not isinstance(components,dict):
+        return []
+    return [p for r in components.values() if isinstance(r,dict) and
+            isinstance(p:=r.get("props"),dict) and p.get("Unique ID")==uid]
+
+
+def _target_value_pair(documents,uid):
+    """Only compare original native Value strings on the held UID."""
+    sides={}
+    for role in ("SCH","PCB"):
+        rows=_matching_props(documents[role],uid)
+        literal=None
+        if not rows:
+            status="UID_NOT_FOUND"
+        elif len(rows)!=1:
+            status="UID_NOT_UNIQUE"
+        elif "Value" not in rows[0]:
+            status="VALUE_NOT_RECORDED"
+        elif not isinstance(rows[0]["Value"],str) or not rows[0]["Value"].strip():
+            status="VALUE_NOT_NONEMPTY_TEXT"
+        else:
+            status="OBSERVED"
+            literal=rows[0]["Value"]
+        sides[role]={"status":status,"literal":literal}
+    status="UNVERIFIED"
+    if all(v["status"]=="OBSERVED" for v in sides.values()):
+        status="MATCH" if sides["SCH"]["literal"]==sides["PCB"]["literal"] else "DIFFERENT"
+    return {"status":status,"sides":sides}
+
+
+def scope_get(doc,held_target,plan,session,original_pcb_doc,field):
     result=doc["getter"]
     scope=plan["document_scope"]
     focus={"active":scope["pcb"],"project":plan["expected_runtime_token"],"board":scope["board"],
@@ -201,9 +268,7 @@ def scope_get(doc,held_target,plan,session,pre_pcb,field):
          "GETTER_SCOPE_MISMATCH")
     need(result["value"]=={"kind":"string","literal":held_target["from"],"present":True},"GETTER_VALUE_NOT_PRE")
     if field is not None:
-        parsed=enc(pre_pcb)
-        rows=[c["props"] for c in parsed["components"].values()
-              if c["props"]["Unique ID"]==held_target["uid"]]
+        rows=_matching_props(original_pcb_doc,held_target["uid"])
         need(len(rows)==1,"GETTER_ORIGINAL_TARGET_NOT_UNIQUE")
         expect=rows[0].get(field)
         need(isinstance(expect,str) and result["supplier_id"]=={"kind":"string","literal":expect},
@@ -215,7 +280,8 @@ def scope_get(doc,held_target,plan,session,pre_pcb,field):
 def evaluate_recovery(*, pinned_case: HeldRecovery, source_inputs: Mapping, evidence: Evidence,
                       pre_read: Callable[[str],ReadFile | None], restored_read: Callable[[str],ReadFile | None],
                       clone_read: Callable[[str],ReadFile | None],
-                      decode_cold: Callable[[bytes],ColdObservation]) -> dict:
+                      decode_cold: Callable[[bytes],ColdObservation] | None = None,
+                      r3_path: HeldR3Path | None = None, getter_separately_recorded: bool = False) -> dict:
     """Reuse targeted persistence; consume independent receipts and original held bytes.
 
     decode_cold checks the original wire and retained raw exports; file readers
@@ -302,16 +368,25 @@ def evaluate_recovery(*, pinned_case: HeldRecovery, source_inputs: Mapping, evid
         accept(dict(members=len(rf),changed_replaced=sorted(wrong),protected_unchanged=sorted(set(rf)-wrong)))
 
         stage="new_cold_open"
-        registered_entry(plan,pre_idx,pin.entry)
+        runtime_entry=registered_entry(plan,pre_idx,pin.entry)
         prepare=pinned(evidence.cold_preflight,pin.cold_preflight_sha256,"cold_preflight")
         saved=pinned(evidence.cold_summary,pin.cold_summary_sha256,"cold_summary")
         result=pinned(evidence.cold_result,pin.cold_result_sha256,"cold_result")
         wire=pinned(evidence.cold_wire,pin.cold_wire_sha256,"cold_wire",json_body=False)
-        need(prepare.get("status")=="PREPARED_NO_EDA" and
-             prepare["source_restored_receipt_sha256"]==pin.restored_witness_sha256 and
-             prepare["source_post_seed_receipt_sha256"]==pin.seeded_witness_sha256 and
-             prepare["nonce"]==pin.cold_nonce and saved["raw_sha256"]==pin.cold_wire_sha256 and
-             result["frozen_restore_witness"]==pin.restored_witness_sha256,"COLD_CLONE_LINEAGE_MISMATCH")
+        need(prepare.get("status")=="PREPARED_NO_EDA","COLD_CLONE_LINEAGE_MISMATCH")
+        if r3_path is not None:
+            need(type(r3_path) is HeldR3Path and decode_cold is None,"R3_INDEPENDENT_PATH_PIN_REQUIRED")
+            # The successful source persistence already consumed the independent
+            # runtime entry. A different root cannot be introduced by R3 packets.
+            need(r3_path.expected_path==runtime_entry,"R3_RUNTIME_ENTRY_MISMATCH")
+            packet=pinned(evidence.cold_stdin_manifest,r3_path.stdin_manifest_sha256,"cold_stdin_manifest")
+            _r3_receipts(prepare,saved,result,packet,pin,r3_path,pre_idx)
+        else:
+            need(callable(decode_cold),"COLD_WIRE_READER_UNAVAILABLE")
+            need(prepare["source_restored_receipt_sha256"]==pin.restored_witness_sha256 and
+                 prepare["source_post_seed_receipt_sha256"]==pin.seeded_witness_sha256 and
+                 prepare["nonce"]==pin.cold_nonce and saved["raw_sha256"]==pin.cold_wire_sha256 and
+                 result["frozen_restore_witness"]==pin.restored_witness_sha256,"COLD_CLONE_LINEAGE_MISMATCH")
         clone=prepare["clone"]
         origin=prepare["source_before"]["restored"]
         need(inventory(clone)==inventory(origin)==pre_idx and
@@ -321,7 +396,13 @@ def evaluate_recovery(*, pinned_case: HeldRecovery, source_inputs: Mapping, evid
         for name,row in sorted(clone.items()):
             physical(clone_read,name,row,"COLD_CLONE")
         try:
-            decoded=decode_cold(wire)
+            if r3_path is None:
+                decoded=decode_cold(wire)
+            else:
+                from .restore_wire import decode_r3_cold_wire
+                decoded=decode_r3_cold_wire(wire,path_pin=r3_path,session=pin.cold_session,
+                    receiver_cli_sha256=result["raw_cli_sha256"],getter_event=pin.getter_event,
+                    getter_separately_recorded=getter_separately_recorded)
         except OSError:
             hold("COLD_WIRE_READER_UNAVAILABLE")
         need(isinstance(decoded,ColdObservation) and decoded.events==saved["observations"] and
@@ -353,17 +434,22 @@ def evaluate_recovery(*, pinned_case: HeldRecovery, source_inputs: Mapping, evid
         need(tree["ready"] is True and {r["uuid"] for r in tree["pcbs"]}=={s["pcb"],pin.excluded_pcb} and
              {r["uuid"] for r in tree["pages"] if r["parent"]==s["sch"]}==set(scope["v1_pages"]),
              "COLD_TREE_MISMATCH")
+        documents={}
         for heading in ("SCH","PCB"):
             exp=events["EXPORT_"+heading]
             bits=decoded.native.get(heading)
             if bits is None:
                 hold("MISSING_COLD_NATIVE_BYTES",role=heading)
             need(type(bits) is bytes and exp["session"]==sess and (len(bits),sha(bits))==(exp["size"],exp["sha256"])
-                 and bits==wires["PRE_"+heading] and enc(bits)["projectId"]==plan["expected_runtime_token"],
+                 and bits==wires["PRE_"+heading],
                  "COLD_EXPORT_NOT_ORIGINAL_PRE",role=heading)
-        need(result.get("getter",{}).get("receipt")==events[pin.getter_event],"COLD_GETTER_RECEIPT_MISMATCH")
-        getter=scope_get(events[pin.getter_event],source_inputs["ticket"]["targeted_ack_policy"]["target"],
-                         plan,sess,wires["PRE_PCB"],pin.getter_field)
+            documents[heading]=enc(bits)
+            need(documents[heading]["projectId"]==plan["expected_runtime_token"],
+                 "COLD_EXPORT_NOT_ORIGINAL_PRE",role=heading)
+        getter_receipt="readonly_getter" if r3_path is not None else "getter"
+        need(result.get(getter_receipt,{}).get("receipt")==events[pin.getter_event],"COLD_GETTER_RECEIPT_MISMATCH")
+        held_target=source_inputs["ticket"]["targeted_ack_policy"]["target"]
+        getter=scope_get(events[pin.getter_event],held_target,plan,sess,documents["PCB"],pin.getter_field)
         guard=events["BEFORE"]
         close=events["AFTER"]["files"]
         need(inventory(guard)==inventory(events["BEFORE_CLOSE"])==inventory(close)==pre_idx and
@@ -373,11 +459,20 @@ def evaluate_recovery(*, pinned_case: HeldRecovery, source_inputs: Mapping, evid
         final=set(p for p in guard if guard[p]["mtime_ns"]!=close[p]["mtime_ns"])
         need((needs|final)<={pin.entry} and final==set(events["AFTER"]["mtime_changed"]),
              "COLD_PROTECTED_TIMESTAMP_MOVED")
-        need(saved["exit_code"]==result["slot_exit"]==0 and
-             all(result.get(k) is True for k in ("host_clone_unchanged","host_sources_unchanged","ordinary_slot_removed")) and
-             result["session"]["session"]==sess,"COLD_CLEANUP_NOT_WITNESSED")
-        accept(dict(session=sess,both_original_PRE_enet_equal=True,normal_close=True,checked_member_count=len(pre_idx),
-                    source_is_registered_restored_root=True,getter=getter))
+        if r3_path is not None:
+            need(type(saved["slot_exit"]) is int and saved["slot_exit"]==0 and result["session"]==sess and
+                 result["host_inputs_and_clones_unchanged"] is True and
+                 result["normal_close_and_slot_released"] is True,"COLD_CLEANUP_NOT_WITNESSED")
+        else:
+            need(saved["exit_code"]==result["slot_exit"]==0 and
+                 all(result.get(k) is True for k in ("host_clone_unchanged","host_sources_unchanged","ordinary_slot_removed")) and
+                 result["session"]["session"]==sess,"COLD_CLEANUP_NOT_WITNESSED")
+        proof=dict(session=sess,both_original_PRE_enet_equal=True,normal_close=True,checked_member_count=len(pre_idx),
+                   source_is_registered_restored_root=True,getter=getter,
+                   target_native_value_agreement=_target_value_pair(documents,held_target["uid"]))
+        if r3_path is not None:
+            proof["opened_path_verified"]=True
+        accept(proof)
 
     except Refused as exc:
         stages[stage]={"status":exc.status,"reason":exc.reason}

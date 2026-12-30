@@ -1,4 +1,6 @@
 """Application readout for an offline recovery check; no result-dict intake."""
+import re
+
 from . import recovery
 from .restore_wire import decode_cold_wire
 
@@ -24,12 +26,26 @@ _ISSUES = {
     "COLD_WIRE_ORDER_MISMATCH": "Cold capture is missing events or out of order",
     "COLD_WIRE_JSON_INVALID": "Cold capture contains malformed or duplicate fields",
     "COLD_EXPORT_NOT_ORIGINAL_PRE": "A native readback does not match the original pre-write export",
+    "R3_HELD_OPEN_REQUEST_MISMATCH": "The recorded open request differs from the independently held request",
+    "R3_RUNTIME_ENTRY_MISMATCH": "The cold-open path does not match the full independently held project entry",
+    "R3_HELD_CLI_REPLY_MISMATCH": "The open or close reply differs from the independently held original",
+    "R3_OPENED_PATH_MISMATCH": "The original open reply does not confirm the independently held path",
+    "R3_OPENED_SESSION_MISMATCH": "The original open reply does not identify the new cold session",
+    "R3_CLOSED_SESSION_MISMATCH": "The original close reply does not identify the new cold session",
+    "R3_STDIN_MANIFEST_MISMATCH": "The actual input packet does not match the held restored project",
 }
 _PATH_LABEL = {
     "NOT_ASSESSED": "No accepted new cold-open capture to assess for an opened.path receipt.",
     "NOT_RECORDED": "The accepted historical cold capture did not record opened.path.",
     "PRESENT_UNVERIFIED": "A path field was recorded but this check does not attest the opened path.",
+    "VERIFIED": "The original CLI open and close replies confirm the independently held path and new cold session.",
 }
+# Display ordinary engineering literals only. Native Value is otherwise
+# arbitrary project text and could contain a local path or private identifier.
+_ENGINEERING_VALUE = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"(?: ?[fpnuµμmkKMGT]?(?:Ω|Ω|ohm|F|H|Hz|V|A|W|s)|[fpnuµμmkKMGT])?"
+)
 
 
 def _paths(session):
@@ -40,8 +56,29 @@ def _paths(session):
     return "PRESENT_UNVERIFIED" if any(isinstance(v, str) and v.strip() for v in supplied) else "NOT_RECORDED"
 
 
+def _native_readback(cold):
+    exact = cold.get("both_original_PRE_enet_equal") is True
+    pair = cold.get("target_native_value_agreement") if exact else None
+    exact_state = "MATCH" if exact else "NOT_ASSESSED"
+    state = pair["status"] if pair is not None else ("UNVERIFIED" if exact else "NOT_ASSESSED")
+    sides = {}
+    for role in ("SCH", "PCB"):
+        found = pair["sides"][role] if pair is not None else {"status":state,"literal":None}
+        literal = found["literal"]
+        display = literal is not None and len(literal) <= 32 and _ENGINEERING_VALUE.fullmatch(literal) is not None
+        sides[role] = {"status":found["status"],"literal":literal if display else None,
+                       "literal_withheld":literal is not None and not display}
+    return {
+        "same_role_original_pre_bytes": {"SCH":exact_state,"PCB":exact_state},
+        "target_native_value_agreement": {
+            "status":state,"sides":sides,"comparison":"exact_native_value_text_for_same_held_uid",
+            "note":"Each readback may match its own original while schematic and PCB native values differ.",
+        },
+    }
+
+
 def report_offline_recovery(*, pinned_case, source_inputs, evidence, pre_read, restored_read, clone_read,
-                            getter_separately_recorded=False):
+                            getter_separately_recorded=False, r3_path=None):
     """Revalidate held originals and return a fixed-schema, non-authorizing report.
 
     The caller still owns the independent pins and stable read-only access to
@@ -57,10 +94,11 @@ def report_offline_recovery(*, pinned_case, source_inputs, evidence, pre_read, r
         path_state = _paths(observed.events["SESSION"])
         return observed
 
-    result = recovery.evaluate_recovery(
-        pinned_case=pinned_case, source_inputs=source_inputs, evidence=evidence, pre_read=pre_read,
-        restored_read=restored_read, clone_read=clone_read, decode_cold=decode,
-    )
+    profile = {"decode_cold": decode} if r3_path is None else {
+        "r3_path": r3_path, "getter_separately_recorded": getter_separately_recorded,
+    }
+    result = recovery.evaluate_recovery(pinned_case=pinned_case, source_inputs=source_inputs, evidence=evidence,
+        pre_read=pre_read, restored_read=restored_read, clone_read=clone_read, **profile)
     stages = []
     for stage in recovery.STAGES:
         row = result["stages"][stage]
@@ -79,6 +117,8 @@ def report_offline_recovery(*, pinned_case, source_inputs, evidence, pre_read, r
         strict = "NOT_ASSESSED"
     if stages[-1]["status"] != "PASS":
         path_state = "NOT_ASSESSED"
+    elif r3_path is not None and result["facts"]["new_cold_open"].get("opened_path_verified") is True:
+        path_state = "VERIFIED"
     return {
         "schema": "forgepcb.offline_recovery_report.v1",
         "scope": "recorded_evidence_only",
@@ -89,6 +129,8 @@ def report_offline_recovery(*, pinned_case, source_inputs, evidence, pre_read, r
             "status": strict,
             "note": "The original write is judged separately; recovery does not reverse this result.",
         },
+        "native_readback": _native_readback(result["facts"].get("new_cold_open", {})
+                                             if stages[-1]["status"] == "PASS" else {}),
         "cold_open_path_receipt": {"status": path_state, "note": _PATH_LABEL[path_state]},
         "authorization": {
             "site_session": False,
