@@ -361,6 +361,35 @@ def _dual_pin_locations(report, left, right):
     return tuple(locations)
 
 
+def _duplicate_designator_diagnostic(source, cause):
+    """Only the two records at the first actual name collision in the reached parse."""
+    if cause is None:
+        return None
+    file = _located_label(source.location, limit=230)
+    designator = _located_label(cause.designator)
+    if file is None or designator is None:
+        return None
+    operands = []
+    for key, uid, repeated_uid in (cause.first, cause.repeated):
+        operand = dict(observed_uid=_located_label(uid))
+        if repeated_uid:
+            operand["reason"] = "duplicate_uid_in_visited_prefix"
+        else:
+            # This locates the physical row, never a globally unique UID.
+            # No later records or unvisited roles were consulted.
+            pointer = (_located_label(_pointer("components", key, "props", "Designator"), limit=230)
+                       if type(key) is str and operand["observed_uid"] is not None else None)
+            if pointer is None:
+                operand["reason"] = "raw_pointer_outside_diagnostic_scope"
+            else:
+                operand["location"] = pointer
+        operands.append(operand)
+    return dict(scope="retained_original_first_duplicate_designator_only",
+                role="schematic_netlist" if source.role == "SCHEMATIC" else "pcb_netlist",
+                file=file, sha256=source.expected_sha256, designator=designator, state="UNVERIFIED",
+                uid_uniqueness="not_verified_outside_visited_prefix", operands=tuple(operands))
+
+
 def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators, dual_pin_locations=False):
     if supplied is None:
         return dict(state="UNVERIFIED", reason="independent_dual_netlists_missing")
@@ -380,7 +409,18 @@ def _dual_netlists(snapshot, files, supplied, endpoint, *, located_designators, 
             return dict(state="UNVERIFIED", reason="netlist_project_unverified")
         if left == right:
             return dict(state="UNVERIFIED", reason="netlist_sources_not_distinct")
-        schematic, pcb = nets.parse(left), nets.parse(right)
+        visited = a
+        try:
+            schematic = nets.parse(left)
+            visited = b
+            pcb = nets.parse(right)
+        except ValueError as error:
+            stopped = dict(state="UNVERIFIED", reason="invalid_netlist_original")
+            if dual_pin_locations:
+                detail = _duplicate_designator_diagnostic(visited, nets._duplicate_designator_failure(error))
+                if detail is not None:
+                    stopped["duplicate_designator_diagnostic"] = detail
+            return stopped
         # The existing comparator still sees both literal graphs; this
         # surface neither compares nor discloses auxiliary part properties.
         report = nets.check({key: nets.Part(part.ref, part.pins, {}) for key, part in schematic.items()},

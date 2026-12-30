@@ -101,8 +101,11 @@ def _missing_pair(report, consumers, endpoints, dual):
     reason = endpoints.get("unresolved_inputs", {}).get("netlists") or dual.get("reason") or endpoints.get("reason")
     if reason in {"consumer_evidence_scope_unverified", "explicit_consumer_evidence_unavailable"}:
         return _unverified(reason, input="evidence", next_step="select_same_cut_evidence")
-    return _unverified(reason or "independent_dual_netlists_missing", input="dual_netlist_pair",
-                       next_step="select_same_cut_independent_netlists")
+    result = _unverified(reason or "independent_dual_netlists_missing", input="dual_netlist_pair",
+                         next_step="select_same_cut_independent_netlists")
+    if reason == "invalid_netlist_original" and dual.get("duplicate_designator_diagnostic") is not None:
+        result["issues"][0]["duplicate_designator_diagnostic"] = dual["duplicate_designator_diagnostic"]
+    return result
 
 
 def _dual_netlist(report):

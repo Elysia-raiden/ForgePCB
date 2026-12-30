@@ -29,16 +29,38 @@ def required(obj, key):
     return value
 
 
+@dataclass(frozen=True)
+class _DuplicateDesignatorFailure:
+    designator: str
+    # Actual component key, explicit UID, and repeated UID in the visited prefix.
+    first: tuple[str, str, bool]
+    repeated: tuple[str, str, bool]
+
+
+def _duplicate_designator_failure(error):
+    cause = getattr(error, "_netlist_duplicate_designator", None)
+    return cause if type(cause) is _DuplicateDesignatorFailure else None
+
+
 def parse(raw):
     if raw["version"] != "2.0.0":
         raise ValueError("仅支持 JLCEDA 网表 2.0.0")
-    parts, refs = {}, set()
-    for obj in raw["components"].values():
+    parts, refs = {}, {}
+    for key, obj in raw["components"].items():
         props = obj["props"]
         uid, ref = required(props, "Unique ID"), required(props, "Designator")
-        if ref in refs or uid in parts:
-            raise ValueError(f"器件身份重复：{ref}；不自动合并")
-        refs.add(ref)
+        previous = refs.get(ref)
+        if previous is not None or uid in parts:
+            error = ValueError(f"器件身份重复：{ref}；不自动合并")
+            if previous is not None:
+                previous_key, previous_uid = previous
+                # This is the real rejection branch. Do not scan unvisited
+                # components (or reinterpret a UID-only failure as a name).
+                error._netlist_duplicate_designator = _DuplicateDesignatorFailure(
+                    ref, (previous_key, previous_uid, previous_uid == uid),
+                    (key, uid, uid in parts))
+            raise error
+        refs[ref] = (key, uid)
         pins = {}
         for key, pin in obj["pinInfoMap"].items():
             if (not key or pin["number"] != key or not isinstance(pin["net"], str)
