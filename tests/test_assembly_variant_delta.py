@@ -634,7 +634,7 @@ class AssemblyVariantDeltaTests(TestCase):
         source = joined.BuildJoinTests()
         source.setUp()
         self.addCleanup(source.doCleanups)
-        source.set_case(library_first=True)
+        source.set_case(library_first=True, exact_reopen=True)
         published = source.run_join()
         self.assertEqual(published["saved_pads"], 8)
         root = source.out / "project"
