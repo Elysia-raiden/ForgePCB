@@ -178,9 +178,13 @@ def _native_endpoints(snapshot, files, pin_inventory, saved_metadata=None, *, lo
         observed = adapters.read(jlc.StaticJLC(binding, tuple(documents), original), entry, jlc.LOGICAL,
                                  project_id=identity.project_id, revision=identity.revision)
         if observed.status != "READ":
-            return dict(state=observed.status, pages=pages, components=(),
-                        gaps=tuple(asdict(gap) for gap in observed.gaps) or
-                             tuple(dict(reason=reason) for reason in observed.reason))
+            result = dict(state=observed.status, pages=pages, components=(),
+                          gaps=tuple(asdict(gap) for gap in observed.gaps) or
+                               tuple(dict(reason=reason) for reason in observed.reason))
+            literals = _observed_empty_pad_nets(snapshot, result["gaps"])
+            if literals is not None:
+                result["saved_pcb_empty_net_literals"] = literals
+            return result
         components = _locate_components(observed, entry, tuple(documents), saved_metadata,
                                         located_designators=located_designators)
         return dict(state="READ", pages=pages, components=components,
@@ -188,6 +192,50 @@ def _native_endpoints(snapshot, files, pin_inventory, saved_metadata=None, *, lo
                                                 location=pin_inventory.location, sha256=original.sha256))
     except _ERRORS:
         return _withheld("native_endpoint_links_unverified", pages=pages)
+
+
+def _observed_empty_pad_nets(snapshot, gaps):
+    """Retain only a current, separately verified empty PAD_NET literal.
+
+    The logical endpoint projection and its gaps remain unchanged. This is
+    not a missing-pin interpretation, a schematic connection, or an NC claim.
+    """
+    unresolved = {(gap.get("locator"), gap.get("native_id")) for gap in gaps
+                  if gap.get("reason") == "unresolved_pad_net"}
+    if not unresolved:
+        return None
+    saved = read_saved_pcb_endpoints(snapshot)
+    if saved["state"] != "READ" or saved["issues"]:
+        return None
+    path, document = snapshot.pcb.relative_path, snapshot.pcb.document_id
+    if snapshot.pcb.role != "PCB" or _located_label(path, limit=230) is None:
+        return None
+    items, total = [], 0
+    for row in saved["items"]:
+        if row["pcb_pad_net"] != "":
+            continue
+        uid, owner, pin, local = (row[k] for k in ("uid", "owner_id", "pin", "local_pad_id"))
+        source, component = row["pad_net_source"], row["component_source"]
+        if any(_located_label(x) is None for x in (uid, owner, pin, local)):
+            continue
+        line, native_key = source["line"], source["object_id"]
+        if (source["path"] != path or source["domain"] != "PCB" or source["document"] != document
+                or source["kind"] != "PAD_NET" or type(line) is not int or line <= 0
+                or component["path"] != path or component["domain"] != "PCB"
+                or component["document"] != document or component["kind"] != "COMPONENT"
+                or component["object_id"] != owner or _located_label(native_key, limit=230) is None
+                or board.decode(native_key) != ["PAD_NET", owner, pin, local]):
+            continue
+        locator = f"{path}:{line}"
+        if _located_label(locator, limit=230) is None or (locator, native_key) not in unresolved:
+            continue
+        total += 1
+        if len(items) < 4:
+            items.append(dict(role="saved_pcb", file=path, uid=uid, owner_id=owner,
+                              pin=pin, local_pad_id=local, pcb_pad_net="",
+                              location=locator, pad_net_source=source))
+    return (dict(scope="saved_pcb_pad_net_literal_only", total=total,
+                 omitted=total-len(items), items=tuple(items)) if total else None)
 
 
 def _located_label(value, *, limit=180):
@@ -710,6 +758,8 @@ def inspect(snapshot: NativeFileSnapshot, *, pin_inventory=None, netlists=None, 
                                located_designators=located_designators)
     dual = _dual_netlists(snapshot, files, netlists, native, located_designators=located_designators,
                          dual_pin_locations=dual_pin_locations)
+    if dual.get("state") not in {"MATCH", "MISMATCH"}:
+        native.pop("saved_pcb_empty_net_literals", None)
     intent, comparison = _assembly_intent(snapshot, files, assembly_intent, native, dual, pin_inventory, metadata,
                                           netlists=netlists)
     return dict(native_endpoints=native, dual_netlist=dual, unverified=fixed_gaps,
