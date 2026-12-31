@@ -304,8 +304,14 @@ def project_stackup(snapshot, *, raw):
     except _ERRORS:
         result = read_stackup(snapshot)
         if raw is not None:
+            issues = result.get("issues", ())
+            # The submitted scope was rejected, so the missing verified editor
+            # is a consequence, not a second independent original-record gap.
+            # Preserve any other native identity or source-record diagnostic.
+            if len(issues) == 1 and issues[0].get("code") == "saved_stackup_editor_unverified":
+                issues = ()
             result["issues"] = (dict(code="layer_thickness_evidence_scope_unverified", input="evidence"),
-                                *result.get("issues", ()))
+                                *issues)
         return result
     return read_stackup(snapshot, editor=editor)
 
