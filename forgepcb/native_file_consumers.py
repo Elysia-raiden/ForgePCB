@@ -316,7 +316,14 @@ def project_clearance_inputs(snapshot, *, raw, outline):
     retained, blocker = _retained_outline(snapshot, raw, outline)
     result = read_clearance_inputs(snapshot, outline=retained)
     if blocker is not None and result["inputs"]["state"] == "UNVERIFIED":
-        result["gaps"] = (dict(blocker, scope="board_frame"), *result.get("gaps", ()))
+        gaps = result.get("gaps", ())
+        if outline is not None:
+            # A supplied outline rejected by the current binding is not absent.
+            # Keep its precise dependency blocker and all other observed issues.
+            gaps = tuple(gap for gap in gaps
+                         if not (gap.get("scope") == "board_frame"
+                                 and gap.get("code") == "INDEPENDENT_OUTLINE_MISSING"))
+        result["gaps"] = (dict(blocker, scope="board_frame"), *gaps)
     return result
 
 
