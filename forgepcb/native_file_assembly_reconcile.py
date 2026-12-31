@@ -94,7 +94,7 @@ def _procurement_reviews(rows, bom):
     return dict(total=total, omitted=total-len(items), items=tuple(items)) if total else None
 
 
-def _result(state, *, fingerprint=None, issues=(), report=None, bom=None):
+def _result(state, *, fingerprint=None, issues=(), report=None, bom=None, bom_location=None):
     report = report or {}
     result = dict(state=state, status="UNKNOWN" if state == "UNVERIFIED" else state,
                   scope="caller_retained_assembly_tables_only", fingerprint=fingerprint,
@@ -103,6 +103,12 @@ def _result(state, *, fingerprint=None, issues=(), report=None, bom=None):
     if (state == "MATCH" and report.get("status") == "MATCH" and assembly_reconcile._sha(fingerprint)
             and fingerprint == report.get("fingerprint")):
         reviews = _procurement_reviews(report.get("procurement_reviews"), bom)
+        material = report.get("material_presence")
+        if material is not None and _label(bom_location) and len(bom_location) <= 230:
+            # Independent MATCH only. Preserve the established conflict
+            # counts/locations; this is a separate bounded reference group.
+            reviews = (reviews or dict(total=0, omitted=0, items=())) | {
+                "material_presence": dict(material, file=bom_location)}
         if reviews is not None:
             result["procurement_reviews"] = reviews
     return result
@@ -234,7 +240,7 @@ def read_reconciliation(snapshot, *, assembly_intent: PinnedAssemblyIntent | Non
 
     checked = assembly_reconcile.reconcile(
         design, supplied, expected_fingerprint=fingerprint, report=verification_report.data,
-        expected_report_sha256=verification_report.expected_sha256)
+        expected_report_sha256=verification_report.expected_sha256, review_material_fields=True)
     for item in checked["issues"]:
         reason = item["reason"]
         role = item.get("table")
@@ -255,4 +261,4 @@ def read_reconciliation(snapshot, *, assembly_intent: PinnedAssemblyIntent | Non
         state = "UNVERIFIED"
     # Only MATCH projections can use the already-admitted original in-memory BOM.
     return _result(state, fingerprint=fingerprint, issues=issues, report=checked,
-                   bom=supplied.get("bom.tsv"))
+                   bom=supplied.get("bom.tsv"), bom_location=locations.get("bom.tsv"))

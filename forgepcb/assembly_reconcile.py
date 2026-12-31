@@ -86,7 +86,40 @@ def _catalogue_reviews(rows):
                  for _, group in sorted(by_number.items()) if len(set(group.values())) > 1)
 
 
-def reconcile(design, tables, *, expected_fingerprint, report, expected_report_sha256):
+def _material_presence(rows):
+    """Bounded reference-only observations of the already parsed full BOM."""
+    kinds = ("explicit_empty", "field_absent", "saved_nonempty_unconfirmed")
+    groups = {kind: dict(kind=kind, total=0, locations=[]) for kind in kinds}
+    first_missing = None
+    for line, row in rows:
+        ref = row["Designator"]
+        if "Supplier Part" not in row:
+            kind = "field_absent"
+        elif row["Supplier Part"] == "":
+            kind = "explicit_empty"
+        else:
+            kind = "saved_nonempty_unconfirmed"
+        group = groups[kind]
+        group["total"] += 1
+        if len(ref) <= 180 and len(group["locations"]) < 4:
+            group["locations"].append(dict(designator=ref, line=line))
+        if kind != "saved_nonempty_unconfirmed" and first_missing is None:
+            first_missing = dict(kind=kind, line=1 if kind == "field_absent" else line,
+                                 row_line=line, designator=ref if len(ref) <= 180 else None)
+    if first_missing is None:
+        return None  # Keep the existing complete-field response unchanged.
+    # Empty is a literal cell, not a change event; a nonempty cell is not an
+    # independently accepted current part number. Never return its value.
+    summaries = tuple(dict(kind=kind, total=group["total"], locations=tuple(group["locations"]),
+                           omitted=group["total"] - len(group["locations"]))
+                      for kind, group in groups.items())
+    return dict(state="REFERENCE_ONLY", current_procurement="UNKNOWN", table="bom.tsv",
+                field="Supplier Part", total_rows=len(rows), first_missing=first_missing,
+                groups=summaries)
+
+
+def reconcile(design, tables, *, expected_fingerprint, report, expected_report_sha256,
+              review_material_fields=False):
     """核对原始全件表和机器副表；MATCH 只表示该候选的软件资料对得上。
 
     可重排发行时的行/列，报告须对应实际交付字节。正确候选报告下字节
@@ -129,6 +162,7 @@ def reconcile(design, tables, *, expected_fingerprint, report, expected_report_s
                        issues=(dict(reason="manifest_assembly_intent_mismatch"),))
 
     issues, coverage, parsed = [], [], {}
+    observed_bom = ()
     for filename in _TABLES:
         is_machine = filename.startswith("assembly-")
         bom = filename.endswith("bom.tsv")
@@ -160,6 +194,8 @@ def reconcile(design, tables, *, expected_fingerprint, report, expected_report_s
                 add("invalid_table")
             else:
                 count = len(rows)
+                if review_material_fields is True and filename == "bom.tsv" and bound == "MATCH":
+                    observed_bom = rows
                 seen, seen_uids = Counter(), Counter()
                 for line, row in rows:
                     ref = row["Designator"]
@@ -214,4 +250,8 @@ def reconcile(design, tables, *, expected_fingerprint, report, expected_report_s
         reviews = _catalogue_reviews(parsed["bom.tsv"])
         if reviews:
             result["procurement_reviews"] = reviews
+        if review_material_fields is True:
+            material = _material_presence(observed_bom)
+            if material is not None:
+                result["material_presence"] = material
     return result
