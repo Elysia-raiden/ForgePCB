@@ -1,6 +1,7 @@
 """Read-only handoff of independently retained assembly original bytes."""
 
 from collections import Counter
+import csv
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -53,10 +54,26 @@ _PROCUREMENT_LIMIT = 4
 _PROCUREMENT_REASON = "shared_supplier_part_different_values"
 
 
-def _procurement_reviews(rows):
+def _bom_locations(raw):
+    """Locate unique designators using the original parser's physical line numbers."""
+    if type(raw) is not bytes:
+        return {}
+    try:
+        rows = assembly_reconcile._read_table(raw, bom=True)
+    except (ValueError, csv.Error):
+        return {}
+    locations = {}
+    for line, row in rows:
+        ref = row["Designator"]
+        locations[ref] = None if ref in locations else line
+    return locations
+
+
+def _procurement_reviews(rows, bom):
     """Return advisory locations only; keep both group and member lists bounded."""
     if type(rows) is not tuple:
         return None
+    locations = _bom_locations(bom)
     items, total = [], 0
     for row in rows:
         if (type(row) is not dict or row.get("reason") != _PROCUREMENT_REASON
@@ -70,11 +87,14 @@ def _procurement_reviews(rows):
         if len(items) < _PROCUREMENT_LIMIT:
             visible = refs[:_PROCUREMENT_LIMIT]
             items.append(dict(reason=_PROCUREMENT_REASON, table="bom.tsv", designators=visible,
-                              designators_total=len(refs), designators_omitted=len(refs)-len(visible)))
+                              designators_total=len(refs), designators_omitted=len(refs)-len(visible),
+                              locations=tuple(dict(designator=ref, line=locations.get(ref))
+                                              for ref in visible),
+                              locations_omitted=len(refs)-len(visible)))
     return dict(total=total, omitted=total-len(items), items=tuple(items)) if total else None
 
 
-def _result(state, *, fingerprint=None, issues=(), report=None):
+def _result(state, *, fingerprint=None, issues=(), report=None, bom=None):
     report = report or {}
     result = dict(state=state, status="UNKNOWN" if state == "UNVERIFIED" else state,
                   scope="caller_retained_assembly_tables_only", fingerprint=fingerprint,
@@ -82,7 +102,7 @@ def _result(state, *, fingerprint=None, issues=(), report=None):
                   variant=report.get("variant"), authorizes_manufacturing=False)
     if (state == "MATCH" and report.get("status") == "MATCH" and assembly_reconcile._sha(fingerprint)
             and fingerprint == report.get("fingerprint")):
-        reviews = _procurement_reviews(report.get("procurement_reviews"))
+        reviews = _procurement_reviews(report.get("procurement_reviews"), bom)
         if reviews is not None:
             result["procurement_reviews"] = reviews
     return result
@@ -233,4 +253,6 @@ def read_reconciliation(snapshot, *, assembly_intent: PinnedAssemblyIntent | Non
     state = checked["status"]
     if state == "UNKNOWN" or (state == "MATCH" and uncertain_inputs):
         state = "UNVERIFIED"
-    return _result(state, fingerprint=fingerprint, issues=issues, report=checked)
+    # Only MATCH projections can use the already-admitted original in-memory BOM.
+    return _result(state, fingerprint=fingerprint, issues=issues, report=checked,
+                   bom=supplied.get("bom.tsv"))

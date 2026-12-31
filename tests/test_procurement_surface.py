@@ -136,13 +136,64 @@ class ProcurementSurfaceTests(TestCase):
         slot = self._domain(report)
         self.assertEqual((code, report["strict"]["state"], slot["state"]), (0, "MATCH", "MATCH"))
         self.assertEqual((slot["issues"], slot["total"], report["strict"]["summary"]["first"]), ([], 0, None))
+        _, original_rows = text_rows((source / "bom.tsv").read_bytes())
+        lines = {row["Designator"]: n for n, row in enumerate(original_rows, 2)}
         self.assertEqual(slot["procurement_reviews"], {
             "total": 6, "omitted": 2,
             "items": [{"reason": "shared_supplier_part_different_values", "table": "bom.tsv",
                        "designators": [f"R{g}{i}" for i in range(1, 5)],
-                       "designators_total": 6, "designators_omitted": 2} for g in range(1, 5)]})
+                       "designators_total": 6, "designators_omitted": 2,
+                       "locations": [{"designator": f"R{g}{i}", "line": lines[f"R{g}{i}"]}
+                                     for i in range(1, 5)],
+                       "locations_omitted": 2} for g in range(1, 5)]})
         self.assertNotIn("C-HIDDEN-", json.dumps(report, ensure_ascii=False))
         self.assertNotIn("5.1kΩ", json.dumps(report, ensure_ascii=False))
+
+    def _rewrite_boms(self, source, transform, *, rebind=True):
+        for role in ("bom.tsv", "assembly-bom.tsv"):
+            path = source / role
+            fields, rows = text_rows(path.read_bytes())
+            path.write_bytes(table(fields, transform(rows)))
+            if not rebind:
+                break
+        if rebind:
+            report = json.loads((source / "same-report.json").read_bytes())
+            fixed = json.loads((source / "same-evidence.json").read_bytes())
+            fixed.pop("verification_report")
+            for role in ("bom.tsv", "assembly-bom.tsv"):
+                report["files"][role] = _digest((source / role).read_bytes())
+            self._held_report(source, fixed, report, "same")
+
+    def test_original_row_order_and_strict_ambiguity_remain_distinct(self):
+        rows = [("R1", "4.7kΩ", "C-HIDDEN-X"), ("R2", "5.1kΩ", "C-HIDDEN-X")]
+        source = self._originals("reordered", rows)
+        self._rewrite_boms(source, lambda entries: list(reversed(entries)))
+        code, report = self._cold(source)
+        slot = self._domain(report)
+        self.assertEqual((code, slot["state"], slot["issues"]), (0, "MATCH", []))
+        self.assertEqual(slot["procurement_reviews"]["items"][0]["locations"],
+                         [{"designator": "R1", "line": 3}, {"designator": "R2", "line": 2}])
+        self.assertEqual(slot["procurement_reviews"]["items"][0]["locations_omitted"], 0)
+        self.assertNotIn("C-HIDDEN-X", json.dumps(report, ensure_ascii=False))
+        duplicate = self._originals("duplicate", rows)
+        self._rewrite_boms(duplicate, lambda entries: entries + [dict(entries[0])])
+        code, report = self._cold(duplicate)
+        self.assertEqual((code, self._domain(report)["state"],
+                          self._domain(report)["issues"][0]["reason"]),
+                         (1, "MISMATCH", "duplicate_designator"))
+        self.assertNotIn("procurement_reviews", json.dumps(report))
+
+    def test_unbound_digest_cannot_yield_a_location(self):
+        source = self._originals("bad-digest",
+                                 [("R1", "4.7kΩ", "C-HIDDEN-X"), ("R2", "5.1kΩ", "C-HIDDEN-X")])
+        self._rewrite_boms(source, lambda entries: [entries[0] | {"Supplier Part": "C-ALTERED"},
+                                                    *entries[1:]], rebind=False)
+        code, report = self._cold(source)
+        slot = self._domain(report)
+        self.assertEqual((code, slot["state"]), (1, "MISMATCH"))
+        self.assertEqual([item["reason"] for item in slot["issues"]],
+                         ["native_row_mismatch", "table_digest_mismatch"])
+        self.assertNotIn("procurement_reviews", json.dumps(report))
 
     def test_missing_or_opposite_cut_evidence_does_not_emit_hint(self):
         source = self._originals("missing", [("R1", "4.7kΩ", "C123"), ("R2", "5.1kΩ", "C123")])
