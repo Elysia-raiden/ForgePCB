@@ -217,6 +217,24 @@ def groups(parts):
     return {frozenset(ends): name for name, ends in nets.items()}
 
 
+def _property_differs(left, right):
+    # Preserve ordinary value equality; Python treats bools as numbers even
+    # within equal JSON containers. Only this attribute comparison is stricter.
+    if left != right:
+        return True
+    pending = [(left, right)]
+    while pending:
+        a, b = pending.pop()
+        if ((type(a) is bool and type(b) in (int, float))
+                or (type(b) is bool and type(a) in (int, float))):
+            return True
+        if type(a) is list and type(b) is list:
+            pending.extend(zip(a, b))
+        elif type(a) is dict and type(b) is dict:
+            pending.extend((a[key], b[key]) for key in a)
+    return False
+
+
 def _changes_with_uid(a, b):
     for uid in sorted(a.keys() - b.keys()):
         yield "removed", a[uid].ref, None
@@ -237,10 +255,7 @@ def _changes_with_uid(a, b):
             yield "ref_rename", [x.ref, y.ref], uid
         for field in x.attrs:
             left, right = x.attrs[field], y.attrs[field]
-            # Python equates bools with 0/1; distinct JSON declaration types require review.
-            if (left != right
-                    or (type(left) is bool and type(right) in (int, float))
-                    or (type(right) is bool and type(left) in (int, float))):
+            if _property_differs(left, right):
                 yield "property", [y.ref, field, left, right], uid
         for pin in sorted(x.pins.keys() | y.pins.keys()):
             left, right = x.pins.get(pin), y.pins.get(pin)
