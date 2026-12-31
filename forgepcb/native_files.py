@@ -397,7 +397,10 @@ def _profile(entry):
         location = entry.relative_path + (fields[0].pointer if fields else "")
         raise _Stop("invalid_folder_profile", location, severity="BLOCKING", fields=fields) from None
     if len(boards) != 1:
-        raise _Stop("exactly_one_declared_pcb_required", entry.relative_path + "#/profile/pcbs")
+        next_step = ("select_current_independently_retained_board_and_document_roles"
+                     if len(boards) > 1 else "select_explicit_folder_files")
+        raise _Stop("exactly_one_declared_pcb_required", entry.relative_path + "#/profile/pcbs",
+                    next_step=next_step)
     if boards.keys() & pages.keys():
         raise _Stop("duplicate_declared_document_id", entry.relative_path + "#/profile")
     return doc["name"], {("PCB", uid) for uid in boards} | {("SCHEMATIC", uid) for uid in pages}
