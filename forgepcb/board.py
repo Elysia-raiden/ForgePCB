@@ -73,7 +73,12 @@ def records(path: Path):
             header, sep, body = _partition_record(line.rstrip("\n"))
             # 有的保存版本省略最后一个终止符。仅在 EOF 且 JSON 完整时接受。
             if sep and not line.endswith("\n") and not body.endswith("|"):
-                if not isinstance(decode(body), dict):
+                try:
+                    final = decode(body)
+                except json.JSONDecodeError as error:
+                    raise json.JSONDecodeError(f"第 {i} 行末尾 JSON 解码失败：{error.msg}",
+                                               error.doc, error.pos) from None
+                if not isinstance(final, dict):
                     raise ValueError(f"第 {i} 行末尾缺少完整对象")
                 body += "|"
             if not sep or not body.endswith("|"):
