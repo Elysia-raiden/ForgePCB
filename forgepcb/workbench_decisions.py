@@ -226,6 +226,10 @@ def _decision_projection(kind, report, snapshot):
     if (type(cut) is not Cut or type(cut.generation) is not int
             or (cut.project_id, cut.pin, cut.revision, cut.generation, cut.event_checkpoint) != _stamp(snapshot)):
         return f"{name}：未核 · 结果与窗口当前工程、版本或切点不一致。", False
+    # A matching cut identifies the window, not present review authority.
+    # Explicit denial cannot carry prior direction material into a current view.
+    if kind == "direction" and type(report.reason) is str and report.reason == "current_review_authority_unavailable":
+        return f"{name}：未核 · {_reason(report.reason)}", False
     if report.state == "UNAVAILABLE":
         return f"{name}：未核 · 接续不可用。", False
     lines = [f"{cut.project_id} · 逻辑版 {cut.revision} · 任务代 {cut.generation}", "尾针：" + cut.pin]
