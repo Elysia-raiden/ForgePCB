@@ -2,7 +2,8 @@
 from dataclasses import dataclass, replace
 import json
 
-from . import board_netlists, nets
+from . import board_netlists, nets, sync_object_diff
+from .sync_object_diff import ObjectCoverage, RoleCoverage, ObjectDetailQuery
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,16 +116,49 @@ def _compose(value, before, after, requested, roster, sides, limit):
                 authorizes_dispatch=False, authorizes_release=False)
 
 
-def review_value_sync(before, after, *, requested, uid, previous, expected, limit=8, protected_uids=None):
+def _all_objects(before, after, sides, requested, uid, previous, expected, coverage, roster, limit, detail):
+    def binding(export, digest, document):
+        source = export.registration
+        return dict(session=export.session, project_id=source.project_id,
+                    export_sha256=digest, saved_entry_sha256=source.inventory.entry_sha256,
+                    document=document)
+
+    bindings = dict(
+        before_schematic=binding(before, before.registration.schematic_sha256, requested.sch),
+        before_pcb=binding(before, before.registration.pcb_sha256, requested.pcb),
+        after_schematic=binding(after, after.registration.schematic_sha256, requested.sch),
+        after_pcb=binding(after, after.registration.pcb_sha256, requested.pcb),
+    )
+    return sync_object_diff.review(
+        sides, coverage=ObjectCoverage() if coverage is None else coverage,
+        uid=uid, previous=previous, expected=expected, number_type=_Number, bindings=bindings,
+        selected_protection=() if roster is None else roster, limit=limit, detail=detail)
+
+
+def review_value_sync(before, after, *, requested, uid, previous, expected, limit=8,
+                      protected_uids=None, object_coverage=None, object_detail=None):
     """Review netlist literals, plus saved top-paste only for an explicit UID roster.
 
     When ``protected_uids`` is omitted, the original literal-only result is
     preserved. Selection never establishes approval, full disk preservation or
     causality. An unverified selected aperture is not a preservation result.
+    Pass ObjectCoverage for all-object diagnostics on the literal-only entry; the
+    existing protected-paste consumer also receives diagnostics, unverified in
+    coverage unless supplied by its caller. The literal result remains separate.
+    Object details are a bounded preview; an explicit ObjectDetailQuery requests
+    one additional bounded page after complete comparison. The outer review may
+    not claim REFERENCE_ONLY over a hard object finding. Explicitly requested
+    complete object review is withheld on missing coverage; the legacy narrow
+    protected paste reference is separate and never attests object coverage.
     """
     if (not all(type(v) is str and v.strip() for v in (uid, previous, expected))
             or previous == expected or type(limit) is not int or not 0 <= limit <= 32):
         raise ValueError("invalid Value change")
+    if object_coverage is not None and type(object_coverage) is not ObjectCoverage:
+        raise ValueError("expected object coverage declarations")
+    if object_detail is not None and (type(object_detail) is not ObjectDetailQuery
+                                      or (protected_uids is None and object_coverage is None)):
+        raise ValueError("explicit object-aware detail query required")
     if protected_uids is not None:
         protected_uids = _protected_scope(protected_uids)
         before, after = _held_export(before), _held_export(after)
@@ -135,14 +169,23 @@ def review_value_sync(before, after, *, requested, uid, previous, expected, limi
     reasons = []
     if before.originals[0] != after.originals[0]:
         reasons.append("schematic_export_changed")
-    if any(uid not in side["components"] for side in (sch, pcb, sch2, pcb2)):
+    sides = (sch, pcb, sch2, pcb2)
+    missing_target = any(uid not in side["components"] for side in sides)
+    # Only the original, unprotected literal-only contract rejects here.
+    # Protected review always exposes all-object diagnostics, even when an
+    # incomplete target capture cannot establish the planned Value change.
+    if missing_target and protected_uids is None and object_coverage is None:
         raise ValueError("target UID missing")
     def props(side):
         return side["components"][uid]["props"]
-    if len({props(side)["Designator"] for side in (sch, pcb, sch2, pcb2)}) != 1:
-        reasons.append("target_reference_changed")
-    values = [props(side).get("Value") for side in (sch, pcb, sch2, pcb2)]
-    matched = values == [expected, previous, expected, expected]
+    if missing_target:
+        reasons.append("target_uid_missing")
+        matched = False
+    else:
+        if len({props(side)["Designator"] for side in sides}) != 1:
+            reasons.append("target_reference_changed")
+        values = [props(side).get("Value") for side in sides]
+        matched = values == [expected, previous, expected, expected]
     if not matched:
         reasons.append("target_value_mismatch")
     if any(report["connectivity"] != "PASS" for report in (first, last)):
@@ -179,6 +222,27 @@ def review_value_sync(before, after, *, requested, uid, previous, expected, limi
                  target_value_matched=matched, unexpected_property_count=count,
                  sample=samples, omitted=count-len(samples), disk_protection="UNVERIFIED",
                  engineering_approval=False, authorizes_write=False, authorizes_release=False)
-    if protected_uids is None:
+    if protected_uids is None and object_coverage is None:
         return value
-    return _compose(value, before, after, requested, protected_uids, (sch, pcb, sch2, pcb2), limit)
+    objects = _all_objects(before, after, sides, requested, uid, previous, expected,
+                           object_coverage, protected_uids, limit, object_detail)
+    # Keep the existing literal and paste sub-results and original blockers.
+    # A hard object finding is always a top-level blocker. Missing coverage
+    # with an explicit object scope is withheld; the legacy protected paste
+    # reference remains narrow and cannot be mistaken for an object result.
+    object_disposition = ("BLOCKED" if objects["status"] == "BLOCKED" else
+                          "REFERENCE_ONLY" if objects["status"] == "REFERENCE_ONLY" else "WITHHELD")
+    object_blocker = ("object_review_blocked" if object_disposition == "BLOCKED"
+                      else "object_review_unverified" if object_disposition == "WITHHELD"
+                      and object_coverage is not None else None)
+    if protected_uids is None:
+        out, reasons_key = value, "reasons"
+    else:
+        out = _compose(value, before, after, requested, protected_uids, sides, limit)
+        reasons_key = "blockers"
+    # Preserve the pre-existing blocker list exactly when already blocked;
+    # the independent deep disposition and first hard locator remain visible.
+    if object_blocker and out["status"] != "BLOCKED":
+        out = dict(out, status="BLOCKED", **{reasons_key: [object_blocker] + out[reasons_key]})
+    return dict(out, object_review=objects, object_disposition=object_disposition,
+                object_scope="REFERENCE_ONLY" if object_disposition == "REFERENCE_ONLY" else "NOT_ACCEPTED")
