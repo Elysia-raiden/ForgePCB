@@ -357,6 +357,29 @@ def _changes(old, live, retirement, path):
     return tuple(change), tuple(retired), tuple(issues)
 
 
+def _opposite_retained_locators(issues, opposite, *, revision, fingerprint, path):
+    """Localize only a complete opposite cut's explicitly retained terminal."""
+    if opposite is None:
+        return issues
+    indexed = {_identity(term): term for term in opposite}
+    shown = []
+    for issue in issues:
+        endpoint = issue.get("related")
+        if (issue["code"] == "RESIDUAL_TERMINAL_DECLARED_PRESENCE_UNVERIFIED"
+                and type(endpoint) is dict and endpoint.keys() == set(_ENDPOINT)):
+            term = indexed.get(tuple(endpoint[key] for key in _ENDPOINT))
+            if (term is not None and type(term.locked) is bool
+                    and (term.locked is True or term.purpose in _PROTECT)):
+                issue = dict(issue, related_locator=dict(
+                    cut=term.cut, revision=revision, native_fingerprint=fingerprint,
+                    purpose=term.purpose, locked=term.locked,
+                    identity={key: getattr(term.terminal, key) for key in _ENDPOINT},
+                    location=asdict(term.terminal.pad_net_source),
+                    expected_location=dict(path=path, json_pointer=term.terminal.expected_pointer)))
+        shown.append(issue)
+    return tuple(shown)
+
+
 def read_terminal_change(parent: NativeFileSnapshot, current: NativeFileSnapshot, *,
                          supplied: PinnedResidualIntent | None = None,
                          competing_sources: tuple[TerminalSource, ...] = ()) -> tuple[BoundResidualIntent | None, dict]:
@@ -420,7 +443,13 @@ def read_terminal_change(parent: NativeFileSnapshot, current: NativeFileSnapshot
     live, current_lines, result["current"] = _read_cut(current, raw["current"], "current", path)
     if old is None or live is None:
         state = "MISMATCH" if any(result[cut]["state"] == "MISMATCH" for cut in ("parent", "current")) else "UNVERIFIED"
-        return None, dict(result, state=state, issues=(*result["parent"]["issues"], *result["current"]["issues"]))
+        old_issues = _opposite_retained_locators(
+            result["parent"]["issues"], live, revision=b.revision,
+            fingerprint=current.observed_fingerprint, path=path)
+        live_issues = _opposite_retained_locators(
+            result["current"]["issues"], old, revision=a.revision,
+            fingerprint=parent.observed_fingerprint, path=path)
+        return None, dict(result, state=state, issues=(*old_issues, *live_issues))
 
     changes, retired, issues = _changes(old, live, retirement, path)
     if issues:
