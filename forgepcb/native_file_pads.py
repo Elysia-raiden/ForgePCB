@@ -81,6 +81,41 @@ def _finish(result):
     return result
 
 
+def _single_missing_pad_detail(snapshot, issue):
+    # Retain the original all-withheld result. Only the existing partial
+    # association validator on these exact already captured bytes may supply
+    # a unique missing literal and its actual embedded PAD location.
+    where = issue.get("location", {})
+    if (issue.get("code") != "PAD_NET_COVERAGE" or where.get("domain") != "PCB"
+            or where.get("document") != snapshot.pcb.document_id
+            or where.get("path") != snapshot.pcb.relative_path
+            or where.get("kind") != "COMPONENT" or not _text(where.get("object_id"))):
+        return {}
+    probe = dict(status="UNVERIFIED", assignments={"state": "UNVERIFIED", "items": []}, gaps=[])
+    try:
+        pcb_preflight._captured_pads(snapshot.pcb.data, snapshot.entry.data,
+                                    snapshot.pcb.relative_path, snapshot.entry.relative_path,
+                                    snapshot.pcb.document_id, None, probe, partial_assignments=True)
+        assignment = probe["assignments"]
+        missing = assignment.get("issues", ())
+        if assignment["state"] != "UNVERIFIED" or len(missing) != 1:
+            return {}
+        row, = missing
+        related = row.get("related", ())
+        if (row.get("code") != "PAD_NET_COVERAGE" or row.get("location") != where
+                or row.get("owner_id") != where["object_id"] or not _text(row.get("pin"))
+                or len(related) != 1):
+            return {}
+        pad, = related
+        if (pad.get("path") != where["path"] or pad.get("domain") != "FOOTPRINT"
+                or pad.get("kind") != "PAD" or type(pad.get("line")) is not int or pad["line"] < 1
+                or not _text(pad.get("document")) or not _text(pad.get("object_id"))):
+            return {}
+        return dict(pin=row["pin"], related=related)
+    except (OSError, RuntimeError, *pcb_preflight._NATIVE_ERRORS):
+        return {}
+
+
 def inspect(snapshot: NativeFileSnapshot, *, outline: PinnedBoardOutline | None = None,
             compare: tuple[str, ...] = (), partial_assignments: bool = False) -> dict:
     """Associate covered embedded pads without widening the original read set.
@@ -133,7 +168,10 @@ def inspect(snapshot: NativeFileSnapshot, *, outline: PinnedBoardOutline | None 
     except pcb_preflight._Unknown as error:
         scope = ("assignments" if result["assignments"]["state"] != "OBSERVED" else
                  "board_frame" if result["board_frame"]["state"] != "MATCH" else "rectangular_copper")
-        gaps.append(dict(error.issue, scope=scope))
+        issue = dict(error.issue, scope=scope)
+        if scope == "assignments" and not compare and not partial_assignments:
+            issue.update(_single_missing_pad_detail(snapshot, issue))
+        gaps.append(issue)
     except pcb_preflight._NATIVE_ERRORS:
         scope = "assignments" if result["assignments"]["state"] != "OBSERVED" else "rectangular_copper"
         gaps.append(_gap(scope, "CAPTURED_PAD_EVIDENCE_UNVERIFIED", "保存的焊盘证据不在受支持范围", board_path))
