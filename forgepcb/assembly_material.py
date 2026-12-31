@@ -161,6 +161,56 @@ def _lifecycle(old, new, old_atoms, new_atoms, a, b):
     return None
 
 
+def _code_cut(record, field):
+    """Project literal availability, not whether a part is purchasable."""
+    if record is None:
+        return dict(coverage="INSTANCE_NOT_PRESENT", ref=None, saved_pcb=None,
+                    bom_binding=None, observed=None, relations=None,
+                    empty_sources=[], unobserved_sources=[], literal_sources=[])
+    item = record["fields"][field]
+    observed = item["observed"]
+    empty = [s for s in _ARTIFACTS if observed[s]["state"] == "EMPTY"]
+    literals = [s for s in _ARTIFACTS if observed[s]["state"] == "LITERAL"]
+    missing = [s for s in _ARTIFACTS if observed[s]["state"] not in _KNOWN]
+    if missing:
+        coverage = "INCOMPLETE_OBSERVATION"
+    elif len(empty) == len(_ARTIFACTS):
+        coverage = "ALL_EXPLICIT_EMPTY"
+    elif empty:
+        coverage = "PARTIAL_EXPLICIT_EMPTY"
+    else:
+        coverage = "COMPLETE_LITERAL"
+    return dict(coverage=coverage, ref=record["ref"], saved_pcb=record["saved_pcb"],
+                bom_binding=record["bom_binding"], observed=observed,
+                relations=item["relations"], empty_sources=empty,
+                unobserved_sources=missing, literal_sources=literals)
+
+
+def _code_availability(old, new):
+    """Separate missing-code display from the unchanged conflict/change history.
+
+    Only part-number fields are included. A missing or empty observation is
+    retained even when stable; fully literal observations on both cuts need
+    no availability row. An absent instance is not an empty observed code.
+    """
+    rows = []
+    for uid in sorted(old.keys() | new.keys()):
+        for field in ("Manufacturer Part", "Supplier Part"):
+            a, b = (_code_cut(v.get(uid), field) for v in (old, new))
+            if a["coverage"] == b["coverage"] == "COMPLETE_LITERAL":
+                continue
+            left, right = a["observed"], b["observed"]
+            if left is None or right is None:
+                stability = "INSTANCE_NOT_IN_BOTH_WINDOWS"
+            elif all(_literal(left[s]) == _literal(right[s]) for s in _ARTIFACTS):
+                stability = "UNCHANGED_OBSERVATIONS"
+            else:
+                stability = "CHANGED_OBSERVATIONS"
+            rows.append(dict(uid=uid, field=field, observation_stability=stability,
+                             baseline=a, current=b))
+    return rows
+
+
 def compare_material_windows(baseline, current):
     """Compare caller-labelled baseline/current windows only; no history issuer or causation claim."""
     _check_operand(baseline)
@@ -204,4 +254,4 @@ def compare_material_windows(baseline, current):
                 baseline=summary(a),current=summary(b),same_reference_different_uid=replaced_refs,
                 same_uid_reference_changes=renamed, baseline_only_uids=sorted(old.keys()-new.keys()),
                 current_only_uids=sorted(new.keys()-old.keys()),literal_or_observation_changes=changes,
-                conflict_lifecycle=lifecycle,**_GUARD)
+                conflict_lifecycle=lifecycle,code_availability=_code_availability(old, new),**_GUARD)
