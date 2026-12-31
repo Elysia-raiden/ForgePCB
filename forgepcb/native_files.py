@@ -176,6 +176,7 @@ class NativeHiddenDeviceGroup:
     object_id: str
     sources: tuple[NativeDocumentOrigin, ...]
     device_reference: NativeDeviceReferenceDiagnostic
+    section_byte_relation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +253,10 @@ class NativeFilesReport:
             output.pop("duplicate_document_counts")
         if self.hidden_device_references is None:
             output.pop("hidden_device_references")
+        else:
+            for item in output["hidden_device_references"]["items"]:
+                if item["section_byte_relation"] is None:
+                    item.pop("section_byte_relation")
         if self.saved_font_diagnostic is None:
             output.pop("saved_font_diagnostic")
         output["gaps"] = tuple(gap.record() for gap in self.gaps)
@@ -628,7 +633,7 @@ def _device_group_origins(doc_groups):
     return result
 
 
-def _append_device_references(gaps, pages, doc_groups):
+def _append_device_references(gaps, pages, doc_groups, compared_device_pairs):
     visible = {gap.object_id for gap in gaps if _device_gap(gap)}
     groups = _device_group_origins(doc_groups)
     if not groups:
@@ -648,7 +653,18 @@ def _append_device_references(gaps, pages, doc_groups):
     hidden = sorted(totals.keys() - visible)
     if not hidden:
         return shown, None
-    items = tuple(NativeHiddenDeviceGroup(uid, groups[uid][1], proof(uid))
+    def hidden_relation(uid):
+        # The displayed pair must be the complete, uniquely observed DEVICE
+        # group, not merely an equal pair within a larger candidate group.
+        headers = doc_groups[uid]
+        if len(headers) != 2 or groups[uid][0] != 2 or any(row[0] != "DEVICE" for row in headers):
+            return None
+        known = compared_device_pairs.get(uid)
+        if known is not None and known[0] == groups[uid][1]:
+            return known[1]
+        return None
+
+    items = tuple(NativeHiddenDeviceGroup(uid, groups[uid][1], proof(uid), hidden_relation(uid))
                   for uid in hidden[:_HIDDEN_DEVICE_GROUP_LIMIT])
     reference_count = sum(totals[uid] for uid in hidden)
     visible_reference_count = sum(len(item.device_reference.references) for item in items)
@@ -713,6 +729,7 @@ def _inspect_captured(rows, identity, *, library_authority=None):
     blocking_total = advisory_total = 0
     duplicate_kinds, embedded_bytes = Counter(), {}
     doc_groups, complete_files, section_cache = {}, {}, {}
+    compared_device_pairs = {}
     reference_pages = []
     pending_library_pairs = []
 
@@ -733,6 +750,10 @@ def _inspect_captured(rows, identity, *, library_authority=None):
             relation = "NOT_COMPARED" if a is None or b is None else "IDENTICAL" if a == b else "DIFFERENT"
             embedded_bytes.setdefault(gap.sources[0].document_type, Counter())[relation] += 1
             gap = replace(gap, section_byte_relation=relation)
+            if (gap.sources[0].document_type == "DEVICE" and relation in ("IDENTICAL", "DIFFERENT")
+                    and len(doc_groups[gap.object_id]) == 2):
+                compared_device_pairs[gap.object_id] = (
+                    tuple(sorted(gap.sources, key=lambda row: (row.file, row.line))), relation)
             if type(library_authority) is EmbeddedLibraryAuthority:
                 pending_library_pairs.append(gap)
                 return
@@ -837,7 +858,7 @@ def _inspect_captured(rows, identity, *, library_authority=None):
     # different cut. No pinned identity is created or accepted here.
     same_cut = identity is None or (identity.project_name == name and set(identity.files) == set(observed_files))
     if same_cut:
-        gaps, hidden_references = _append_device_references(gaps, reference_pages, doc_groups)
+        gaps, hidden_references = _append_device_references(gaps, reference_pages, doc_groups, compared_device_pairs)
     duplicate_document_counts = None
     if duplicate_kinds:
         total = duplicate_kinds.total()
