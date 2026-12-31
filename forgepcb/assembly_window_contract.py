@@ -108,7 +108,18 @@ def _journal(held, raw, members, artifacts):
             expected = common | dict(before=focus, after=focus, method=method,
                                      artifact=_blob_witness(artifacts[name]))
             if page is not None: expected["schematic_artifact"]=_blob_witness(artifacts["PAGE_SCH:"+page])
-        _need(type(e.get("seq")) is int and e == expected, "window evidence does not fit expected event: "+name)
+        message = "window evidence does not fit expected event: "+name
+        # Keep the exact event gate; the two messages describe only fully
+        # localized held witness mismatches, never record values or paths.
+        if type(e.get("seq")) is int:
+            if (name == "PNP" and e == (expected | dict(
+                    method="PCB_ManufactureData.getBomFile", artifact=_blob_witness(artifacts["BOM"])))):
+                message += "; producer method does not match required PNP role"
+            elif (name == "AFTER_PNP" and cut._hex64(e.get("snapshot_sha256"))
+                  and e["snapshot_sha256"] != expected["snapshot_sha256"]
+                  and e == (expected | dict(snapshot_sha256=e["snapshot_sha256"]))):
+                message += "; retained checkpoint snapshot mismatch"
+        _need(type(e.get("seq")) is int and e == expected, message)
 
 
 def review_single_window(held, registration, *, files, artifacts, journal):
