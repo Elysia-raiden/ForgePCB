@@ -107,7 +107,48 @@ class BoardComposition(TestCase):
         with (patch('builtins.open', side_effect=AssertionError('unexpected filesystem access')),
               patch('os.open', side_effect=AssertionError('unexpected low-level open'))):
             report = x.review()
-        self.assertEqual(report, y.review())
+        other_report = y.review()
+        # Only the original byte provenance differs; verify both complete source maps
+        # against their own raw role before excluding that one field from comparison.
+        for variant, result, uid_keys in ((x, report, False), (y, other_report, True)):
+            comparison = result['comparison']
+            self.assertEqual(comparison['sample_object_ids'], {'property': ['uid-1', 'uid-2']})
+            self.assertEqual(comparison['counts'], {'property': 2})
+            self.assertEqual(result['status'], 'REFERENCE_ONLY')
+            expected = {'property': []}
+            pointers = 0
+            for i, uid in enumerate(('uid-1', 'uid-2'), 1):
+                entry = {}
+                for role, prefix, raw, values in zip(
+                        ('schematic', 'pcb'), ('raw-sch', 'raw-pcb'), variant.base.originals,
+                        (('10k', '3.3k'), ('10000', '3300')), strict=True):
+                    key = uid if uid_keys else f'{prefix}-{i}'
+                    component = f'/components/{key}'
+                    field = component + '/props/Value'
+                    source = comparison['sample_sources']['property'][i-1][role]
+                    self.assertEqual(source['sha256'], b.digest(raw))
+                    self.assertEqual(source['component_pointer'], component)
+                    self.assertEqual(source['field_pointer'], field)
+                    # Resolve the returned pointers in this role's original, never the peer.
+                    def at(pointer):
+                        value = json.loads(raw)
+                        for segment in pointer.split('/')[1:]:
+                            value = value[segment.replace('~1', '/').replace('~0', '~')]
+                        return value
+                    self.assertEqual(at(source['component_pointer'])['props']['Unique ID'], uid)
+                    self.assertEqual(at(source['field_pointer']), values[i-1])
+                    pointers += 2
+                    entry[role] = {'sha256': b.digest(raw),
+                                   'component_pointer': component, 'field_pointer': field}
+                expected['property'].append(entry)
+            self.assertEqual(pointers, 8)
+            self.assertEqual(comparison['sample_sources'], expected)
+        self.assertNotEqual(report['comparison']['sample_sources'],
+                            other_report['comparison']['sample_sources'])
+        report_values, other_values = deepcopy(report), deepcopy(other_report)
+        del report_values['comparison']['sample_sources']
+        del other_values['comparison']['sample_sources']
+        self.assertEqual(report_values, other_values)
         self.assertEqual(report.pop('board_census'), {
             'pages': {x.left: {'rows': 6, 'transferred': 1, 'excluded': 1},
                       x.peer: {'rows': 3, 'transferred': 2, 'excluded': 0}},

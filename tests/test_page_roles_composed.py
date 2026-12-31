@@ -253,8 +253,51 @@ class CompatibilityContract(unittest.TestCase):
         # portable originals (keys raw-sch-N and raw-pcb-N), which compare_pair accepts unchanged.
         x = Composed(uid_keys=False)
         y = Composed(uid_keys=True)
-        self.assertEqual(x.pair(), y.pair())
-        self.assertEqual(x.review()['page_census'], y.review()['page_census'])
+        x_pair, y_pair = x.pair(), y.pair()
+        # Every source map is compared against its own original raw role, not its peer.
+        for variant, result, uid_keys in ((x, x_pair, False), (y, y_pair, True)):
+            comparison = result['comparison']
+            self.assertEqual(result['status'], 'REFERENCE_ONLY')
+            self.assertFalse(result['engineering_approval'] or result['authorizes_write'] or result['authorizes_release'])
+            self.assertEqual(comparison['counts'], {'property': 2})
+            self.assertEqual(comparison['sample_object_ids'], {'property': ['uid-1', 'uid-2']})
+            expected = {'property': []}
+            pointers = 0
+            for i, uid in enumerate(('uid-1', 'uid-2'), 1):
+                entry = {}
+                for role, prefix, raw, values in zip(
+                        ('schematic', 'pcb'), ('raw-sch', 'raw-pcb'), variant.originals,
+                        (('10k', '3.3k'), ('10000', '3300')), strict=True):
+                    key = uid if uid_keys else f'{prefix}-{i}'
+                    component, field = f'/components/{key}', f'/components/{key}/props/Value'
+                    source = comparison['sample_sources']['property'][i-1][role]
+                    self.assertEqual(source['sha256'], b.digest(raw))
+                    self.assertEqual(source['component_pointer'], component)
+                    self.assertEqual(source['field_pointer'], field)
+                    def at(pointer):
+                        value = json.loads(raw)
+                        for segment in pointer.split('/')[1:]:
+                            value = value[segment.replace('~1', '/').replace('~0', '~')]
+                        return value
+                    self.assertEqual(at(source['component_pointer'])['props']['Unique ID'], uid)
+                    self.assertEqual(at(source['field_pointer']), values[i-1])
+                    pointers += 2
+                    entry[role] = {'sha256': b.digest(raw),
+                                   'component_pointer': component, 'field_pointer': field}
+                expected['property'].append(entry)
+            self.assertEqual(pointers, 8)
+            self.assertEqual(comparison['sample_sources'], expected)
+        self.assertNotEqual(x_pair['comparison']['sample_sources'], y_pair['comparison']['sample_sources'])
+        x_values, y_values = deepcopy(x_pair), deepcopy(y_pair)
+        del x_values['comparison']['sample_sources']
+        del y_values['comparison']['sample_sources']
+        self.assertEqual(x_values, y_values)
+        x_review, y_review = x.review(), y.review()
+        self.assertEqual(x_review['page_census'], y_review['page_census'])
+        for result, pair in ((x_review, x_pair), (y_review, y_pair)):
+            review_values = deepcopy(result)
+            del review_values['page_census']
+            self.assertEqual(review_values, pair)
 
 
 
