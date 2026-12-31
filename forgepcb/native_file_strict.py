@@ -340,6 +340,10 @@ def _assembly_tables(report):
         reviews = outcome.get("procurement_reviews")
         if reviews and report.observed_fingerprint is not None and outcome.get("fingerprint") == report.observed_fingerprint:
             scope["procurement_reviews"] = reviews
+        exclusions = outcome.get("plan_exclusions")
+        if (exclusions and report.observed_fingerprint is not None
+                and outcome.get("fingerprint") == report.observed_fingerprint):
+            scope["plan_exclusions"] = exclusions
         return dict(scope, **_result("MATCH"))
     capture_gaps = outcome.get("capture_input_gaps", {})
     issues = _table_capture_issues(capture_gaps)
@@ -355,6 +359,12 @@ def _assembly_tables(report):
                            next_step=row.get("next_step", "select_independent_same_cut_table_originals"))
             if type(row.get("line")) is int and row["line"] > 0:
                 issue["line"] = row["line"]
+            reference = row.get("plan_reference")
+            if (reference is not None and row["reason"] in {"missing_part", "unexpected_dnp", "unexpected_hand"}
+                    and report.observed_fingerprint is not None and outcome.get("fingerprint") == report.observed_fingerprint
+                    and reference.get("input") == "assembly_intent" and reference.get("object_id") == issue["object_id"]
+                    and _label(reference.get("file"), 230) is not None):
+                issue["plan_reference"] = reference
             issues.append(issue)
     if not issues:
         issues.append(_issue("UNVERIFIED", "missing_report_binding", input="verification_report",

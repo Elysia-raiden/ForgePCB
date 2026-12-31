@@ -240,7 +240,8 @@ def read_reconciliation(snapshot, *, assembly_intent: PinnedAssemblyIntent | Non
 
     checked = assembly_reconcile.reconcile(
         design, supplied, expected_fingerprint=fingerprint, report=verification_report.data,
-        expected_report_sha256=verification_report.expected_sha256, review_material_fields=True)
+        expected_report_sha256=verification_report.expected_sha256, review_material_fields=True,
+        review_plan_locations=not uncertain_inputs and len(loc) <= 230)
     for item in checked["issues"]:
         reason = item["reason"]
         role = item.get("table")
@@ -255,10 +256,26 @@ def read_reconciliation(snapshot, *, assembly_intent: PinnedAssemblyIntent | Non
             slot, location = "assembly_intent", loc
         else:
             slot, location = "verification_report", verification_report.location
-        issues.append(_issue(state, reason, slot, location=location, original=item))
+        issue = _issue(state, reason, slot, location=location, original=item)
+        reference = item.get("plan_reference")
+        if (not uncertain_inputs and reference is not None and reference.get("object_id") == issue["object_id"]
+                and reason in {"missing_part", "unexpected_dnp", "unexpected_hand"}):
+            issue["plan_reference"] = dict(reference, input="assembly_intent", file=loc)
+        issues.append(issue)
     state = checked["status"]
     if state == "UNKNOWN" or (state == "MATCH" and uncertain_inputs):
         state = "UNVERIFIED"
     # Only MATCH projections can use the already-admitted original in-memory BOM.
-    return _result(state, fingerprint=fingerprint, issues=issues, report=checked,
-                   bom=supplied.get("bom.tsv"), bom_location=locations.get("bom.tsv"))
+    result = _result(state, fingerprint=fingerprint, issues=issues, report=checked,
+                     bom=supplied.get("bom.tsv"), bom_location=locations.get("bom.tsv"))
+    exclusions = checked.get("plan_exclusions")
+    if state == "MATCH" and checked.get("fingerprint") == fingerprint and exclusions is not None:
+        result["plan_exclusions"] = dict(state="REFERENCE_ONLY", scope="not_in_machine_tables",
+                                         total=exclusions["total"], omitted=exclusions["omitted"],
+                                         items=tuple(dict(designator=row["designator"], object_id=row["object_id"],
+                                                          state=row["state"], installation=row["installation"],
+                                                          plan_reference=dict(input="assembly_intent", file=loc,
+                                                                              pointer=row["pointer"], object_id=row["object_id"],
+                                                                              state=row["state"], installation=row["installation"]))
+                                                     for row in exclusions["items"]))
+    return result

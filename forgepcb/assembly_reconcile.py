@@ -119,7 +119,7 @@ def _material_presence(rows):
 
 
 def reconcile(design, tables, *, expected_fingerprint, report, expected_report_sha256,
-              review_material_fields=False):
+              review_material_fields=False, review_plan_locations=False):
     """核对原始全件表和机器副表；MATCH 只表示该候选的软件资料对得上。
 
     可重排发行时的行/列，报告须对应实际交付字节。正确候选报告下字节
@@ -163,6 +163,7 @@ def reconcile(design, tables, *, expected_fingerprint, report, expected_report_s
 
     issues, coverage, parsed = [], [], {}
     observed_bom = ()
+    plan_rows_unambiguous = True
     for filename in _TABLES:
         is_machine = filename.startswith("assembly-")
         bom = filename.endswith("bom.tsv")
@@ -227,6 +228,13 @@ def reconcile(design, tables, *, expected_fingerprint, report, expected_report_s
                             add(why, ref=ref, line=line)
                 for ref in sorted(expected_refs - seen.keys()):
                     add("missing_part", ref=ref)
+                if review_plan_locations is True:
+                    # An issue's ref alone is not a retained UID witness. Require
+                    # explicit exact identities and no ambiguity in the selected tables.
+                    if (any(n != 1 for n in seen.values()) or any(n != 1 for n in seen_uids.values())
+                            or any(row["Designator"] not in refs or row.get("Unique ID") !=
+                                   refs[row["Designator"]]["object_id"] for _, row in rows)):
+                        plan_rows_unambiguous = False
                 parsed[filename] = {row["Designator"]: row for _, row in rows if seen[row["Designator"]] == 1}
         coverage.append(dict(table=filename, binding=bound, rows=count, expected=len(expected_refs)))
 
@@ -246,6 +254,31 @@ def reconcile(design, tables, *, expected_fingerprint, report, expected_report_s
               else "MISMATCH")
     result = _report(status, expected_fingerprint, variant=variant, issues=issues, tables=coverage,
                      exclusions=exclusions)
+    if (review_plan_locations is True and plan_rows_unambiguous
+            and all(row["binding"] == "MATCH" and row["rows"] is not None for row in coverage)):
+        # resolve() already proved exact unique declaration UIDs and full coverage.
+        # Keep original array positions, never the sorted resolved-plan ordering.
+        raw_index = {row["object_id"]: i for i, row in enumerate(design["assembly"]["items"])}
+
+        def plan_reference(item):
+            uid = item["object_id"]
+            return dict(object_id=uid, state=item["state"], installation=item["installation"],
+                        pointer=f"/assembly/items/{raw_index[uid]}")
+
+        for row in issues:
+            if row["reason"] in {"missing_part", "unexpected_dnp", "unexpected_hand"}:
+                item = refs.get(row.get("designator"))
+                if item is not None and len(item["object_id"]) <= 180 and len(item["designator"]) <= 180:
+                    row["plan_reference"] = plan_reference(item)
+        if status == "MATCH":
+            excluded = [refs[ref] for ref in sorted(refs.keys() - machine_refs)
+                        if refs[ref]["state"] == "DNP" or refs[ref]["installation"] == "hand"]
+            if excluded:
+                visible = [dict(designator=item["designator"], **plan_reference(item))
+                           for item in excluded if len(item["object_id"]) <= 180
+                           and len(item["designator"]) <= 180][:4]
+                result["plan_exclusions"] = dict(total=len(excluded), omitted=len(excluded)-len(visible),
+                                                 items=tuple(visible))
     if status == "MATCH":
         reviews = _catalogue_reviews(parsed["bom.tsv"])
         if reviews:
