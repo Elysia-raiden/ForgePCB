@@ -672,12 +672,63 @@ def _mismatch(result, lane, locator, uid):
     result["gaps"].append(_gap(f"pose_{lane}_mismatch", locator, uid))
 
 
-def _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_source, export_rows):
+def _retained_angle_subset(components, pcb, evidence, export_rows):
+    """Recover only independently comparable native rows after one angle error."""
+    identities = {ref: uid for ref, (uid, _, _) in components.items()}
+    if ({part.ref: uid for uid, part in pcb.items()} != identities
+            or type(evidence.retained_observation) is not RetainedPoseObservation
+            or type(evidence.retained_reference) is not RetainedPoseReference
+            or type(evidence.reference) is not PoseReference):
+        return None
+    reference = evidence.reference
+    side_items = reference.sides["items"]
+    if (set(reference.expected) != identities.keys() or len(side_items) != len(identities)
+            or {item["ref"]: item["object_id"] for item in side_items} != identities):
+        return None
+    # Admit the complete independent observation inventory before isolating a
+    # saved angle. In particular a duplicate, missing or wrong identity is
+    # not a row from which to recover another hard comparison in this branch.
+    catalogue = {ref: (uid, None) for ref, uid in identities.items()}
+    gaps = []
+    observed = _exported_pose_index(export_rows, catalogue, identities,
+                                    evidence.retained_observation.source.locator, gaps)
+    if (gaps or observed.keys() != identities.keys()
+            or any(row.get("object_id", identities[ref]) != identities[ref]
+                   for ref, row in observed.items())):
+        return None
+    saved, invalid = {}, []
+    for ref, (uid, _, body) in components.items():
+        try:
+            saved[ref] = uid, native_poses._pose(body, "layerId", "angle")
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            # Reuse the non-angle rules of _pose without manufacturing a valid
+            # angle. Any other malformed native field keeps the original gate.
+            if (type(body["layerId"]) is not int or body["layerId"] not in native_poses._ROLES
+                    or type(body["locked"]) is not bool):
+                return None
+            native_poses._number(body["x"])
+            native_poses._number(body["y"])
+            try:
+                native_poses.scaled_integer(str(native_poses._number(body["angle"])), "deg")
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                invalid.append(ref)
+            else:
+                return None
+    if len(invalid) != 1 or not saved:
+        return None
+    return saved, tuple(invalid)
+
+
+def _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_source, export_rows,
+                         *, invalid_saved=()):
     """Reuse both comparators on the proven identity of one original row at a time."""
     pcb_ids = {part.ref: uid for uid, part in pcb.items()}
     loc = evidence.retained_observation.source.locator
     prior = len(result["gaps"])
-    observed = _exported_pose_index(export_rows, saved, pcb_ids, loc, result["gaps"])
+    # The native record still exists: it is neither an extra observation nor
+    # an absent reference merely because its angle was not decodable.
+    catalogue = saved | {ref: (components[ref][0], None) for ref in invalid_saved}
+    observed = _exported_pose_index(export_rows, catalogue, pcb_ids, loc, result["gaps"])
     matches = {}
 
     def at(ref):
@@ -685,6 +736,8 @@ def _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_
         return f"{pcb_source}:{primary.board[key].line}", uid
 
     for ref, row in sorted(observed.items()):
+        if ref in invalid_saved:
+            continue
         locator, uid = at(ref)
         evidence_uid = pcb_ids[ref]
         try:
@@ -694,7 +747,7 @@ def _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_
             _mismatch(result, "observation", locator, uid)
         except ArithmeticError:
             result["gaps"].append(_gap("saved_or_exported_pose_unverified", locator, uid))
-    if len(matches) == len(saved) and len(result["gaps"]) == prior:
+    if not invalid_saved and len(matches) == len(saved) and len(result["gaps"]) == prior:
         result["pose_check"]["observation_state"] = "MATCH"
 
     ref = evidence.reference
@@ -703,9 +756,9 @@ def _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_
         return
     claim_loc = evidence.retained_reference.source.locator
     side_rows = {item["ref"]: item for item in ref.sides["items"]}
-    for name in sorted(saved.keys() - ref.expected.keys()):
-        result["gaps"].append(_gap("pose_reference_coverage_unverified", claim_loc, saved[name][0]))
-    for name in sorted(ref.expected.keys() - saved.keys()):
+    for name in sorted(catalogue.keys() - ref.expected.keys()):
+        result["gaps"].append(_gap("pose_reference_coverage_unverified", claim_loc, catalogue[name][0]))
+    for name in sorted(ref.expected.keys() - catalogue.keys()):
         result["gaps"].append(_gap("pose_reference_extra_row", claim_loc, side_rows[name]["object_id"]))
     for name in sorted(matches.keys() & ref.expected.keys()):
         locator, uid = at(name)
@@ -719,7 +772,7 @@ def _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_
             _mismatch(result, "reference", locator, uid)
         except ArithmeticError:
             result["gaps"].append(_gap("pose_reference_comparison_unverified", locator, uid))
-    if len(result["gaps"]) == prior and len(matches) == len(saved):
+    if not invalid_saved and len(result["gaps"]) == prior and len(matches) == len(saved):
         result["pose_check"] = dict(state="MATCH", observation_state="MATCH", coordinates="native_top/mil/deg",
                                     items=[matches[name] for name in sorted(matches)])
 
@@ -749,7 +802,28 @@ def _check_poses(result, snapshot, evidence, artifacts, *, retained=False):
         records = primary.project(poses=True)
         native_poses._layers(records)
         components = native_poses._saved_components(records)
-        saved = native_poses._saved_poses(components)
+        try:
+            saved = native_poses._saved_poses(components)
+        except _ERRORS:
+            if not retained:
+                raise
+            try:
+                raw = json.loads(original, parse_float=Decimal, object_pairs_hook=nets.unique_object)
+                export_rows = raw["value"].get("poses")
+                subset = _retained_angle_subset(components, pcb, evidence, export_rows)
+            except _ERRORS:
+                subset = None
+            if subset is None:
+                raise
+            saved, invalid = subset
+            for ref in invalid:
+                uid, key, _ = components[ref]
+                result["gaps"].append(dict(_gap("saved_pose_angle_unverified",
+                                                f"{pcb_source}:{primary.board[key].line}", uid),
+                                           input="saved_pose"))
+            _check_retained_rows(result, evidence, saved, pcb, components, primary, pcb_source,
+                                 export_rows, invalid_saved=invalid)
+            return
         pcb_ids = {part.ref: uid for uid, part in pcb.items()}
         # No tolerances or field normalization added to the existing reader.
         raw = json.loads(original, parse_float=Decimal, object_pairs_hook=nets.unique_object)
