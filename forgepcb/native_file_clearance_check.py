@@ -483,7 +483,15 @@ def check(snapshot, *, outline, thresholds) -> dict:
     issues.extend(_upstream(row, "coverage") for row in rectangles["issues"] if row["state"] == "UNVERIFIED")
     try:
         traces = _numeric_routes(sources, extents, frame)
-        issues.extend(_upstream(row, "coverage") for row in traces["issues"])
+        route_issues = [_upstream(row, "coverage") for row in traces["issues"]]
+        # Global native layer admission precedes dependent coverage diagnostics.
+        # Retain every issue and leave previously known hard errors ahead.
+        layer_blockers = [row for row in route_issues if row["code"] in ("LAYER_EVIDENCE", "LAYER_STACK")]
+        if layer_blockers:
+            first_unverified = next((i for i, row in enumerate(issues) if row["state"] == "UNVERIFIED"),
+                                    len(issues))
+            issues[first_unverified:first_unverified] = layer_blockers
+        issues.extend(row for row in route_issues if row["code"] not in ("LAYER_EVIDENCE", "LAYER_STACK"))
         objects, expected, actual, complete = _collect(sources, rectangles, pads["assignments"], traces, issues)
     except _ERRORS:
         issues.append(_issue("UNVERIFIED", "coverage", "SAVED_COPPER_INVENTORY_UNVERIFIED",
