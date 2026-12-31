@@ -3,8 +3,10 @@
 from dataclasses import replace
 from uuid import uuid4
 
-from .logical_direction_matters import PeriodicBasisEvidence, PeriodicCoverage, PeriodicRead, PeriodicSubject
+from .logical_continuation import Cut
+from .logical_direction_matters import MatterAuthority, PeriodicBasisEvidence, PeriodicCoverage, PeriodicRead, PeriodicSubject
 from .logical_direction_triggers import PeriodicProgress
+from .logical_direction_review import Review
 from .logical_periodic_consumption import (
     PeriodicActionResult, PeriodicConsumption, PeriodicItemView, PeriodicReceipt, PeriodicReceiptClue,
     PeriodicReceiptRead, PeriodicTicket, PeriodicView,
@@ -41,7 +43,8 @@ _REFUSALS = _AUTHORITY_UNAVAILABLE | {
 
 
 def _project(view, snapshot):
-    if type(view) is not PeriodicView or view.state != "CURRENT":
+    if (type(view) is not PeriodicView or view.state != "CURRENT"
+            or view.reason != "periodic_processing_state_verified"):
         return None
     item = view.item
     if type(item) is not PeriodicItemView or item.state not in _STATES or type(item.ticket) is not PeriodicTicket:
@@ -93,11 +96,16 @@ def periodic_direction_reader(*, authorize):
 
 
 def _progress_projection(value, snapshot):
-    if type(value) is not PeriodicRead or value.state != "CURRENT":
+    if (type(value) is not PeriodicRead or value.state != "CURRENT"
+            or value.reason not in ("periodic_threshold_not_reached", "periodic_current_review_verified",
+                                    "periodic_current_comparison_not_comparable")):
+        return None
+    if type(value.review) is Review and value.review.reason == "current_review_authority_unavailable":
         return None
     progress, subject, coverage = value.progress, value.subject, value.coverage
     if (type(progress) is not PeriodicProgress or type(subject) is not PeriodicSubject
-            or type(coverage) is not PeriodicCoverage or subject.coverage != coverage):
+            or type(coverage) is not PeriodicCoverage or subject.coverage != coverage
+            or type(subject.authority) is not MatterAuthority or type(subject.cut) is not Cut):
         return None
     cut = subject.cut
     if (type(cut.generation) is not int
