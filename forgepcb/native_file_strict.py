@@ -334,7 +334,7 @@ def _assembly_tables(report):
     if shared is not None:
         return dict(scope, **shared)
     outcome = consumers.get("assembly_tables", {})
-    scope["tables"] = _table_coverage(outcome)
+    scope["tables"] = _table_coverage(outcome, include_expected=True)
     if outcome.get("state") == "MATCH":
         # This bounded hint is separate from strict issues and the summary.
         reviews = outcome.get("procurement_reviews")
@@ -432,10 +432,18 @@ def _table_capture_issues(gaps):
             for role, (reason, file) in gaps.items()]
 
 
-def _table_coverage(outcome):
+def _table_coverage(outcome, *, include_expected=False):
     # Finite fixed-format receipt, no original bytes or unbounded item lists.
-    return tuple({key: row[key] for key in ("table", "binding", "rows")}
-                 for row in outcome.get("tables", ()))
+    # Only the explicit assembly-tables domain displays the existing bound plan count.
+    rows = []
+    for row in outcome.get("tables", ()):
+        visible = {key: row[key] for key in ("table", "binding", "rows")}
+        if include_expected:
+            count = row.get("expected")
+            if type(count) is int and count >= 0:
+                visible["expected"] = count
+        rows.append(visible)
+    return tuple(rows)
 
 
 def _audit_state(status):
