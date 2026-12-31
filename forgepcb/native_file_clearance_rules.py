@@ -109,15 +109,15 @@ def read_rules(snapshot: NativeFileSnapshot, *,
         return stop("CLEARANCE_RULE_FORMAT_UNVERIFIED", "规则不是支持的唯一键 JSON")
     if type(raw) is not dict or raw.get("format") != RULES_FORMAT:
         return stop("CLEARANCE_RULE_FORMAT_UNVERIFIED", "规则格式未获支持", "format")
+    for key in _SCOPE_FIELDS:
+        if key not in raw or type(raw[key]) is not str or raw[key] != getattr(supplied, key):
+            return stop("CLEARANCE_RULE_SCOPE_UNVERIFIED", "规则原件声明与独立留存来源或版本不符", key)
     if raw.keys() != _KEYS:
         issues = [_issue("CLEARANCE_RULE_FIELD_MISSING", "缺显式必填规则字段", path, key)
                   for key in sorted(_KEYS - raw.keys())]
         if raw.keys() - _KEYS:
             issues.append(_issue("CLEARANCE_RULE_FIELD_UNSUPPORTED", "含未声明支持的规则字段", path))
         return _absent(*issues)
-    for key in _SCOPE_FIELDS:
-        if type(raw[key]) is not str or raw[key] != getattr(supplied, key):
-            return stop("CLEARANCE_RULE_SCOPE_UNVERIFIED", "规则原件声明与独立留存来源或版本不符", key)
     if raw["unit"] != "mil":
         return stop("CLEARANCE_RULE_UNIT_UNVERIFIED", "仅支持显式 mil 规则，不猜单位或换算", "unit")
     layers = raw["native_layers"]
