@@ -462,7 +462,31 @@ def analyze(parent, current, *, operands, native_layer: int, net_id: str,
     result.update(evaluated=True, pieces_complete=True,
                   intent_complete=comparison["coverage_complete"])
     if main["state"] != "CONNECTED" or not comparison["coverage_complete"]:
-        issues.append(_issue("RESIDUAL_REVIEW_COVERAGE_UNVERIFIED", "主路、有效端点意图或拓扑检索未形成完整证据"))
+        issue = _issue("RESIDUAL_REVIEW_COVERAGE_UNVERIFIED", "主路、有效端点意图或拓扑检索未形成完整证据")
+        # The saved pair may be disconnected with valid geometry. Locate the
+        # two already bound current PAD_NET endpoints, not the break position.
+        # Preserve the original generic issue when either location is absent.
+        if main["state"] == "DISCONNECTED":
+            from .native_file_expected_terminals import BoundTerminal, TerminalLocator
+            locations = []
+            for key in anchor_pad_net_ids:
+                matches = [t.terminal.pad_net_source for t in operands.current
+                           if t.cut == "current" and t.purpose == "ACTIVE"
+                           and type(t.terminal) is BoundTerminal
+                           and type(t.terminal.pad_net_source) is TerminalLocator
+                           and t.terminal.pad_net_source.object_id == key]
+                if len(matches) != 1:
+                    break
+                loc = matches[0]
+                if (type(loc) is not TerminalLocator or type(loc.line) is not int or loc.line <= 0
+                        or loc.path != current.pcb.relative_path or loc.domain != "PCB"
+                        or loc.document != current.pcb.document_id or loc.kind != "PAD_NET"):
+                    break
+                locations.append(loc)
+            if len(locations) == 2:
+                issue.update(location=asdict(locations[0]), related=[asdict(locations[1])],
+                             version="current", cause="saved_pair_disconnected")
+        issues.append(issue)
         return result
     result["state"] = "OBSERVED"
     result["observations"] = [row for row in comparison["observations"] if row["state"] in ("ACTIVE_PATH", "RETAINED")]
