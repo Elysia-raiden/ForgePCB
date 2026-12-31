@@ -169,6 +169,61 @@ def _narrow_blockers(saved, projected, left, right, issues):
     return blocked_keys, blocked_owners, blocked_locals, broad
 
 
+def _witnessed_pad_owner_gap(snapshot, saved, location):
+    # An assignment refusal must not erase a separately verified, exact
+    # saved endpoint. A library locator is evidence of its literal only,
+    # not a replacement embedded assignment or a guessed net.
+    if saved["state"] != "READ" or type(location) is not dict:
+        return None
+    path, pcb = snapshot.pcb.relative_path, snapshot.pcb.document_id
+    pair = _pad_net_key(location.get("object_id"))
+    if pair is None or not _record_source(location, kind="PAD_NET", domain="PCB", path=path, document=pcb):
+        return None
+    candidates = [row for row in saved["items"] if _row_keys(row) == pair]
+    if len(candidates) != 1:
+        return None
+    row = candidates[0]
+    owner, pin = pair[0]
+    if (not _same_locator(location, row.get("pad_net_source"))
+            or not _record_source(row.get("component_source"), kind="COMPONENT", domain="PCB",
+                                  path=path, document=pcb, object_id=owner)
+            or not _label(row.get("uid"), 400)):
+        return None
+    issue = _issue("UNVERIFIED", "PAD_NET_OWNER", saved=row)
+    try:
+        document, origins, records = pcb_preflight._captured_native_records(
+            snapshot.pcb.data, snapshot.entry.data, path, snapshot.entry.relative_path)
+        if document != pcb:
+            return issue
+        component = records["COMPONENT"][owner]
+        origin = asdict(origins.on(pcb, owner))
+        if not _same_locator(origin, row["component_source"]):
+            return issue
+        attrs = [attr["value"] for attr in records["ATTR"].values()
+                 if attr.get("key") == "Footprint"
+                 and board.normalized(native_poses._text(attr["parentId"])) == owner]
+        if len(attrs) > 1:
+            return issue
+        footprint = native_poses._saved_field(
+            component["attrs"], {"Footprint": attrs[0]} if attrs else {}, "Footprint")
+        libraries = pcb_preflight._captured_footprints(snapshot.pcb.data, pcb, origins)
+        roster = pcb_preflight._embedded_pad_roster(libraries[footprint], component["layerId"], footprint, origins)
+        if pin in roster:
+            local, _ = roster[pin]
+            if local == pair[1][1]:
+                # This is not a witnessed missing or conflicting literal.
+                return None
+            pad_origin = asdict(origins.on(footprint, local))
+            if _record_source(pad_origin, kind="PAD", domain="FOOTPRINT", path=path,
+                              document=footprint, object_id=local):
+                issue["related_locator"] = _location(pad_origin)
+    except pcb_preflight._NATIVE_ERRORS:
+        # The left endpoint was independently read, but no library original
+        # is claimed if the participating footprint cannot be established.
+        pass
+    return issue
+
+
 def _witnessed_missing(snapshot, reported, left, right):
     """Bind explicit partial-coverage issues to actual current native rows.
 
@@ -277,6 +332,11 @@ def compare(snapshot, projected: dict) -> dict:
         for gap in projected.get("gaps", ()):
             if gap.get("scope") == "assignments":
                 loc = gap.get("location") or {}
+                if gap.get("code") == "PAD_NET_OWNER":
+                    witnessed = _witnessed_pad_owner_gap(snapshot, saved, loc)
+                    if witnessed is not None:
+                        issues.append(witnessed)
+                        continue
                 issues.append(_issue("UNVERIFIED", gap.get("code", "embedded_endpoint_assignments_unverified"),
                                      original={"file": loc.get("path"), "line": loc.get("line"),
                                                "native_object_id": loc.get("object_id"),
