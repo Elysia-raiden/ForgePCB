@@ -211,6 +211,10 @@ def _review(held, registration, files, artifacts, journal):
                 and type(location[1]) is int and 2 <= location[1] <= workbooks.LIMITS["rows"]):
             role, row = location
             raise workbooks.WorkbookError(f"{error} [role={role}, row={row}]") from None
+        role = getattr(error, "_source_header_role", None)
+        if (type(error) is workbooks.WorkbookError and type(role) is str and role in ("BOM", "PNP")
+                and error.args == ("BOM/PNP header unsupported, reordered, duplicated or missing",)):
+            raise workbooks.WorkbookError(f"{error} [role={role}]") from None
         raise
     pcb_file,=[d.path for d in docs if d.role=="pcb" and d.uid==held.requested.pcb]
     places=cut._saved_positions(pcb_file,files[pcb_file],held.requested.pcb)

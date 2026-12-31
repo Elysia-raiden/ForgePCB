@@ -296,8 +296,15 @@ def row_records(b,header):
             last=i
             records[i]=cell_value(node,shared)
         rows[r]=tuple(records.get(j,Cell(f"{colname(j)}{r}","missing_cell",None)) for j in range(1,len(header)+1))
-    require(1 in rows and tuple(x.text for x in rows[1])==header and all(x.kind=="text" for x in rows[1]),
-            "BOM/PNP header unsupported, reordered, duplicated or missing")
+    if not (1 in rows and tuple(x.text for x in rows[1])==header and all(x.kind=="text" for x in rows[1])):
+        error = WorkbookError("BOM/PNP header unsupported, reordered, duplicated or missing")
+        # Private provenance only for the two exact existing parser contracts;
+        # standalone type, text and args remain unchanged.
+        if header is BOM_HEAD:
+            error._source_header_role = "BOM"
+        elif header is PNP_HEAD:
+            error._source_header_role = "PNP"
+        raise error
     require(not dim or int(mm[2])>=max(rows),"worksheet rows outside declared dimension")
     require(list(rows)==list(range(1,max(rows)+1)),"row gap not supported")
     effective=[]; tail=[]
