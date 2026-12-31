@@ -346,7 +346,13 @@ def _bom(b):
     for i,cells in rows:
         n,qty,_,rd,foot,*fields=cells
         require(integer(n,1)==len(groups)+1,"BOM row number is not consecutive")
-        q=integer(qty,1)
+        try:
+            q=integer(qty,1)
+        except WorkbookError as error:
+            # The exact supported BOM header and current worksheet row have
+            # already been validated. Keep the original error and cell value private.
+            error._source_row = ("BOM", i)
+            raise
         rr=tuple(ref(x) for x in required_text(rd,"missing BOM Designator").split(","))
         if len(rr) != q:
             error = WorkbookError("BOM quantity does not equal explicit designators")
@@ -390,7 +396,12 @@ def _pnp(b):
                 error._source_coordinate = ("PNP", i, column, c.address)
                 raise
         m=tuple(coordinates)
-        pins=integer(cs[9],1)
+        try:
+            pins=integer(cs[9],1)
+        except WorkbookError as error:
+            # Same existing role/row provenance; no new parser policy.
+            error._source_row = ("PNP", i)
+            raise
         layer=required_text(cs[10],"missing board layer")
         require(layer in ("T","B"),"unsupported board face")
         require(cs[11].kind=="number","rotation must be a numeric cell")
