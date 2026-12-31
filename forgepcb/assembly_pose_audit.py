@@ -210,7 +210,7 @@ def _check(actual, expected):
     return dict(status="MISMATCH" if differing else "MATCH", fields=differing)
 
 
-def _position(projection, actual, uid, ref):
+def _position(projection, actual, uid, ref, *, localize=False):
     if projection is None:
         return dict(status="UNKNOWN", reason="position_table_unverified")
     rows, repeats = projection
@@ -226,8 +226,41 @@ def _position(projection, actual, uid, ref):
     try:
         pose = _pose(row)
     except (ValueError, TypeError, ArithmeticError):
-        return dict(status="MISMATCH", reason="invalid_position", line=line)
+        result = dict(status="MISMATCH", reason="invalid_position", line=line)
+        if localize:
+            # Use the same parsers, only after the original parse refused.
+            # A failed literal is not a measured offset or a physical mismatch.
+            fields = []
+            for field, parser, literal in (
+                    ("x_nm", placement.length, row["Mid X"]),
+                    ("y_nm", placement.length, row["Mid Y"]),
+                    ("rotation_mdeg", lambda text: scaled_integer(text, "deg"), row["Rotation"])):
+                try:
+                    parser(literal)
+                except (ValueError, TypeError, ArithmeticError):
+                    fields.append(field)
+            result["fields"] = tuple(fields)
+        return result
     return _check(actual, pose) | {"line": line}
+
+
+def _coordinate_source_issues(declared):
+    """Localize a known invalid intent; do not grant coordinates or reparse a cut."""
+    assembly = declared.get("assembly")
+    if type(assembly) is not dict:
+        return ()
+    coordinates = assembly.get("coordinates")
+    if type(coordinates) is not dict:
+        return ("assembly_coordinate_contract_unverified",)
+    issues = []
+    for key, expected in assembly_plan._COORDINATES.items():
+        if key not in coordinates:
+            issues.append("assembly_coordinate_" + key + "_missing")
+        elif coordinates[key] != expected:
+            issues.append("assembly_coordinate_" + key + "_unverified")
+    if coordinates.keys() - assembly_plan._COORDINATES.keys():
+        issues.append("assembly_coordinate_contract_unverified")
+    return tuple(issues)
 
 
 def audit(root, design: bytes, tables: dict, *, report: bytes | None, observations: bytes | None,
@@ -309,7 +342,20 @@ def _audit(design, tables, *, report, observations, anchor, read_poses, snapshot
     # is admitted. Do not try to resolve the unbound pose from the filesystem.
     if not reconciled["tables"]:
         result["status"] = reconciled["status"]
-        return stop("assembly_candidate_not_bound", role="tables")
+        stop("assembly_candidate_not_bound", role="tables")
+        if scoped and reconciled["issues"] == ({"reason": "invalid_assembly_intent"},):
+            reasons = _coordinate_source_issues(declared)
+            if reasons:
+                # The report passed its header/hash/cut gate. The original
+                # invalid intent reason belongs to the held design, not that
+                # report. Keep it first and avoid a duplicate in projection;
+                # the lower reconciliation reader and its verdict are unchanged.
+                result["reconciliation"] = dict(reconciled, issues=())
+                result["issues"] = (
+                    {"reason": "invalid_assembly_intent", "role": "design"},
+                    *({"reason": reason, "role": "design"} for reason in reasons),
+                    *result["issues"])
+        return result
     if reconciled["status"] == "MISMATCH":
         result["status"] = "MISMATCH"
 
@@ -336,7 +382,7 @@ def _audit(design, tables, *, report, observations, anchor, read_poses, snapshot
     for item in plan["items"]:
         uid, ref = item["object_id"], item["designator"]
         actual = exact[uid]
-        assessed = {name: (_position(tables_by_name[name], actual, uid, ref)
+        assessed = {name: (_position(tables_by_name[name], actual, uid, ref, localize=scoped)
                            if name == "positions.tsv" or item["included"] else dict(status="NOT_APPLICABLE"))
                     for name in _TABLES}
         pose = {key: str(value) if key in ("x_nm", "y_nm") else value
