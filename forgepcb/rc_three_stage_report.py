@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from . import assembly_window_contract, client_netlists, rc_bracketed_endpoint as rc, rc_stage_report as edges
+from .rc_operating_conditions import _operating_conditions
 
 
 @dataclass(frozen=True)
@@ -115,7 +116,11 @@ def _middle(plan,evidence,others,edge):
         edges._need(subtotals[0]==subtotals[1],'MIDDLE_WINDOWS_DISAGREE')
         for win,value in zip(row['windows'],values,strict=True):
             win['observed_side_literals']=value
-        return row|dict(status='REJECTED_BILATERAL_VALUE_SPLIT',observed_side_literals=subtotals[0])
+        # Only the common context already checked independently in both middle windows;
+        # no middle midpoint endpoint or whole-stage nominal RC is inferred.
+        verified_context={k:identity[k] for k in ('project','board','schematic','page','pcb')}
+        return row|dict(status='REJECTED_BILATERAL_VALUE_SPLIT',observed_side_literals=subtotals[0],
+                        verified_context=verified_context)
     except edges._Absent as exc:
         return _none(row,str(exc))
     except (ValueError,TypeError,LookupError,AttributeError,ArithmeticError,RecursionError):
@@ -135,4 +140,5 @@ def review_rc_three_stages(early_plan,middle_plan,post_plan,*,early=None,middle=
         result['edge_comparison']=edge['comparison']
     else:
         result['edge_reason']=edge.get('reason')
+    result['operating_conditions']=_operating_conditions(result['stages'],edge['status'])
     return result
