@@ -126,6 +126,10 @@ class BoardReadClient:
                 outgoing=outgoing[n:]
             self._out.flush()
             response=self._in.readline(_MAX_FRAME+1)
+            if type(response) is bytes and response == b"":
+                self._drop()
+                raise BoardClientProtocolError(
+                    "invalid board host response or broken pipe: response stream ended before a reply") from None
             if type(response) is not bytes or len(response)>_MAX_FRAME or not response.endswith(b"\n"):
                 raise ValueError("missing or oversized board reply frame")
             result,key=_reply(response,request["op"])
