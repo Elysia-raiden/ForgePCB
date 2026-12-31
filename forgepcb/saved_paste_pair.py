@@ -59,6 +59,19 @@ def _reason(ex):
     return 'saved_paste_geometry_unverified'
 
 
+
+def _member_reason(ex):
+    """Identify only the member reader's missing selected footprint lookup."""
+    if type(ex) is KeyError and len(ex.args) == 1:
+        missing = ex.args[0]
+        if (type(missing) is tuple and len(missing) == 2
+                and type(missing[0]) is str and missing[0] == 'FOOTPRINT'
+                and type(missing[1]) is str and 0 < len(missing[1]) <= 160
+                and missing[1] == missing[1].strip() and missing[1].isprintable()):
+            return 'selected_footprint_original_missing'
+    return _reason(ex)
+
+
 def _fixed(n: Decimal):
     s=format(n, 'f')
     return '0' if n==0 else s.rstrip('0').rstrip('.') if '.' in s else s
@@ -108,7 +121,7 @@ def compare(independent, *, before_members, after_members, limit=8):
             try:
                 observed.append(geometry.member(cut,uid))
             except _ERRORS as ex:
-                fail=dict(uid=uid,state='UNVERIFIED',reason=_reason(ex),side=side)
+                fail=dict(uid=uid,state='UNVERIFIED',reason=_member_reason(ex),side=side)
                 break
         if fail:
             results.append(fail)
