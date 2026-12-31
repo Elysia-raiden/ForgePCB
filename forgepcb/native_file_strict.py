@@ -305,7 +305,8 @@ def _assembly_compare(report):
         issue = _issue(row["state"], row["reason"], input="assembly_intent", file=row.get("locator"),
                        object_id=row.get("uid"), object_ref=row.get("designator"), pin=row.get("number"),
                        next_step=row.get("next_action", "compare_declared_and_saved_component"))
-        if row["reason"] in {"missing_saved_pin", "unexpected_saved_pin"}:
+        if (row["reason"] in {"missing_saved_pin", "unexpected_saved_pin"} or
+                (row["state"] == "MISMATCH" and row["reason"] == "saved_footprint_name_mismatch")):
             related = _label(row.get("related_locator"), 230)
             if related is not None:
                 issue["related_locator"] = related

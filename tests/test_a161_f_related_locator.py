@@ -159,9 +159,34 @@ class StrictRelatedLocator(unittest.TestCase):
             self.assertEqual(reads[name], 0)
         issues = {x["reason"]: x for x in domain_map(single)["assembly"]["issues"]}
         self.assertIn("saved_footprint_name_mismatch", issues)
-        self.assertNotIn("related_locator", issues["saved_footprint_name_mismatch"])
+        # The admitted saved Footprint ATTR is a real second role for this UID.
+        # Preserve the original pin whitelist and first hard issue; add only
+        # the explicitly verified footprint mismatch, never other reasons.
+        footprint = issues["saved_footprint_name_mismatch"]
+        self.assertEqual((footprint["state"], footprint["object_id"], footprint["pin"],
+                          footprint["file"], footprint["related_locator"]),
+                         ("MISMATCH", "A44-F-U2", None,
+                          "assembly_intent/assembly.json#/parts/1/footprint/name",
+                          "board.epcb2:10"))
+        raw, _, _ = raw_inputs(roster=True, footprint=True)
+        original = raw["board.epcb2"].splitlines()
+        comp_header, _, comp_body = original[6].partition(b"||")
+        attr_header, _, attr_body = original[9].partition(b"||")
+        component = json.loads(comp_header)
+        self.assertEqual((component["type"], component["id"],
+                          json.loads(comp_body[:-1])["attrs"]["Unique ID"]),
+                         ("COMPONENT", "pcb-b", "A44-F-U2"))
+        self.assertEqual((json.loads(attr_header)["type"], json.loads(attr_body[:-1])),
+                         ("ATTR", {"parentId": "pcb-b", "key": "Footprint", "value": "PKG-B"}))
+        declared = json.loads(raw["assembly.json"])["parts"][1]
+        self.assertEqual((declared["object_id"], declared["footprint"]["name"]), ("A44-F-U2", "MIS"))
         self.assertEqual(set(k for k, v in issues.items() if "related_locator" in v),
-                         {"missing_saved_pin", "unexpected_saved_pin"})
+                         {"missing_saved_pin", "unexpected_saved_pin", "saved_footprint_name_mismatch"})
+        self.assertEqual((issues["missing_saved_pin"]["related_locator"],
+                          issues["unexpected_saved_pin"]["related_locator"]),
+                         ("board.epcb2:7", "assembly_intent/assembly.json#/parts/1/pins"))
+        self.assertEqual(single["strict"]["summary"]["first"],
+                         issues["missing_saved_pin"] | {"domain": "assembly"})
         rc, single, reads = cases(("saved-pcb-nets",), roster=True, pcb_case="missing", instrument=True)
         self.assertEqual(rc, 1)
         for name in ("assembly.json", "sch-table.json", "pin-inventory.json"):
