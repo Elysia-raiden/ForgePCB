@@ -254,8 +254,22 @@ def compare_closed_archive_windows(expected, first, second, *, trace):
             _require(type(a.held) is single.HeldAssemblyWindow and type(a.registration) is board_netlists.BoardPair
                      and type(a.artifacts) is dict and type(a.files) is dict, "invalid window archive argument")
         order=_order(first,second,expected,_trace(trace,expected))
-        left,right=(single.review_single_window(a.held,a.registration,files=a.files,artifacts=a.artifacts,
-                                               journal=a.journal) for a in (first,second))
+        reviewed=[]
+        for role,a in (("FIRST",first),("SECOND",second)):
+            try:
+                reviewed.append(single.review_single_window(a.held,a.registration,files=a.files,
+                                                           artifacts=a.artifacts,journal=a.journal))
+            except books.WorkbookError as exc:
+                # Only the exact already-bound single-window header rejection
+                # identifies its table role. _order has independently fixed the
+                # window roles before this iteration; do not infer either from bytes.
+                if type(exc) is books.WorkbookError and exc.args in (
+                        ("BOM/PNP header unsupported, reordered, duplicated or missing [role=BOM]",),
+                        ("BOM/PNP header unsupported, reordered, duplicated or missing [role=PNP]",)):
+                    raise ArchiveMismatch("archive lineage or single-window evidence rejected: "
+                                          +str(exc)+" [window="+role+"]") from exc
+                raise
+        left,right=reviewed
         x,y=first.artifacts,second.artifacts
         return dict(status="REFERENCE_ONLY", scope="two_distinct_ordered_closed_archive_windows",
                     ordered_source_sha256=expected.trace_sha256, reopen_source_lines=order,
