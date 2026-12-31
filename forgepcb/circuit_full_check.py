@@ -291,8 +291,7 @@ def _combined(args, workspace, state, origin, historical, timing, *, frontier):
                                    args.finding_index.resolve(strict=True), control_path=control,
                                    expected_origin=origin, expected_pin=args.pin, target=target,
                                    validity_file=window, expected_validity_sha256=expected_sha, clock=clock)
-        mark = dict(scope=target.scope, state=readback["state"], validity=readback["validity"],
-                    reason=readback["reason"], observed_count=len(readback["observed"]))
+        mark = _rc_mark(target, readback)
         results.append(mark)
         if readback["state"] != "VERIFIED_CURRENT":
             current_rc_complete = False
@@ -423,6 +422,61 @@ def _current_reference_jobs(args, workspace, origin, current):
         return {}
 
 
+def _rc_mark(target, readback):
+    """Keep original scope/status and a private, bounded software observation.
+
+    Neither an observed result nor an independently valid current reference is
+    an actual electrical measurement.  The terminal publication gate still owns
+    the decision to display any current job references.
+    """
+    from .circuit_current_receipts import ObservedReceipt, ReceiptCut, ReceiptTarget
+    from .receipts import CheckResult, assess_evidence
+
+    mark = dict(scope=target.scope, state=readback["state"], validity=readback["validity"],
+                reason=readback["reason"], observed_count=len(readback["observed"]))
+    cut, observed = readback["cut"], readback["observed"]
+    if (type(target) is not ReceiptTarget or type(cut) is not ReceiptCut
+            or type(observed) is not tuple):
+        return mark
+    if (mark["state"] == "VERIFIED_CURRENT" and
+            (mark["validity"] != "ASSERTED" or readback["current_receipts"] != observed)):
+        return mark
+    rows = []
+    for item in observed:
+        if (type(item) is not ObservedReceipt or item.target != target or item.cut != cut
+                or type(item.result) is not CheckResult or not _SHA256.fullmatch(item.job_id)):
+            return mark
+        evidence = assess_evidence(item.result, key=(target.check_id, target.scope),
+                                   input_hash=target.input_hash)
+        if evidence.validity == "STALE":
+            return mark
+        rows.append((item.job_id, evidence.reported_verdict, evidence.effective_verdict))
+    mark["_software_observations"] = tuple(rows)
+    return mark
+
+
+def _software_projection(row, jobs):
+    """A bounded result projection, not another validity or release check."""
+    observed = row.get("_software_observations", ())
+    kind = "UNKNOWN"
+    if observed and len(observed) == row["observed_count"]:
+        if (row["state"] == "VERIFIED_CURRENT" and row["validity"] == "ASSERTED"
+                and jobs and tuple(jobs) == tuple(item[0] for item in observed)):
+            kind = "CURRENT_REFERENCE"
+        elif row["state"] == "HOLD" and not jobs:
+            kind = "OBSERVED_ONLY"
+    if kind == "UNKNOWN":
+        observed = ()
+    reported = tuple(item[1] for item in observed)
+    effective = tuple(item[2] for item in observed)
+    distinct = set(effective)
+    observed_verdict = effective[0] if len(distinct) == 1 and effective[0] in ("PASS", "FAIL") else "UNKNOWN"
+    return dict(kind="SOFTWARE_SIMULATION", state=kind, observed_verdict=observed_verdict,
+                current_verdict=observed_verdict if kind == "CURRENT_REFERENCE" else "UNKNOWN",
+                reported_verdicts=reported, effective_verdicts=effective,
+                actual_measurement=dict(state="UNKNOWN", reason="software_result_is_not_actual_measurement"))
+
+
 def _public_rc(rows, references):
     visible = []
     for row in rows:
@@ -436,8 +490,10 @@ def _public_rc(rows, references):
         if not jobs and row["state"] == "VERIFIED_CURRENT":
             row = row | dict(state="HOLD", validity="UNASSERTED", observed_count=0,
                              reason="rc_reference_publication_unverified")
+        software = _software_projection(row, jobs)
+        row = {key: value for key, value in row.items() if key != "_software_observations"}
         visible.append(row | dict(
-            execution="NOT_RUN",
+            execution="NOT_RUN", software_result=software,
             current_reference=dict(state="DIRECT_REFERENCE" if jobs else "UNKNOWN", source_job_ids=jobs)))
     return visible
 
