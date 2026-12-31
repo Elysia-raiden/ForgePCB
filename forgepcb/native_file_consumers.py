@@ -282,9 +282,16 @@ def project_embedded_pads(snapshot, *, raw, outline, compare=(), partial_assignm
     # Scope errors are not a mismatch in the saved board. Expose the real
     # failing input on either explicitly selected geometry comparison only.
     if blocker is not None:
-        for row in result.get("comparisons", {}).values():
+        for name, row in result.get("comparisons", {}).items():
             if row["state"] == "UNVERIFIED":
-                row["issues"] = (blocker, *row.get("issues", ()))
+                issues = row.get("issues", ())
+                if name == "board_frame" and outline is not None:
+                    # An explicitly supplied but rejected outline is not absent.
+                    # Keep the precise binding blocker instead of its derived gap.
+                    issues = tuple(issue for issue in issues
+                                   if not (issue.get("scope") == "board_frame"
+                                           and issue.get("code") == "INDEPENDENT_OUTLINE_MISSING"))
+                row["issues"] = (blocker, *issues)
     return result
 
 
