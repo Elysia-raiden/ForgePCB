@@ -143,7 +143,18 @@ def _review(held, registration, files, artifacts, journal):
     _need(type(held.page_order) is tuple and 0 < len(held.page_order) <= PAGE_LIMIT and
           len(held.page_order)==len(pages) and set(held.page_order)==pages, "ordered page census is incomplete")
     roles=(*ARTIFACTS,*("PAGE:"+p for p in held.page_order),*("PAGE_SCH:"+p for p in held.page_order))
-    expected=cut._stamps(held.artifact_roles,roles=roles)
+    try:
+        expected = cut._stamps(held.artifact_roles, roles=roles)
+    except cut.CutMismatch as error:
+        # This message is reached only after the individual retained stamp
+        # records were validated; name only absent known workbook roles.
+        if str(error) == "wrong retained export roles":
+            provided = {stamp.name for stamp in held.artifact_roles}
+            missing = [role for role in ("BOM", "PNP") if role not in provided]
+            if missing:
+                raise cut.CutMismatch(str(error) + "; missing independently retained workbook roles: " +
+                                      ", ".join(missing)) from None
+        raise
     for role in ARTIFACTS:
         maximum=workbooks.LIMITS["archive_bytes"] if role in ("BOM","PNP") else nf._FILE_LIMIT
         _need(expected[role].size<=maximum,"artifact role size unsupported: "+role)
@@ -169,8 +180,18 @@ def _review(held, registration, files, artifacts, journal):
     raw_pages={u:artifacts["PAGE:"+u] for u in held.page_order}
     hashes={u:expected["PAGE:"+u].sha256 for u in held.page_order}
     report=page_roles.review_board(registration,held.requested,same,held.session,originals,raw_pages,hashes)
-    coverage=workbooks.compare_workbook_references(registration,held.requested,same,held.session,originals,
-                                                  bom_raw=artifacts["BOM"],pnp_raw=artifacts["PNP"])
+    try:
+        coverage = workbooks.compare_workbook_references(registration, held.requested, same, held.session, originals,
+                                                         bom_raw=artifacts["BOM"], pnp_raw=artifacts["PNP"])
+    except workbooks.WorkbookError as error:
+        # Location is only public here: all independent artifact roles, bytes
+        # and window journal have already passed. Do not reinterpret a table.
+        location = getattr(error, "_source_row", None)
+        if (type(location) is tuple and len(location) == 2 and location[0] in ("BOM", "PNP")
+                and type(location[1]) is int and 2 <= location[1] <= workbooks.LIMITS["rows"]):
+            role, row = location
+            raise workbooks.WorkbookError(f"{error} [role={role}, row={row}]") from None
+        raise
     pcb_file,=[d.path for d in docs if d.role=="pcb" and d.uid==held.requested.pcb]
     places=cut._saved_positions(pcb_file,files[pcb_file],held.requested.pcb)
     _need(roster=={ref:(p["uid"],p["primitive"]) for ref,p in places.items()},"saved placements differ from in-window roster")

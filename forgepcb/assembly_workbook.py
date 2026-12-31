@@ -341,7 +341,10 @@ def _bom(b):
         require(integer(n,1)==len(groups)+1,"BOM row number is not consecutive")
         q=integer(qty,1)
         rr=tuple(ref(x) for x in required_text(rd,"missing BOM Designator").split(","))
-        require(len(rr)==q,"BOM quantity does not equal explicit designators")
+        if len(rr) != q:
+            error = WorkbookError("BOM quantity does not equal explicit designators")
+            error._source_row = ("BOM", i)
+            raise error
         register_refs(rr,used)
         required_text(foot,"missing BOM footprint name")
         optional_text(cells[2])
@@ -362,7 +365,11 @@ def _pnp(b):
     seen=set(); placements=[]
     for i,cs in rows:
         r=ref(required_text(cs[0],"missing placement Designator"))
-        register_refs((r,),seen)
+        try:
+            register_refs((r,), seen)
+        except WorkbookError as error:
+            error._source_row = ("PNP", i)
+            raise
         required_text(cs[1],"missing placement Device name")
         required_text(cs[2],"missing placement Footprint name")
         m=tuple(coordinate(x) for x in cs[3:9])
