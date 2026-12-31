@@ -60,13 +60,13 @@ def _signature(data):
 
 def _scan(artifact, reached, blob_line):
     if artifact.encoding not in ("utf-8", "utf-8-sig"):
-        return {}, {}, ("unsupported_carrier_encoding",)
+        return {}, {}, ("unsupported_carrier_encoding",), set()
     resources, refs = defaultdict(list), defaultdict(list)
     faults = set()
-    history, blob_owners = Counter(), set()
+    history, blob_owners = Counter(), defaultdict(set)
     tracked, domain, document_id = 0, None, None
     if blob_line not in reached:
-        return {}, {}, ("blob_head_not_reached",)
+        return {}, {}, ("blob_head_not_reached",), set()
     for number, line in enumerate(artifact.text().replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
         if number > _MAX_LINES or len(line) > _MAX_LINE:
             faults.add("carrier_scan_limit")
@@ -122,16 +122,17 @@ def _scan(artifact, reached, blob_line):
                             tracked += 1
                             if not _key(ref[5:]):
                                 raise _Invalid
-                            blob_owners.add(oid)
+                            blob_owners[oid].add(ref[5:])
                             refs[ref[5:]].append(number)
             if tracked > _MAX_RECORDS:
                 faults.add("carrier_record_limit")
                 break
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, Base64Error):
             faults.add("unrecognized_blob_or_reference")
-    if any(history[oid] != 1 for oid in blob_owners):
+    historical_keys = {key for oid, keys in blob_owners.items() if history[oid] != 1 for key in keys}
+    if historical_keys:
         faults.add("blob_reference_history_unverified")
-    return resources, refs, tuple(sorted(faults))
+    return resources, refs, tuple(sorted(faults)), historical_keys
 
 
 def diagnose(origins, complete_files):
@@ -146,6 +147,7 @@ def diagnose(origins, complete_files):
     for file, line, domain in origins:
         relevant[file].append((line, domain))
     sources, faults = {}, Counter()
+    historical_keys = set()
     diag_bytes = 0
     for file in names:
         retained = complete_files.get(file)
@@ -161,9 +163,10 @@ def diagnose(origins, complete_files):
             faults["carrier_byte_limit"] += 1
             continue
         diag_bytes += len(artifact.raw)
-        assets, refs, bad = _scan(artifact, reached, items[0][0])
+        assets, refs, bad, affected_keys = _scan(artifact, reached, items[0][0])
         sources[file] = assets, refs
         faults.update(bad)
+        historical_keys.update(affected_keys)
     keys = {key for a, r in sources.values() for key in (a.keys() | r.keys())}
     key_counts, result = Counter(), []
     for key in sorted(keys):
@@ -177,6 +180,13 @@ def diagnose(origins, complete_files):
         state = ("ambiguous" if reason else "missing" if missing else
                  "extra" if present != len(names) else "same_payload")
         key_counts[state] += 1
+        # A separate, strictly row-local observation does not resolve the carrier fault.
+        local_observed = (set(faults) == {"blob_reference_history_unverified"}
+                          and len(names) == len(sources) == 2
+                          and key not in historical_keys
+                          and all(len(assets) == 1 for _, assets, _ in known))
+        payloads_differ = (local_observed and
+                           len({sig[1:] for _, assets, _ in known for _, sig in assets}) == 2)
         for file, assets, refs in known:
             if not assets and not refs:
                 continue
@@ -189,6 +199,10 @@ def diagnose(origins, complete_files):
                 item["resource_lines"] = tuple(line for line, _ in assets[:2])
             if refs:
                 item["reference_lines"] = tuple(refs[:2])
+            if local_observed:
+                item["observed_resource_row"] = assets[0][0]
+                if payloads_differ:
+                    item["observed_payload_bytes_differ"] = True
             result.append(item)
     result.sort(key=lambda row: (_ORDER[row["status"]], row["key"], row["file"]))
     return {"scope": scope, "coverage": "unverified" if faults else "observed", "carrier_count": len(names),
