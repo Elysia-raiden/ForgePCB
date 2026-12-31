@@ -186,6 +186,15 @@ def _review(held, registration, files, artifacts, journal):
     except workbooks.WorkbookError as error:
         # Location is only public here: all independent artifact roles, bytes
         # and window journal have already passed. Do not reinterpret a table.
+        coordinate = getattr(error, "_source_coordinate", None)
+        if (type(coordinate) is tuple and len(coordinate) == 4
+                and coordinate[0] == "PNP" and type(coordinate[1]) is int
+                and 2 <= coordinate[1] <= workbooks.LIMITS["rows"]
+                and type(coordinate[2]) is str and coordinate[2] in workbooks.COORD
+                and type(coordinate[3]) is str
+                and coordinate[3] == workbooks.colname(workbooks.PNP_HEAD.index(coordinate[2]) + 1) + str(coordinate[1])):
+            role, row, column, cell = coordinate
+            raise workbooks.WorkbookError(f"{error} [role={role}, row={row}, column={column}, cell={cell}]") from None
         location = getattr(error, "_source_row", None)
         if (type(location) is tuple and len(location) == 2 and location[0] in ("BOM", "PNP")
                 and type(location[1]) is int and 2 <= location[1] <= workbooks.LIMITS["rows"]):

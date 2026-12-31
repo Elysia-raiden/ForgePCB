@@ -372,7 +372,17 @@ def _pnp(b):
             raise
         required_text(cs[1],"missing placement Device name")
         required_text(cs[2],"missing placement Footprint name")
-        m=tuple(coordinate(x) for x in cs[3:9])
+        coordinates = []
+        for column, c in zip(COORD, cs[3:9], strict=True):
+            try:
+                coordinates.append(coordinate(c))
+            except WorkbookError as error:
+                # Private provenance of an already validated worksheet and
+                # fixed coordinate column. Standalone exception text/args
+                # and the coordinate validator's policy remain unchanged.
+                error._source_coordinate = ("PNP", i, column, c.address)
+                raise
+        m=tuple(coordinates)
         pins=integer(cs[9],1)
         layer=required_text(cs[10],"missing board layer")
         require(layer in ("T","B"),"unsupported board face")
