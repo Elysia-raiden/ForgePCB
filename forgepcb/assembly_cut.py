@@ -286,8 +286,34 @@ def review_assembly_cut(held, registration, *, board_session,workbook_session,fi
           "saved placements and original ENET identities differ")
     bom=workbooks.parse_bom(bom_raw)
     pnp=workbooks.parse_pick_place(pnp_raw)
+    placement=_placement(placements,pnp)
+    # A coordinate conflict already identifies one verified current board row
+    # and one literal PNP row. Only add locations from these same admitted
+    # records; the other report paths and shared comparison stay unchanged.
+    pnp_by_ref = {row.ref: row for row in pnp.placements}
+    ref_columns = tuple(workbooks.PNP_HEAD.index(name) for name in ("Ref X", "Ref Y"))
+    for conflict in placement["coordinate_conflicts"]:
+        ref = conflict["ref"]
+        saved_row = placements.get(ref)
+        workbook_row = pnp_by_ref.get(ref)
+        if (saved_row is None or workbook_row is None or
+                saved_row["line"] != conflict["saved_line"] or
+                workbook_row.row != conflict["placement_row"] or
+                type(workbook_row.cells) is not tuple or
+                len(workbook_row.cells) != len(workbooks.PNP_HEAD)):
+            continue
+        cells = tuple(workbook_row.cells[i] for i in ref_columns)
+        if any(type(cell) is not workbooks.Cell or cell.kind != "text" or
+               cell.address != workbooks.colname(i + 1) + str(workbook_row.row)
+               for i, cell in zip(ref_columns, cells, strict=True)):
+            continue
+        conflict["saved_source"] = dict(role="saved_pcb", path=path, document=held.requested.pcb,
+                                        uid=saved_row["uid"], primitive=saved_row["primitive"],
+                                        line=saved_row["line"])
+        conflict["placement_source"] = dict(role="PNP", worksheet_member="xl/worksheets/sheet1.xml",
+                                            row=workbook_row.row, ref_cells=[cell.address for cell in cells])
     return dict(status="REFERENCE_ONLY",scope="same_held_saved_cut_assembly_literals",cut_binding="MATCH_RETAINED_SAVED_BYTES",
                 board_session=board_session,workbook_session=workbook_session,saved_snapshot_sha256=witness,
-                retained_members=len(files),coverage=scope,placement=_placement(placements,pnp),
+                retained_members=len(files),coverage=scope,placement=placement,
                 part_numbers=_part_numbers(bom,sch,pcb),procurement_identity="UNVERIFIED",physical_identity="UNVERIFIED",
                 engineering_approval=False,authorizes_write=False,authorizes_release=False)
