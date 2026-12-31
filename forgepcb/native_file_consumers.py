@@ -285,12 +285,19 @@ def project_embedded_pads(snapshot, *, raw, outline, compare=(), partial_assignm
         for name, row in result.get("comparisons", {}).items():
             if row["state"] == "UNVERIFIED":
                 issues = row.get("issues", ())
-                if name == "board_frame" and outline is not None:
+                if name in ("board_frame", "rectangular_copper") and outline is not None:
                     # An explicitly supplied but rejected outline is not absent.
                     # Keep the precise binding blocker instead of its derived gap.
                     issues = tuple(issue for issue in issues
                                    if not (issue.get("scope") == "board_frame"
                                            and issue.get("code") == "INDEPENDENT_OUTLINE_MISSING"))
+                    if name == "rectangular_copper":
+                        # Keep the genuine frame dependency and its original
+                        # native location; attach only the already-known cause.
+                        issues = tuple(dict(issue, frame_cause=blocker["code"])
+                                       if (issue.get("code") == "BOUND_BOARD_FRAME_REQUIRED"
+                                           and "frame_cause" not in issue)
+                                       else issue for issue in issues)
                 row["issues"] = (blocker, *issues)
     return result
 
