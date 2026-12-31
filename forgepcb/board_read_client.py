@@ -151,8 +151,10 @@ class BoardReadClient:
 
     def read(self):
         with self._lock:
-            if self._closed or self._key is None:
-                raise BoardClientStateError("board channel is closed or has no registration")
+            if self._closed:
+                raise BoardClientStateError("board channel is closed")
+            if self._key is None:
+                raise BoardClientStateError("board channel has no registration")
             return self._exchange({"op":"board-observation","observation_id":self._key})
 
     def close(self):
