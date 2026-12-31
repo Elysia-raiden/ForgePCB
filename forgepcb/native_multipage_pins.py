@@ -131,13 +131,19 @@ def _board(snapshot):
     return parts
 
 
-def _preview(issues):
+def _preview(issues, *, schematic_anchors=None):
     def record(issue):
         result = dict(reason=issue.reason, role=issue.role)
         if issue.uid:
             result["uid"] = issue.uid
         if issue.pin:
             result["pin"] = issue.pin
+        # Only a missing literal pin from the fully related three-role
+        # comparison can disclose its already verified schematic anchor.
+        # It does not locate or authenticate an absent peer's pin.
+        if (schematic_anchors is not None and issue.reason == "missing_physical_pin"
+                and issue.uid in schematic_anchors):
+            result["schematic_page"], result["schematic_component_id"] = schematic_anchors[issue.uid]
         if issue.detail:
             result["detail"] = issue.detail[:_MAX_PREVIEW]
             result["detail_omitted"] = max(0, len(issue.detail) - _MAX_PREVIEW)
@@ -205,4 +211,6 @@ def diagnose(snapshot, pair):
         return unverified("multipage_operand_unverified")
     return dict(scope=_SCOPE, state="IDENTITIES_MAPPED" if result.complete else "UNVERIFIED",
                 paired_pins=len(result.pins), naming=_preview(tuple(sorted((*result.naming_issues, *naming)))),
-                coverage=_preview(result.coverage_issues))
+                coverage=_preview(result.coverage_issues,
+                                  schematic_anchors={uid: (page, atom)
+                                                     for uid, (page, atom, _, _) in pages.items()}))
