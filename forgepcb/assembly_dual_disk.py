@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from . import assembly_cut as cut, assembly_disk_source as disk, assembly_dual_archive as dual
+from . import assembly_material as material
 from . import assembly_window_contract as window, board_netlists
 
 _TRACE = "source-capture.log"
@@ -79,7 +80,35 @@ def _preflight(expected, first, second, controlled_offline):
     return _distinct_roots(first.root, second.root)
 
 
-def _compare(expected, first, second, left, right, physical_roots):
+def _material_report(first, second, left, right):
+    """Project the admitted archive operands, never load a new observation."""
+    operands = tuple(material.MaterialWindow(operand.held, operand.registration,
+                                             capture.files, capture.artifacts, capture.journal)
+                     for operand, capture in ((first, left), (second, right)))
+    report = material.compare_material_windows(*operands)
+    disk._require(report.get("status") == "REFERENCE_ONLY" and
+                  all(report.get(k) == "UNVERIFIED" for k in ("physical_identity", "procurement_identity")) and
+                  all(report.get(k) is False for k in ("live_grant", "engineering_approval",
+                                                      "authorizes_write", "authorizes_release")),
+                  "material comparison attempted unsupported authority")
+    sources = []
+    for role, label, operand in zip(("FIRST", "SECOND"), ("baseline", "current"), operands, strict=True):
+        held = operand.held
+        stamps = {stamp.name: stamp.sha256 for stamp in held.artifact_roles}
+        summary = report[label]
+        disk._require(summary.get("session") == held.session and
+                      summary.get("saved_snapshot_sha256") == held.saved_snapshot_sha256 and
+                      summary.get("journal_sha256") == held.journal_sha256 and
+                      summary.get("artifact_sha256") == {k: stamps[k] for k in ("PRE_SCH", "PRE_PCB", "BOM")},
+                      "material comparison does not match the held archive role")
+        sources.append(dict(role=role, session=held.session, saved_snapshot_sha256=held.saved_snapshot_sha256,
+                            journal_sha256=held.journal_sha256,
+                            pages=[dict(page=page, page_sha256=stamps["PAGE:"+page],
+                                        schematic_sha256=stamps["PAGE_SCH:"+page]) for page in held.page_order]))
+    return dict(comparison=report, source_windows=sources)
+
+
+def _compare(expected, first, second, left, right, physical_roots, *, include_material=False):
     disk._require(_distinct_roots(left, right) == physical_roots, "recovery root identity changed during capture")
     trace = left.companions[_TRACE]
     disk._require(trace == right.companions[_TRACE], "recovery windows carry different sequence trace bytes")
@@ -92,6 +121,8 @@ def _compare(expected, first, second, left, right, physical_roots):
         dual.ArchiveWindow(first.held, first.registration, left.files, left.artifacts, left.journal),
         dual.ArchiveWindow(second.held, second.registration, right.files, right.artifacts, right.journal),
         trace=trace)
+    if include_material:
+        result["material_report"] = _material_report(first, second, left, right)
     disk._recheck(left)
     disk._recheck(right)
     return result
@@ -160,7 +191,7 @@ def deliver_offline_recovery_windows(expected, first, second, *, artifact_files,
         sources = {plan.root: {member: _lock_member(api, plan, member, stack) for member in sorted(plan.declared)}
                    for plan in sorted(plans, key=lambda p: str(p.root).casefold())}
         left, right = (disk._read_recovery(plan, sources=sources[plan.root]) for plan in plans)
-        result = _compare(expected, first, second, left, right, roots)
+        result = _compare(expected, first, second, left, right, roots, include_material=True)
         disk._require(all(lease.current() for lease in leases), "recovery root lease retired")
         wire = json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n"
         disk._require(sink.write(wire) == len(wire), "incomplete archive delivery")
