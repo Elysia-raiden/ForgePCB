@@ -220,7 +220,7 @@ def execute(args, *, si3_authorize=None, anomaly_authorize=None, continuation_au
         return circuit_cli.command(args)
     if args.command == "native-files":
         from . import native_files
-        files = native_files.NativeFileSet(args.entry[0], tuple(args.page), args.pcb[0])
+        files = native_files.NativeFileSet(args.entry[0], tuple(args.page), args.pcb[0], tuple(getattr(args, "panel", None) or ()))
         paths = {name + "_path": (getattr(args, name) or [None])[0]
                  for name in ("evidence", "pin_inventory", "schematic_netlist", "pcb_netlist", "assembly_intent",
                               "pose_observation", "pose_reference")}
@@ -337,6 +337,8 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
     n.add_argument("--entry", required=True, action="append", type=Path, help="工程根目录下唯一的 .eprj3")
     n.add_argument("--page", required=True, action="append", type=Path, help="明确提供每一已声明 .esch2 页，可重复")
     n.add_argument("--pcb", required=True, action="append", type=Path, help="明确提供唯一的 .epcb2")
+    n.add_argument("--panel", action="append", type=Path,
+                   help="Explicit empty .epan2 carrier for ordinary observation only")
     n.add_argument("--identity", action="append", type=Path, help="独立留存的比对 JSON，不是授权")
     n.add_argument("--evidence", action="append", type=Path, help="同版独立坐标与补充原件摘要的 JSON")
     n.add_argument("--pin-inventory", action="append", type=Path, help="显式指定独立引脚表 JSON")
@@ -444,6 +446,9 @@ def main(argv=None, *, si3_authorize=None, anomaly_authorize=None, continuation_
                                              or len(args.identity or ()) > 1):
         parser.error("native-files inspect 需要恰好一个 --entry 和 --pcb，以及至多一个 --identity")
     if args.command == "native-files":
+        if args.panel and (len(args.panel) != 1 or args.identity or args.require or
+                           args.diagnose_saved_font or args.diagnose_multipage_pins):
+            parser.error("--panel supports one explicit empty panel in ordinary observation only")
         evidence_args = (args.evidence, args.pin_inventory, args.schematic_netlist, args.pcb_netlist,
                          args.assembly_intent, args.pose_observation, args.pose_reference)
         table_args = (args.verification_report, args.bom, args.positions, args.assembly_bom,

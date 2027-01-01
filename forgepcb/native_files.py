@@ -19,6 +19,7 @@ from .source_checks import Source
 IDENTITY_FORMAT = "forgepcb.native-files-identity/1"
 INSPECTION_FORMAT = "forgepcb.native-files-inspection/1"
 _SUFFIX = {"ENTRY": ".eprj3", "SCHEMATIC": ".esch2", "PCB": ".epcb2"}
+_SELECTED_SUFFIX = {**_SUFFIX, "PANEL": ".epan2"}
 _PAGE_LIMIT = 32
 _FILE_LIMIT = 16 * 1024 * 1024
 _SET_LIMIT = 32 * 1024 * 1024
@@ -41,6 +42,8 @@ class NativeFileSet:
     entry: Path
     pages: tuple[Path, ...]
     pcb: Path
+    # Explicit, ordinary-only empty panel carrier; never part of retained identity.
+    panels: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -313,14 +316,17 @@ def _absolute(path):
 def _selected(files):
     if type(files) is not NativeFileSet or type(files.pages) is not tuple or not 1 <= len(files.pages) <= _PAGE_LIMIT:
         raise _Stop("explicit_page_set_required")
+    if type(files.panels) is not tuple or len(files.panels) > 1:
+        raise _Stop("exactly_one_explicit_panel_supported")
     root = _absolute(files.entry).parent
     result = {}
-    for role, path in (("ENTRY", files.entry), ("PCB", files.pcb), *(("SCHEMATIC", p) for p in files.pages)):
+    for role, path in (("ENTRY", files.entry), ("PCB", files.pcb), *(("SCHEMATIC", p) for p in files.pages),
+                       *(("PANEL", p) for p in files.panels)):
         path = _absolute(path)
         if not path.is_relative_to(root):
             raise _Stop("outside_project_folder")
         name = path.relative_to(root).as_posix()
-        if not _relative(name) or path.suffix.lower() != _SUFFIX[role]:
+        if not _relative(name) or path.suffix.lower() != _SELECTED_SUFFIX[role]:
             raise _Stop("unexpected_file_kind", name if _relative(name) else None)
         if name.casefold() in {key.casefold() for key in result}:
             raise _Stop("duplicate_selected_path", name)
@@ -387,16 +393,24 @@ def _profile_fields(doc):
                  if (issue := field(doc["profile"], key, "#/profile/" + key)) is not None)
 
 
-def _profile(entry):
+def _profile_with_selected_panel(entry, *, explicit_panel=False):
     doc = None
     try:
         doc = jlc_adapter._object(jlc_adapter.artifact(entry.data, location=entry.relative_path).text())
         profile = doc["profile"]
         boards, pages = profile["pcbs"], profile["sheets"]
-        if (doc["format"] != "folder" or profile.get("panels") or not _label(doc["name"])
+        if (doc["format"] != "folder" or (profile.get("panels") and not explicit_panel) or not _label(doc["name"])
                 or type(boards) is not dict or type(pages) is not dict or not 1 <= len(pages) <= _PAGE_LIMIT
                 or not all(_label(uid) for uid in (*boards, *pages))):
             raise ValueError
+        panels = profile.get("panels") if explicit_panel else {}
+        if explicit_panel:
+            if type(panels) is not dict or len(panels) != 1:
+                raise ValueError
+            (panel_id, meta), = panels.items()
+            if (not _label(panel_id) or type(meta) is not dict or set(meta) != {"uuid", "title", "zIndex"}
+                    or meta["uuid"] != panel_id or not _label(meta["title"]) or meta["zIndex"] is not None):
+                raise ValueError
     except _ERRORS:
         fields = _profile_fields(doc)
         location = entry.relative_path + (fields[0].pointer if fields else "")
@@ -406,9 +420,66 @@ def _profile(entry):
                      if len(boards) > 1 else "select_explicit_folder_files")
         raise _Stop("exactly_one_declared_pcb_required", entry.relative_path + "#/profile/pcbs",
                     next_step=next_step)
-    if boards.keys() & pages.keys():
+    if boards.keys() & pages.keys() or panels.keys() & (boards.keys() | pages.keys()):
         raise _Stop("duplicate_declared_document_id", entry.relative_path + "#/profile")
-    return doc["name"], {("PCB", uid) for uid in boards} | {("SCHEMATIC", uid) for uid in pages}
+    declared = ({("PCB", uid) for uid in boards} | {("SCHEMATIC", uid) for uid in pages}
+                | {("PANEL", uid) for uid in panels})
+    return doc["name"], declared, panels
+
+
+def _profile(entry):
+    """Keep the existing two-value profile contract for non-PANEL consumers."""
+    name, declared, _ = _profile_with_selected_panel(entry)
+    return name, declared
+
+
+def _empty_panel(row, declared):
+    """Observe only the evidenced DOCHEAD + singleton META empty-panel grammar.
+
+    The caller's selected bytes are already fenced. No placement, geometry,
+    panel references or library/electrical evidence is admitted by this role.
+    """
+    location = row.relative_path
+    try:
+        text = jlc_adapter.artifact(row.data, location=location).text()
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        reached = [(line, raw) for line, raw in enumerate(lines, 1) if raw.strip()]
+        if len(reached) != 2:
+            raise ValueError
+        decoded = []
+        for line, raw in reached:
+            location = f"{row.relative_path}:{line}"
+            h, sep, body = raw.partition("||")
+            if not sep or (not body.endswith("|") and (line != len(lines) or not body.endswith("}"))):
+                raise ValueError
+            head, data = jlc_adapter._object(h), jlc_adapter._object(body.removesuffix("|"))
+            if type(head.get("ticket")) is not int or head["ticket"] < 0:
+                raise ValueError
+            decoded.append((head, data))
+        (header, doc), (meta_header, meta) = decoded
+        location = f"{row.relative_path}:{reached[0][0]}"
+        if (set(header) != {"type", "ticket"} or header["type"] != "DOCHEAD"
+                or doc.get("docType") != "PANEL" or not _label(doc.get("uuid")) or not _label(doc.get("client"))
+                or set(doc) - {"docType", "uuid", "client", "updateTime", "version", "editVersion", "user"}
+                or ("updateTime" in doc and (type(doc["updateTime"]) is not int or doc["updateTime"] < 0))
+                or any(key in doc and not _label(doc[key]) for key in ("version", "editVersion"))
+                or ("user" in doc and (type(doc["user"]) is not dict or set(doc["user"]) != {"uuid"}
+                                      or not _label(doc["user"]["uuid"])))):
+            raise ValueError
+        uid = doc["uuid"]
+        if uid not in declared:
+            raise _Stop("unexpected_or_duplicate_document", location, uid,
+                        "select_matching_declared_document", severity="BLOCKING")
+        location = f"{row.relative_path}:{reached[1][0]}"
+        if (set(meta_header) != {"type", "ticket", "id"} or meta_header["type"] != "META"
+                or meta_header["id"] != "META" or meta_header["ticket"] != header["ticket"]
+                or meta != {"title": declared[uid]["title"], "zIndex": None}):
+            raise ValueError
+        return uid, f"{row.relative_path}:{reached[0][0]}"
+    except _Stop:
+        raise
+    except _ERRORS:
+        raise _Stop("invalid_empty_panel_document", location, severity="BLOCKING") from None
 
 
 def _origin(header):
@@ -723,7 +794,9 @@ def _retained_library_groups(authority, identity, name, files, groups, section):
 
 def _inspect_captured(rows, identity, *, library_authority=None):
     entry = next(row for row in rows if row.role == "ENTRY")
-    name, declared = _profile(entry)
+    explicit_panel = any(row.role == "PANEL" for row in rows)
+    name, declared, panel_declarations = _profile_with_selected_panel(
+        entry, explicit_panel=explicit_panel and identity is None)
     observed, headers, structural = set(), {}, True
     parsed, conflicts, blockers, advisory = [], [], [], []
     blocking_total = advisory_total = 0
@@ -773,6 +846,28 @@ def _inspect_captured(rows, identity, *, library_authority=None):
     for row in rows:
         if row is entry:
             parsed.append(row)
+            continue
+        if row.role == "PANEL":
+            try:
+                uid, where = _empty_panel(row, panel_declarations)
+            except _Stop as stopped:
+                structural = False
+                diagnostic(stopped.gap)
+                parsed.append(row)
+                continue
+            tag = ("PANEL", uid)
+            if tag in observed:
+                structural = False
+                diagnostic(NativeFilesGap("unexpected_or_duplicate_document", where, uid,
+                                          "select_matching_declared_document", severity="BLOCKING"))
+            else:
+                observed.add(tag)
+            current = "PANEL", uid, where
+            if uid in headers:
+                duplicate(headers[uid], current)
+            else:
+                headers[uid] = current
+            parsed.append(replace(row, document_id=uid))
             continue
         # Reuse the existing native record parser without issuing a Binding
         # from observed bytes or normalizing any geometry. Composite parsing
@@ -835,7 +930,7 @@ def _inspect_captured(rows, identity, *, library_authority=None):
                                       else "ADVISORY"))
     for role, uid in sorted(declared - observed):
         structural = False
-        section = "pcbs" if role == "PCB" else "sheets"
+        section = {"PCB": "pcbs", "SCHEMATIC": "sheets", "PANEL": "panels"}[role]
         diagnostic(NativeFilesGap("missing_declared_document", entry.relative_path + "#/profile/" + section,
                                   uid, "select_missing_declared_file", severity="BLOCKING"))
     observed_files = tuple(ExpectedNativeFile(row.relative_path, row.role, row.document_id, row.sha256)
@@ -919,7 +1014,9 @@ def _inspect_captured(rows, identity, *, library_authority=None):
                                matched.revision if matched else None, fingerprint, facts, domains, tuple(gaps),
                                native_gap_counts=native_gap_counts, duplicate_document_counts=duplicate_document_counts,
                                hidden_device_references=hidden_references)
-    if state != "OBSERVED":
+    # The ordinary report includes panel provenance; existing downstream
+    # snapshots/retained identity cannot silently omit an admitted role.
+    if state != "OBSERVED" or explicit_panel:
         return report, None
     return report, NativeFileSnapshot(name, entry, tuple(r for r in parsed if r.role == "SCHEMATIC"),
                                      next(r for r in parsed if r.role == "PCB"), fingerprint, matched)
@@ -963,6 +1060,12 @@ def _inspect(files, *, expected=None, library_authority=None, _project=None, _ob
     if expected is not None and type(expected) is not NativeFileIdentity:
         return _withheld(True, NativeFilesGap("invalid_retained_identity", None, None,
                                              "select_independently_retained_identity")), None
+    if (type(files) is NativeFileSet and files.panels and
+            (expected is not None or library_authority is not None or _project is not None
+             or _observe_capture is not None or diagnose_saved_font)):
+        return _withheld(expected is not None, NativeFilesGap("panel_ordinary_observation_only", None, None,
+                                                              "retain_separate_domain_evidence",
+                                                              severity="BLOCKING")), None
     try:
         root, stamps, rows = _capture_native(files)
         if _observe_capture is not None:
