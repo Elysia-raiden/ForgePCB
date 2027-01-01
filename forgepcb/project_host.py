@@ -36,10 +36,14 @@ def _bytes(root, key, stamp):
     return b""
 
 
-def _inventory(root):
+def _inventory(root, *, panel=None):
     if nf._is_link(root.lstat()) or not root.is_dir():
         raise ValueError("请选择真实工程目录")
     paths = tuple(project.native_files(root))
+    if panel is not None:
+        if not nf._relative(panel.as_posix()) or panel.suffix.lower() != ".epan2":
+            raise ValueError("PANEL 须为工程根内的相对 .epan2 路径")
+        panel = root / panel
     if len(paths) > 3 * nf._PAGE_LIMIT + 2:
         raise ValueError("超出本地单板观察范围")
     entries = [p for p in paths if p.suffix.lower() == ".eprj3"]
@@ -47,9 +51,10 @@ def _inventory(root):
     boards = [p for p in paths if p.suffix.lower() == ".epcb2"]
     if len(entries) != 1 or entries[0].parent != root or len(boards) != 1:
         raise ValueError("要求一个根入口和一块 PCB，不自动选择候选")
-    files = nf.NativeFileSet(entries[0], pages, boards[0])
+    panels = () if panel is None else (panel,)
+    files = nf.NativeFileSet(entries[0], pages, boards[0], panels)
     nf._selected(files)
-    names = tuple(p.relative_to(root).as_posix() for p in paths)
+    names = tuple(p.relative_to(root).as_posix() for p in (*paths, *panels))
     if not all(nf._relative(k) for k in names) or len({k.casefold() for k in names}) != len(names):
         raise ValueError("原生路径不唯一或不受支持")
     stamps = {k: _stamp(root, k) for k in names}
@@ -65,11 +70,11 @@ class _Cut:
     hashes: dict
 
     @classmethod
-    def capture(cls, root):
-        files, stamps = _inventory(root)
+    def capture(cls, root, *, panel=None):
+        files, stamps = _inventory(root, panel=panel)
         hashes = {k: sha256(_bytes(root, k, s)).hexdigest()
                   for k, s in stamps.items()}
-        if _inventory(root)[1] != stamps:
+        if _inventory(root, panel=panel)[1] != stamps:
             raise ValueError("捕获期间文件集已变更")
         return cls(files, stamps, hashes)
 
@@ -79,7 +84,9 @@ class _Cut:
 
     def current(self):
         try:
-            return self == self.capture(self.files.entry.parent)
+            root = self.files.entry.parent
+            panel = self.files.panels[0].relative_to(root) if self.files.panels else None
+            return self == self.capture(root, panel=panel)
         except (OSError, ValueError):
             return False
 
@@ -1154,6 +1161,28 @@ class LogicalHost:
         return dict(status=data["status"], observation_id=self.key, result=data)
 
 
+class _PanelReferenceHost:
+    """Explicit PANEL inventory. It never retains a cut as a session grant."""
+
+    def __init__(self, root, panel):
+        self.root, self.panel = root.absolute(), panel
+        self.closed = False
+
+    def request(self, message):
+        if self.closed or message == {"op": "close"}:
+            self.closed = True
+            return {"status": "CLOSED"}
+        if message != {"op": "observe"}:
+            return {"status": "UNVERIFIED", "reason": "panel_ordinary_observation_only"}
+        cut = _Cut.capture(self.root, panel=self.panel)
+        report = nf.inspect(cut.files)
+        if not cut.current():
+            return {"status": "STALE"}
+        return {"status": report.state, "scope": "panel_reference_only",
+                "fingerprint": cut.fingerprint, "native": report.record(),
+                "engineering_approval": False}
+
+
 def add_parser(commands):
     parser = commands.add_parser("host", help="打开本地单板会话，观察原件、核对或导出副本")
     kind = parser.add_mutually_exclusive_group(required=True)
@@ -1163,6 +1192,8 @@ def add_parser(commands):
     parser.add_argument("--pin")
     parser.add_argument("--sources", type=Path, help="可选的独立来源角色目录 JSON")
     parser.add_argument("--parent-root", type=Path)
+    parser.add_argument("--panel", action="append", type=Path,
+                        help="相对工程根的空 PANEL 文件；仅普通只读观察，不发观察号")
     parser.add_argument("--stdio", action="store_true", help="使用逐行 JSON 的本机会话")
     parser.add_argument("--export-to", type=Path)
     parser.add_argument("--expect", help="导出前核对全套原件指纹")
@@ -1224,6 +1255,16 @@ def _serve(host, source, sink, *, board):
 
 
 def command(args):
+    if args.panel is not None:
+        if (args.root is None or len(args.panel) != 1 or args.origin is not None or args.pin is not None
+                or args.sources is not None or args.parent_root is not None or args.export_to is not None
+                or args.expect is not None or getattr(args, "skill_pin", None) is not None):
+            raise ValueError("--panel 仅接受 --root 和可选 --stdio，不接受绑定、检查或导出")
+        panel_host = _PanelReferenceHost(args.root, args.panel[0])
+        if args.stdio:
+            serve(panel_host, sys.stdin.buffer, sys.stdout)
+            return None
+        return panel_host.request({"op": "observe"})
     if args.db is not None:
         if (not args.origin or not args.pin or args.sources or args.parent_root or
                 args.export_to or args.expect is not None):
